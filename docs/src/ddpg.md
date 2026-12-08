@@ -36,7 +36,7 @@ four parts:
 
 ## Build the Actor and Critic
 
-The actor implements `Module` and `Forward<O, A>`.
+The actor implements `Module` and `Forward<Tensor<O, K>, Output = Tensor<A>>`.
 Observation rank `O` and action rank `A` include the batch axis.
 The agent creates a detached target actor automatically.
 `ActionValueCritic` creates its own detached target network.

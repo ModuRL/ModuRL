@@ -79,23 +79,22 @@ impl QLearningTarget for DDQNTarget {
 /// Double Deep Q-Network agent with an owned Burn model and optimizer.
 /// Rank R includes the observation batch axis. Native observation kind and dtype are preserved.
 /// The model returns Float Q values [batch_size, action_count]; selected Int actions use [batch_size, 1].
-pub struct DDQNAgent<'a, M, S, GE, I = (), const R: usize = 2>
+pub struct DDQNAgent<'a, M, S, GE, I = (), const R: usize = 2, K: Autodiff = Float>
 where
     S: ObservationSpace,
-    M: Forward<R, 2>,
-    M::InputKind: Autodiff,
+    M: Forward<Tensor<R, K>>,
 {
-    inner: QLearningAgent<M, S, GE, DDQNTarget, R>,
+    inner: QLearningAgent<M, S, GE, DDQNTarget, R, K>,
     logging_info: Option<DDQNLoggingInfo<'a, I>>,
 }
 
 #[bon]
-impl<'a, M, S, GE, I, const R: usize, ME: std::fmt::Debug> DDQNAgent<'a, M, S, GE, I, R>
+impl<'a, M, S, GE, I, const R: usize, K: Autodiff, ME: std::fmt::Debug>
+    DDQNAgent<'a, M, S, GE, I, R, K>
 where
-    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
-    M: Module + Forward<R, 2, OutputKind = Float, Error = ME>,
-    M::InputKind: Autodiff,
-    Tensor<R, M::InputKind>: ObservationBatch,
+    S: ObservationSpace<Batch = Tensor<R, K>>,
+    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
+    Tensor<R, K>: ObservationBatch,
     GE: std::fmt::Debug,
 {
     /// Creates an agent for native observations [batch_size, ...observation_shape] and Int actions [batch_size, 1].
@@ -129,7 +128,7 @@ where
         logger: Option<&'a mut dyn DDQNLogger<I>>,
         replay_device: Option<Device>,
     ) -> Result<Self, QLearningConfigurationError> {
-        let inner = QLearningAgent::<M, S, GE, DDQNTarget, R>::builder()
+        let inner = QLearningAgent::<M, S, GE, DDQNTarget, R, K>::builder()
             .action_space(action_space)
             .observation_space(observation_space)
             .online_q_network(online_q_network)
@@ -166,17 +165,16 @@ where
     }
 }
 
-impl<M, S, GE, I, const R: usize, const U: usize> Agent<I, 2> for DDQNAgent<'_, M, S, GE, I, R>
+impl<M, S, GE, I, const R: usize, const U: usize, K: Autodiff> Agent<I, 2>
+    for DDQNAgent<'_, M, S, GE, I, R, K>
 where
-    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
-    M: Module + Forward<R, 2, OutputKind = Float>,
-    M::InputKind: Autodiff,
+    S: ObservationSpace<Batch = Tensor<R, K>>,
+    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>>,
     M::Error: std::fmt::Debug,
-    FloatDType: Cast<2, M::InputKind, OutputKind = Float>,
+    FloatDType: Cast<2, K, OutputKind = Float>,
     GE: std::fmt::Debug,
-    Tensor<R, M::InputKind>:
-        ObservationBatch<Item = Tensor<U, M::InputKind>> + PrevRank<Prev = Tensor<U, M::InputKind>>,
-    Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
+    Tensor<R, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+    Tensor<U, K>: NextRank<Next = Tensor<R, K>>,
 {
     type Error = QAgentError<GE, M::Error>;
     type Env<'e> =
@@ -190,7 +188,7 @@ where
     /// Transfers observations to the optimization device and preserves their kind and dtype.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<R, M::InputKind>,
+        observations: &Tensor<R, K>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<2, Int>, Self::Error> {
         self.inner.act(observations)
@@ -216,9 +214,9 @@ where
     /// Stores one caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<R, M::InputKind>,
+        observations: &Tensor<R, K>,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
+        step: MultiGymStepInfo<I, Tensor<R, K>>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(observations, actions, step, &mut self.logging_info)
@@ -344,7 +342,7 @@ mod tests {
     fn public_agent_accepts_native_boolean_observations_with_extra_item_axes() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let mut agent = DDQNAgent::<_, _, VectorizedGymError<Infallible>, (), 3>::builder()
+        let mut agent = DDQNAgent::<_, _, VectorizedGymError<Infallible>, (), 3, _>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
             .online_q_network(network(&device, DType::F64))

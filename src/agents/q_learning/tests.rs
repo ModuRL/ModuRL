@@ -46,9 +46,8 @@ pub(super) struct TestNetwork<K: Basic = Float> {
     kind: PhantomData<K>,
 }
 
-impl<const R: usize, K: Basic> Forward<R, 2> for TestNetwork<K> {
-    type InputKind = K;
-    type OutputKind = Float;
+impl<const R: usize, K: Basic> Forward<Tensor<R, K>> for TestNetwork<K> {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Returns Float Q values [batch_size, 2] for native rank-R observations [batch_size, ...observation_shape].
@@ -480,7 +479,7 @@ where
 fn native_high_rank_boolean_model_trains_with_matching_replay() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget, 3>::builder()
+    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget, 3, _>::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
         .online_q_network(network(&device, DType::F64))

@@ -35,6 +35,13 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
+  (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
+  `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and
+  `ObservationKind`, and updated `PPONetwork<O: ObservationBatch, const L: usize>` to accept any `ObservationBatch` directly
+  with `type Latent` (removing `const O`, `const H`, `InputKind`, and `LatentKind`). Both `SharedPPONetwork`/`SeparatePPONetwork`
+  and `PPOAgent`/`A2CAgent` now train directly on tuple observations with mixed native dtypes.
+  `DQNAgent`/`DDQNAgent` and `DiscreteVectorHeadCritic` add a defaulted `K = Float` kind parameter for non-`Float` tensor observations.
 - Implemented `ObservationBatch` and `ObservationSpace` for 2- to 12-tuples (`(T0, T1)` through `(T0, ..., T11)`).
   Tuple observation spaces return `Shape::Tuple`, validate matching batch sizes and devices across fields in `contains()`,
   and flow through vectorized, multithreaded, stacked, and device gym wrappers as well as `MultiGymStepInfo::transition_next_observations()`.

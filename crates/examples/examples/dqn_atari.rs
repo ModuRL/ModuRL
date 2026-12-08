@@ -67,9 +67,8 @@ impl AtariQNetwork {
     }
 }
 
-impl Forward<4, 2> for AtariQNetwork {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<4, Int>> for AtariQNetwork {
+    type Output = Tensor<2>;
     type Error = NatureCnnError;
 
     /// Converts U8 observations [batch_size, 4, 84, 84] explicitly to normalized F32 features and returns [batch_size, action_count].

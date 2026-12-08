@@ -43,15 +43,13 @@ distribution.
 The tuple implementation groups the types as:
 
 ```text
-(Model, Distribution, (ObservationTensor, ParameterTensor, ActionTensor))
+(Model, Distribution, (ObservationBatch, ParameterTensor, ActionTensor))
 ```
 
-The tensor types contain their ranks and kinds. The group describes types; it does not store tensors or provide tensor operations.
-Policy implementations use native `Tensor<O, K>`, `Tensor<P>`, and `Tensor<A>` signatures.
+The observation type can be a single native `Tensor<O, K>` or a composite `ObservationBatch` such as a tuple of tensors. The group describes types; it does not store tensors or provide tensor operations.
 
-Policy models implement Burn's `Module` and ModuRL's `Forward<O, P>`.
-Each model declares `InputKind` and `OutputKind` as associated types. Policy parameter outputs must use `Float`.
-Custom models can accept integer or boolean observations and perform explicit conversions.
+Policy models implement Burn's `Module` and ModuRL's `Forward<Observation, Output = Tensor<P>>`.
+Custom models can accept integer, boolean, or tuple observations and perform explicit conversions.
 Construct a policy without specifying the type group:
 
 ```rust,ignore
@@ -61,8 +59,8 @@ let policy = ProbabilisticPolicyModel::new(
 );
 ```
 
-`Forward::forward` takes `Tensor<O, Self::InputKind>` and returns `Result<Tensor<P, Self::OutputKind>, Self::Error>`.
-Both tensors start with a batch axis, and the model must preserve batch size.
+`Forward::forward` takes `Input` and returns `Result<Self::Output, Self::Error>`.
+Both inputs and outputs start with a batch axis, and the model must preserve batch size.
 The model performs any observation dtype or device conversion explicitly.
 All execution uses the same owned model that Burn visits for optimizer updates, records, and device transfers.
 `policy.module()` returns that native model directly.
@@ -78,7 +76,7 @@ struct PolicyOwner<T: PolicyTypes> {
 Code that performs tensor calculations still constrains the required native tensor types or policy ranks.
 The group does not remove the underlying type information. Fully explicit policy types contain the tuple shown above.
 
-The policy implements `ProbabilisticPolicy<O, A>`. Its `sample` and `mode`
+The policy implements `ProbabilisticPolicy<A>` with `type Observation`. Its `sample` and `mode`
 operations pass model outputs directly to the distribution. Its
 `log_prob_and_entropy` operation calls `D::dist_eval` and returns two `[batch_size, 1]` tensors.
 

@@ -85,9 +85,8 @@ fn convolution(
     layer
 }
 
-impl Forward<4, 2> for NatureCnn {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<4, Int>> for NatureCnn {
+    type Output = Tensor<2>;
     type Error = NatureCnnError;
 
     /// Maps U8 Int frames `[batch_size, 4, 84, 84]` to F32 features `[batch_size, 512]`.

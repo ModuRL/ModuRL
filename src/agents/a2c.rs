@@ -14,7 +14,7 @@ use crate::{
     advantage_estimation::{AdvantageEstimator, GAE},
     buffers::experience::ExperienceBatchError,
     gym::{MultiGym, MultiGymStepInfo},
-    observation_batch::{ObservationBatch, ObservationBatchError},
+    observation_batch::ObservationBatchError,
     parameter_schedule::ParameterSchedule,
     sampling::SamplingError,
     spaces::{ActionMap, ObservationSpace},
@@ -275,11 +275,11 @@ pub struct A2CAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2
 #[bon]
 impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS, GE, I, A> {
     /// Builds A2C with one unclipped optimization epoch over the complete rollout.
-    /// Observation batches have rank O; policy actions have rank L and environment actions have rank A.
+    /// Policy actions have rank L and environment actions have rank A.
     /// Models must share a device. Critic outputs must use the environment reward dtype.
     /// Batch size must be divisible by the environment count.
     #[builder]
-    pub fn new<N, const O: usize, const H: usize, const L: usize>(
+    pub fn new<N, const L: usize>(
         action_space: AS,
         observation_space: OS,
         network_info: A2CNetworkInfo<N>,
@@ -299,12 +299,11 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
         logger: Option<&'a mut dyn A2CLogger<I>>,
     ) -> Result<Self, A2CConfigurationError>
     where
-        N: PPONetwork<O, H, L, ModelGroup = G>,
+        N: PPONetwork<OS::Batch, L, ModelGroup = G>,
         G: PPOModelTypes<Network = N, Observation = OS::Batch, Action = Tensor<L>>,
-        OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+        OS: ObservationSpace,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, N::InputKind>: ObservationBatch,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
@@ -332,22 +331,13 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
     }
 }
 
-impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
-    A2CAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize>
+    A2CAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L>,
-    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -378,34 +368,13 @@ where
     }
 }
 
-impl<
-    'a,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    const O: usize,
-    const H: usize,
-    const L: usize,
-    const A: usize,
-    const BL: usize,
-> Agent<I, A>
-    for A2CAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize, const BL: usize> Agent<I, A>
+    for A2CAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L>,
-    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A> + Clone,
     AS::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
     GE: std::fmt::Debug,
 {
@@ -693,8 +662,8 @@ mod tests {
             .unwrap();
         let mut progress = crate::parameter_schedule::ScheduleProgress::new(Some(8)).unwrap();
         progress.advance_steps(2);
-        PPONetwork::<2, 2, 2>::update_learning_rates(&mut shared.inner, &progress);
-        PPONetwork::<2, 2, 2>::update_learning_rates(&mut separate.inner, &progress);
+        PPONetwork::<Tensor<2>, 2>::update_learning_rates(&mut shared.inner, &progress);
+        PPONetwork::<Tensor<2>, 2>::update_learning_rates(&mut separate.inner, &progress);
         assert_eq!(*shared_progress.lock().unwrap(), [0.0, 0.25]);
         assert_eq!(*actor_progress.lock().unwrap(), [0.0, 0.25]);
         assert_eq!(*critic_progress.lock().unwrap(), [0.0, 0.25]);
