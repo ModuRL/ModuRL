@@ -51,7 +51,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `ObservationBatch` variant wrapping `ObservationBatchError`; existing shape checks keep their errors.
 - Breaking: observation and action `shape()` methods now return `Shape::Leaf` or `Shape::Tuple` instead of `Vec<usize>`.
   `Shape` is available in `modurl::prelude`.
-  `Shape::Tuple` is metadata only for now; space traits still exchange single tensors.
+  Built-in spaces still exchange single tensors and report `Shape::Leaf`; custom observation spaces can choose their own `ObservationBatch` type.
 - Removed the combined `Space` trait. Implement `ActionSpace<A>` for action checks and sampling,
   `ObservationSpace` for observation checks, and `ActionMap<L, A>` for policy-to-environment conversion.
 - Action spaces have an associated tensor `Kind` via `TensorBatchTypes`. `ObservationSpace` has an associated
@@ -97,9 +97,9 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
   The DDPG/TD3 log entry's `actor_learning_rate` is now optional and is `None` when the actor does not update.
 
-- `Gym`, `MultiGym`, and `Agent` gain action rank parameters (`Gym<I = (), A = 2>`, `MultiGym<I = (), A = 2>`, `Agent<I = (), O = 2, A = 2>`).
+- `Gym`, `MultiGym`, and `Agent` gain action rank parameters (`Gym<I = (), A = 2>`, `MultiGym<I = (), A = 2>`, `Agent<I = (), A = 2>`).
   Action const parameters count batch axes even for `Gym`, whose step actions are unbatched (`PrevRank` determines each unbatched action tensor type).
-  Observation spaces determine their own batch and item types via `ObservationSpace::Batch: ObservationBatch`; `Agent` temporarily retains `O`.
+  `Agent` takes its observation batch and item types from its associated `ObservationSpace`, not a separate rank parameter.
 - `Gym` and `MultiGym` replace `SpaceError` and boxed combined spaces with associated `ActionSpace` and `ObservationSpace` types.
   Their space accessors return those types directly. Trait objects must specify both associated space types.
   `Agent` also adds associated space types. Its action-space error is `ActionSpace::Error`; `Agent::SpaceError` is removed.
@@ -119,7 +119,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   and `transition_next_states()` to `transition_next_observations()`.
   `MultiGymStepInfo<I, B>` uses a batched observation type `B: ObservationBatch` and stores terminal observations as `Option<B::Item>`.
   Rewards are Float `Tensor<2>` shaped `[num_envs, 1]`; termination and truncation remain separate host flags.
-  The renamed transition helper returns a tensor directly instead of `candle_core::Result<Tensor>`.
+  `transition_next_observations()` returns `Result<B, ObservationBatchError>`.
 - Vectorized environments retain auto-reset behavior and save terminal observations for transition targets.
   Call the transition helper when targets must use the final observation instead of the reset observation.
 - `VectorizedGymWrapper<G, I, BA>` gains an action batch-rank parameter.
@@ -316,7 +316,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - DQN and DDQN have no `.dtype(...)` setting. Replay preserves the environment reward dtype, and learning
   returns an error if the online or target Q-network output uses a different dtype.
   The engine creates a detached target copy and replaces it at each hard-update interval.
-- `get_observation_space()` returns `&S`. Both agents implement the rank-aware `Agent<I, R, 2>` contract
+- `get_observation_space()` returns `&S`. Both agents implement `Agent<I, 2>`
   with concrete `Discrete` actions and `QAgentError<GE, M::Error>`.
   `act` accepts native observations `[batch_size, ...observation_shape]` and returns U32 Int actions `[batch_size, 1]`.
 - DQN still maximizes target-network values. DDQN still selects actions with the online network and evaluates them with the target network.
