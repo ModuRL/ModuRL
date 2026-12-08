@@ -72,9 +72,17 @@ macro_rules! impl_tuple_observation_space {
     };
 }
 
-impl_tuple_observation_space!(A: 0, B: 1);
-impl_tuple_observation_space!(A: 0, B: 1, C: 2);
-impl_tuple_observation_space!(A: 0, B: 1, C: 2, D: 3);
+impl_tuple_observation_space!(S0: 0, S1: 1);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9, S10: 10);
+impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9, S10: 10, S11: 11);
 
 /// Checks valid environment actions and supplies random action batches.
 /// A single environment uses a batch of one.
@@ -845,5 +853,37 @@ mod tests {
             ])
         );
         assert!(nested_space.contains(&(valid_pair, Tensor::<2>::zeros([2, 2], &flex))));
+
+        let d = Discrete::new(3).unwrap();
+        let tuple12_space = (
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d.clone(),
+            d,
+        );
+        assert_eq!(tuple12_space.shape().as_tuple().unwrap().len(), 12);
+        let t = Tensor::<2, Int>::from_data([[0i32], [2]], &flex);
+        assert!(tuple12_space.contains(&(
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t,
+        )));
     }
 }

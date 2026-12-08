@@ -35,7 +35,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
-- Implemented `ObservationBatch` and `ObservationSpace` for 2-, 3-, and 4-tuples (`(A, B)`, `(A, B, C)`, `(A, B, C, D)`).
+- Implemented `ObservationBatch` and `ObservationSpace` for 2- to 12-tuples (`(T0, T1)` through `(T0, ..., T11)`).
   Tuple observation spaces return `Shape::Tuple`, validate matching batch sizes and devices across fields in `contains()`,
   and flow through vectorized, multithreaded, stacked, and device gym wrappers as well as `MultiGymStepInfo::transition_next_observations()`.
 - Breaking: removed the observation rank const generic `O` from `Agent<I = (), const A: usize = 2>` and removed the

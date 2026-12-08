@@ -26,7 +26,8 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
     /// Concatenates nonempty batches with matching item shapes, dtypes, and devices.
     fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError>;
     /// Selects `[selection_size, ...item_shape]` using in-range indices on the batch's device.
-    /// Reads indices to check their bounds; an empty selection returns an empty batch.
+    /// Reads indices to check their bounds; an empty selection returns an empty batch,
+    /// or `UnsupportedDType` for quantized tensors.
     fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError>;
     /// Returns a contiguous row slice `[range.len(), ...item_shape]` without host readback.
     /// An empty in-range slice returns an empty batch preserving item shape, dtype, and device,
@@ -491,9 +492,17 @@ macro_rules! impl_tuple_observation_batch {
     };
 }
 
-impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b);
-impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b, C: 2: field_c);
-impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b, C: 2: field_c, D: 3: field_d);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8, T9: 9: f9);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8, T9: 9: f9, T10: 10: f10);
+impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8, T9: 9: f9, T10: 10: f10, T11: 11: f11);
 
 /// Checks `[...item_shape]` or `[batch_size, ...item_shape]` tensors before combining them.
 fn validate_tensors<const D: usize, K: Autodiff>(
@@ -1429,5 +1438,45 @@ mod tests {
             selected.1.into_data().try_to_vec::<bool>().unwrap(),
             vec![true, false]
         );
+    }
+
+    #[test]
+    fn tuple12_batch_and_last_field_validation_work() {
+        type Tuple12 = (
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2, Int>,
+        );
+        let device = Device::flex();
+        let make_item = |v: f32, tag: u8| {
+            (
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([v], &device),
+                Tensor::from_data([tag], (&device, DType::U8)),
+            )
+        };
+        let batch = Tuple12::stack(vec![make_item(1.0, 7), make_item(2.0, 9)]).unwrap();
+        assert_eq!(batch.batch_size(), 2);
+        assert_eq!(batch.item_shape().as_tuple().unwrap().len(), 12);
+        let row = batch.row(1).unwrap();
+        assert_eq!(row.11.try_to_vec_as::<u8>().unwrap(), vec![9]);
     }
 }
