@@ -7,7 +7,6 @@ use crate::{
     gym::{Gym, ResetInfo, StepInfo, VectorizedGymError, VectorizedGymWrapper},
     models::{Forward, probabilistic_model::ProbabilisticPolicyModel},
     spaces::{ActionSpace, BoxSpace, Discrete, Shape},
-    tensor_rank::TensorBatchTypes,
 };
 use burn::{
     module::{Module, ModuleVisitor, Param},
@@ -73,13 +72,9 @@ impl Forward<2, 2> for BooleanModel {
 
 struct BooleanSpace;
 
-impl TensorBatchTypes for BooleanSpace {
-    type Kind = Bool;
-    type Item = Tensor<1, Bool>;
+impl ObservationSpace for BooleanSpace {
     type Batch = Tensor<2, Bool>;
-}
 
-impl ObservationSpace<2> for BooleanSpace {
     /// Checks the Bool scalar batch layout `[batch_size, 1]` without converting values.
     fn contains(&self, values: &Tensor<2, Bool>) -> bool {
         values.dims()[1] == 1

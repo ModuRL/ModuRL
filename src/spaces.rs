@@ -1,3 +1,4 @@
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::{PrevRank, TensorBatchTypes};
 use burn::tensor::{DType, Device, Distribution, Float, Int, Tensor};
 
@@ -26,33 +27,12 @@ impl Shape {
     }
 }
 
-/// Checks which rank-`O` observation batches are valid.
-/// A single environment uses a batch of one.
-/// The associated observation tensor omits the batch axis and preserves the tensor kind.
-///
-/// An observation type with the batch rank is rejected:
-///
-/// ```compile_fail
-/// use burn::tensor::{Float, Tensor};
-/// use modurl::spaces::{BoxSpace, ObservationSpace};
-///
-/// fn invalid_rank<S: ObservationSpace<2, Kind = Float, Item = Tensor<2>>>() {}
-/// invalid_rank::<BoxSpace<2>>();
-/// ```
-///
-/// An observation type with a different tensor kind is rejected:
-///
-/// ```compile_fail
-/// use burn::tensor::{Float, Int, Tensor};
-/// use modurl::spaces::{BoxSpace, ObservationSpace};
-///
-/// fn invalid_kind<S: ObservationSpace<2, Kind = Float, Item = Tensor<1, Int>>>() {}
-/// invalid_kind::<BoxSpace<2>>();
-/// ```
-pub trait ObservationSpace<const O: usize>:
-    TensorBatchTypes<Batch = Tensor<O, <Self as TensorBatchTypes>::Kind>>
-{
-    /// Checks observations `[batch, ...self.shape()]` against the shape and bounds.
+/// Checks which observation batches belong to an environment's observation space.
+/// Single environments use [`ObservationBatch::Item`]; batched environments use [`Self::Batch`].
+pub trait ObservationSpace {
+    type Batch: ObservationBatch;
+
+    /// Checks observations matching `self.shape()` against the shape and bounds.
     fn contains(&self, values: &Self::Batch) -> bool;
 
     /// Returns the shape of one environment value, excluding the batch axis.
@@ -165,7 +145,9 @@ impl TensorBatchTypes for Discrete {
     type Batch = Tensor<2, Int>;
 }
 
-impl ObservationSpace<2> for Discrete {
+impl ObservationSpace for Discrete {
+    type Batch = Tensor<2, Int>;
+
     /// Checks integer indices shaped `[batch_size, 1]` without changing the input.
     fn contains(&self, values: &Tensor<2, Int>) -> bool {
         self.contains(values)
@@ -290,10 +272,12 @@ where
     type Batch = Tensor<R>;
 }
 
-impl<const R: usize> ObservationSpace<R> for BoxSpace<R>
+impl<const R: usize> ObservationSpace for BoxSpace<R>
 where
-    Tensor<R>: PrevRank,
+    Tensor<R>: ObservationBatch,
 {
+    type Batch = Tensor<R>;
+
     /// Checks rank-R values `[batch_size, ...self.shape()]` without changing the input.
     fn contains(&self, values: &Tensor<R>) -> bool {
         self.contains(values)
@@ -704,14 +688,9 @@ mod tests {
     fn observation_and_action_roles_use_independent_ranks() {
         let _guard = RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let observations: Box<
-            dyn ObservationSpace<4, Kind = Float, Item = Tensor<3>, Batch = Tensor<4>>,
-        > = Box::new(BoxSpace::<4>::new_with_universal_bounds(
-            [1, 2, 3, 4],
-            0.0,
-            255.0,
-            &device,
-        ));
+        let observations: Box<dyn ObservationSpace<Batch = Tensor<4>>> = Box::new(
+            BoxSpace::<4>::new_with_universal_bounds([1, 2, 3, 4], 0.0, 255.0, &device),
+        );
         let actions: Box<
             dyn ActionSpace<
                     2,

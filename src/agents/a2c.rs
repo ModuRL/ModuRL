@@ -14,6 +14,7 @@ use crate::{
     advantage_estimation::{AdvantageEstimator, GAE},
     buffers::experience::ExperienceBatchError,
     gym::{MultiGym, MultiGymStepInfo},
+    observation_batch::ObservationBatch,
     parameter_schedule::ParameterSchedule,
     sampling::SamplingError,
     spaces::{ActionMap, ObservationSpace},
@@ -23,7 +24,7 @@ use bon::bon;
 use burn::{
     module::Module,
     optim::ModuleOptimizer,
-    tensor::{DType, Tensor, TensorReadError, kind::Autodiff},
+    tensor::{DType, Tensor, TensorReadError},
 };
 use std::sync::Arc;
 
@@ -295,12 +296,12 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
         logger: Option<&'a mut dyn A2CLogger<I>>,
     ) -> Result<Self, A2CConfigurationError>
     where
-        N: PPONetwork<O, H, L, InputKind = OS::Kind, ModelGroup = G>,
+        N: PPONetwork<O, H, L, ModelGroup = G>,
         G: PPOModelTypes<Network = N, Observation = OS::Batch, Action = Tensor<L>>,
-        OS: ObservationSpace<O>,
+        OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, OS::Kind>: NextRank,
+        Tensor<O, N::InputKind>: ObservationBatch + NextRank,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
@@ -331,7 +332,7 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
 impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
     A2CAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -339,12 +340,11 @@ impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O>,
+    N: PPONetwork<O, H, L>,
+    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank + NextRank,
+    Tensor<O, N::InputKind>: ObservationBatch + PrevRank + NextRank,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -392,7 +392,7 @@ impl<
 > Agent<I, O, A>
     for A2CAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -400,19 +400,19 @@ impl<
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O, Item = Tensor<U, <OS as crate::tensor_rank::TensorBatchTypes>::Kind>>,
+    N: PPONetwork<O, H, L>,
+    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A> + Clone,
     AS::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank,
-    Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
+    Tensor<O, N::InputKind>: ObservationBatch<Item = Tensor<U, N::InputKind>>
+        + PrevRank<Prev = Tensor<U, N::InputKind>>
+        + NextRank<Next = Tensor<BO, N::InputKind>>,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
-    Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+    Tensor<U, N::InputKind>: NextRank<Next = Tensor<O, N::InputKind>>,
     GE: std::fmt::Debug,
 {
     type Error = A2CError<N::Error, GE, AS::Error>;
-    type Env<'e> = dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
+    type Env<'e> = dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
     type ActionSpace = AS;
     type ObservationSpace = OS;
     type ActContext<'c> = ();
@@ -453,7 +453,7 @@ where
         &mut self,
         observations: &OS::Batch,
         training_actions: Self::TrainingActions,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(

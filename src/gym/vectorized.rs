@@ -29,14 +29,14 @@ pub enum VectorizedGymError<E> {
 /// Scalars use `[1]` individually and `[num_envs, 1]` when batched.
 /// Ended environments reset immediately. Saved terminal observations remain available for transition targets.
 /// Reset after an error because some environments may already have advanced.
-pub struct VectorizedGymWrapper<G, I = (), const BO: usize = 2, const BA: usize = 2> {
+pub struct VectorizedGymWrapper<G, I = (), const BA: usize = 2> {
     envs: Vec<G>,
     _info: PhantomData<fn() -> I>,
 }
 
-impl<G, I, const BO: usize, const BA: usize> VectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const BA: usize> VectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA>,
+    G: Gym<I, BA>,
 {
     pub fn new(envs: Vec<G>) -> Result<Self, VectorizedGymError<G::Error>> {
         if envs.is_empty() {
@@ -57,9 +57,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize> From<G> for VectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const BA: usize> From<G> for VectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA>,
+    G: Gym<I, BA>,
 {
     fn from(env: G) -> Self {
         Self {
@@ -69,9 +69,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize> TryFrom<Vec<G>> for VectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const BA: usize> TryFrom<Vec<G>> for VectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA>,
+    G: Gym<I, BA>,
 {
     type Error = VectorizedGymError<G::Error>;
 
@@ -80,14 +80,11 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    MultiGym<I, BO, BA> for VectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const A: usize, const BA: usize, AK: Basic> MultiGym<I, BA>
+    for VectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK, Item = Tensor<A, AK>>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>> + ObservationBatch<Item = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<BA, AK>: PrevRank<Prev = Tensor<A, AK>>,
     Tensor<A, AK>: NextRank<Next = Tensor<BA, AK>>,
 {
@@ -96,14 +93,15 @@ where
     type ObservationSpace = G::ObservationSpace;
 
     /// Removes the batch axis from rank-`BA` actions `[num_envs, ...action_shape]` before each Gym step, producing rank `A`.
-    /// Stacks unbatched rank-`O` observations into rank `BO` and produces F32 rewards `[num_envs, 1]` on the observation device.
-    /// Requires `BO = O + 1` and `BA = A + 1`, including scalar values.
+    /// Stacks unbatched observations into [`ObservationSpace::Batch`] and produces F32 rewards `[num_envs, 1]` on the observation device.
+    /// Requires `BA = A + 1`, including scalar values.
     /// Inputs must meet each environment's dtype and device contract. Flags and metadata stay on the host.
     /// Rejects an action-row count mismatch before any environment advances.
     fn step(
         &mut self,
         action: Tensor<BA, AK>,
-    ) -> Result<MultiGymStepInfo<I, Tensor<O, K>>, Self::Error> {
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
+    {
         let count = self.envs.len();
         let action_count = action.dims()[0];
         if action_count != count {
@@ -134,10 +132,12 @@ where
             terminated.push(step.terminated);
             truncated.push(step.truncated);
         }
-        let observations: Tensor<BO, K> = ObservationBatch::stack(observations)?;
+        let observations: <G::ObservationSpace as ObservationSpace>::Batch =
+            ObservationBatch::stack(observations)?;
+        let reward_device = observations.device();
         let rewards = Tensor::from_data(
             TensorData::new(rewards, [count, 1]),
-            (&observations.device(), DType::F32),
+            (&reward_device, DType::F32),
         );
         Ok(MultiGymStepInfo {
             observations,
@@ -161,10 +161,9 @@ where
         self.envs.len()
     }
 
-    /// Stacks unbatched rank-`O` reset observations into `[num_envs, ...observation_shape]` of rank `BO`.
-    /// Requires `BO = O + 1`, including scalar observations `[num_envs, 1]`.
+    /// Stacks unbatched reset observations into [`ObservationSpace::Batch`].
     /// Observation kind, dtype, device, and item dimensions must match across environments. Gradients are preserved.
-    fn reset(&mut self) -> Result<Tensor<BO, K>, Self::Error> {
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         let mut observations = Vec::with_capacity(self.envs.len());
         for env in &mut self.envs {
             observations.push(env.reset().map_err(VectorizedGymError::Single)?.observation);
@@ -174,14 +173,11 @@ where
 }
 
 /// A slot saved after an episode ended holds the auto-reset state, because ended environments reset inside `step`.
-impl<G, I, const O: usize, const A: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    PerfectStateMultiGym<I, BO, BA> for VectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const A: usize, const BA: usize, AK: Basic> PerfectStateMultiGym<I, BA>
+    for VectorizedGymWrapper<G, I, BA>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK, Item = Tensor<A, AK>>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>> + ObservationBatch<Item = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<BA, AK>: PrevRank<Prev = Tensor<A, AK>>,
     Tensor<A, AK>: NextRank<Next = Tensor<BA, AK>>,
 {
@@ -207,14 +203,10 @@ where
 }
 
 /// A slot that ended an episode reports the auto-reset state's legal actions.
-impl<G, I, const O: usize, const A: usize, const BO: usize, K: Basic> LegalActionsMultiGym<I, BO>
-    for VectorizedGymWrapper<G, I, BO, 2>
+impl<G, I, const A: usize> LegalActionsMultiGym<I> for VectorizedGymWrapper<G, I, 2>
 where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: LegalActionsGym<I>,
     G::ActionSpace: ActionSpace<2, Kind = Int, Item = Tensor<A, Int>>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>> + ObservationBatch<Item = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<2, Int>: PrevRank<Prev = Tensor<A, Int>>,
     Tensor<A, Int>: NextRank<Next = Tensor<2, Int>>,
 {
@@ -259,7 +251,7 @@ mod tests {
 
     #[test]
     fn vectorized_slots_restore_independently() {
-        assert_slot_round_trip::<_, (), 2, 2>(
+        assert_slot_round_trip::<_, (), 2>(
             || {
                 VectorizedGymWrapper::new(vec![
                     StateTestGym::new(11),
@@ -474,7 +466,7 @@ mod tests {
 
     struct IntegerEnv;
 
-    impl Gym<(), 2, 2> for IntegerEnv {
+    impl Gym<(), 2> for IntegerEnv {
         type Error = TestError;
         type ActionSpace = Discrete;
         type ObservationSpace = Discrete;
@@ -527,7 +519,7 @@ mod tests {
 
     struct ImageEnv;
 
-    impl Gym<(), 4, 2> for ImageEnv {
+    impl Gym<(), 2> for ImageEnv {
         type Error = TestError;
         type ActionSpace = Discrete;
         type ObservationSpace = BoxSpace<4>;
@@ -687,5 +679,50 @@ mod tests {
                 .unwrap(),
             [0.0, 0.0, 2.0, 0.0, 0.0, 3.0]
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn vectorized_rewards_follow_observation_device_when_action_device_differs() {
+        use std::convert::Infallible;
+
+        struct SplitDeviceEnv;
+
+        impl Gym for SplitDeviceEnv {
+            type Error = Infallible;
+            type ActionSpace = BoxSpace<2>;
+            type ObservationSpace = BoxSpace<2>;
+
+            /// Accepts actions shaped `[1]` on Flex and returns observations shaped `[2]` on NdArray.
+            fn step(&mut self, _: Tensor<1>) -> Result<StepInfo, Infallible> {
+                Ok(StepInfo {
+                    observation: Tensor::zeros([2], &Device::ndarray()),
+                    reward: 1.5,
+                    terminated: false,
+                    truncated: false,
+                    info: (),
+                })
+            }
+
+            fn action_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 1], &Device::flex())
+            }
+
+            fn observation_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 2], &Device::ndarray())
+            }
+
+            fn reset(&mut self) -> Result<ResetInfo, Infallible> {
+                Ok(ResetInfo {
+                    observation: Tensor::zeros([2], &Device::ndarray()),
+                    info: (),
+                })
+            }
+        }
+
+        let mut env = VectorizedGymWrapper::new(vec![SplitDeviceEnv, SplitDeviceEnv]).unwrap();
+        let step = env.step(Tensor::zeros([2, 1], &Device::flex())).unwrap();
+        assert_eq!(step.observations.device(), Device::ndarray());
+        assert_eq!(step.rewards.device(), Device::ndarray());
     }
 }

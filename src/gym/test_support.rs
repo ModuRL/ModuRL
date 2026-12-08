@@ -132,7 +132,7 @@ impl GroupEnv {
     }
 }
 
-impl MultiGym<SlotInfo, 2, 2> for GroupEnv {
+impl MultiGym<SlotInfo, 2> for GroupEnv {
     type Error = TestError;
     type ActionSpace = BoxSpace<2>;
     type ObservationSpace = BoxSpace<2>;
@@ -274,7 +274,7 @@ impl Gym for ScalarEnv {
     }
 }
 
-impl Gym<(), 2, 2> for ContinuousEnv {
+impl Gym<(), 2> for ContinuousEnv {
     type Error = TestError;
     type ActionSpace = BoxSpace<2>;
     type ObservationSpace = BoxSpace<2>;

@@ -1,5 +1,6 @@
 //! Wrappers that add environment metadata.
 
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use burn::tensor::{Int, kind::Basic};
 
@@ -44,22 +45,24 @@ impl<G> RecordEpisodeStatisticsGym<G> {
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    Gym<EpisodeStatisticsInfo<I>, BO, BA> for RecordEpisodeStatisticsGym<G>
+impl<G, I, const BA: usize, AK: Basic> Gym<EpisodeStatisticsInfo<I>, BA>
+    for RecordEpisodeStatisticsGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type Error = G::Error;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Returns the inner gym's unbatched rank-`BO - 1` observation, preserving its kind, dtype, device, and item axes.
+    /// Returns the inner gym's unbatched observation, preserving its kind, dtype, device, and item axes.
     fn reset(
         &mut self,
     ) -> Result<
-        ResetInfo<EpisodeStatisticsInfo<I>, <Self::ObservationSpace as TensorBatchTypes>::Item>,
+        ResetInfo<
+            EpisodeStatisticsInfo<I>,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
         Self::Error,
     > {
         self.episode_return = 0.0;
@@ -74,13 +77,16 @@ where
         })
     }
 
-    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched rank-`BO - 1` observation; scalars use `[1]`.
+    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched observation; scalar actions use `[1]`.
     /// Preserves tensor shapes, kinds, dtypes, and devices, subject to the inner gym's input requirements.
     fn step(
         &mut self,
         action: <Self::ActionSpace as TensorBatchTypes>::Item,
     ) -> Result<
-        StepInfo<EpisodeStatisticsInfo<I>, <Self::ObservationSpace as TensorBatchTypes>::Item>,
+        StepInfo<
+            EpisodeStatisticsInfo<I>,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
         Self::Error,
     > {
         let step = self.gym.step(action)?;
@@ -120,11 +126,10 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    PerfectStateGym<EpisodeStatisticsInfo<I>, BO, BA> for RecordEpisodeStatisticsGym<G>
+impl<G, I, const BA: usize, AK: Basic> PerfectStateGym<EpisodeStatisticsInfo<I>, BA>
+    for RecordEpisodeStatisticsGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type State = (G::State, f32, usize);
@@ -145,11 +150,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, K: Basic> LegalActionsGym<EpisodeStatisticsInfo<I>, BO>
-    for RecordEpisodeStatisticsGym<G>
+impl<G, I> LegalActionsGym<EpisodeStatisticsInfo<I>> for RecordEpisodeStatisticsGym<G>
 where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: LegalActionsGym<I>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
@@ -175,22 +178,23 @@ impl<G> RecordRawRewardGym<G> {
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<RawRewardInfo<I>, BO, BA>
-    for RecordRawRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> Gym<RawRewardInfo<I>, BA> for RecordRawRewardGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type Error = G::Error;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Returns the inner gym's unbatched rank-`BO - 1` observation, preserving its kind, dtype, device, and item axes.
+    /// Returns the inner gym's unbatched observation, preserving its kind, dtype, device, and item axes.
     fn reset(
         &mut self,
     ) -> Result<
-        ResetInfo<RawRewardInfo<I>, <Self::ObservationSpace as TensorBatchTypes>::Item>,
+        ResetInfo<
+            RawRewardInfo<I>,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
         Self::Error,
     > {
         let reset = self.gym.reset()?;
@@ -203,13 +207,16 @@ where
         })
     }
 
-    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched rank-`BO - 1` observation; scalars use `[1]`.
+    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched observation; scalar actions use `[1]`.
     /// Preserves tensor shapes, kinds, dtypes, and devices, subject to the inner gym's input requirements.
     fn step(
         &mut self,
         action: <Self::ActionSpace as TensorBatchTypes>::Item,
     ) -> Result<
-        StepInfo<RawRewardInfo<I>, <Self::ObservationSpace as TensorBatchTypes>::Item>,
+        StepInfo<
+            RawRewardInfo<I>,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
         Self::Error,
     > {
         let step = self.gym.step(action)?;
@@ -234,11 +241,10 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    PerfectStateGym<RawRewardInfo<I>, BO, BA> for RecordRawRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> PerfectStateGym<RawRewardInfo<I>, BA>
+    for RecordRawRewardGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type State = G::State;
@@ -252,11 +258,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, K: Basic> LegalActionsGym<RawRewardInfo<I>, BO>
-    for RecordRawRewardGym<G>
+impl<G, I> LegalActionsGym<RawRewardInfo<I>> for RecordRawRewardGym<G>
 where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: LegalActionsGym<I>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {

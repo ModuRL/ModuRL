@@ -19,12 +19,13 @@ use crate::{
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
+    observation_batch::ObservationBatch,
     parameter_schedule::{
         LinearSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
     spaces::{ActionSpace, Discrete, ObservationSpace, SpaceError},
     tensor_operations::transfer_bool_tensor,
-    tensor_rank::{NextRank, TensorBatchTypes},
+    tensor_rank::{NextRank, PrevRank},
     wrappers::split_legal_action_mask,
 };
 
@@ -422,8 +423,9 @@ struct QCollectedTransitions<'a, const R: usize, K: Autodiff> {
 
 pub(crate) struct QLearningAgent<M, S, GE, T, const R: usize = 2>
 where
-    S: ObservationSpace<R>,
-    S::Kind: Autodiff,
+    S: ObservationSpace,
+    M: Forward<R, 2>,
+    M::InputKind: Autodiff,
 {
     online_q_network: M,
     target_q_network: M,
@@ -436,7 +438,7 @@ where
     action_space: Discrete,
     observation_space: S,
     experience_replay:
-        ExperienceReplay<QLearningInsert<R, S::Kind>, QLearningReplayStorage<R, S::Kind>>,
+        ExperienceReplay<QLearningInsert<R, M::InputKind>, QLearningReplayStorage<R, M::InputKind>>,
     gamma: f64,
     update_frequency: usize,
     training_start: usize,
@@ -451,9 +453,10 @@ where
 #[bon]
 impl<M, S, GE, T, const R: usize, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
 where
-    S: ObservationSpace<R>,
-    S::Kind: Autodiff,
-    M: Module + Forward<R, 2, InputKind = S::Kind, OutputKind = Float, Error = ME>,
+    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
+    M: Module + Forward<R, 2, OutputKind = Float, Error = ME>,
+    M::InputKind: Autodiff,
+    Tensor<R, M::InputKind>: ObservationBatch,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -519,7 +522,7 @@ where
         let replay_storage_config =
             ReplayStorageConfig::from_models(online_q_network.devices(), replay_device)
                 .ok_or(QLearningConfigurationError::ModelDevice)?;
-        let replay_storage = QLearningReplayStorage::<R, S::Kind>::new(
+        let replay_storage = QLearningReplayStorage::<R, M::InputKind>::new(
             observation_storage_shape,
             replay_storage_config.storage_device(),
         );
@@ -565,9 +568,10 @@ where
 
 impl<M, S, GE, T, const R: usize, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
 where
-    S: ObservationSpace<R>,
-    S::Kind: Autodiff,
-    M: Module + Forward<R, 2, InputKind = S::Kind, OutputKind = Float, Error = ME>,
+    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
+    M: Module + Forward<R, 2, OutputKind = Float, Error = ME>,
+    M::InputKind: Autodiff,
+    Tensor<R, M::InputKind>: ObservationBatch,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -585,7 +589,7 @@ where
 
     /// Moves rank-R observations [batch_size, ...observation_shape] to the optimization device.
     /// Preserves every axis, native kind, dtype, and gradient path. The model must accept the observation dtype.
-    fn model_observations(&self, observations: Tensor<R, S::Kind>) -> Tensor<R, S::Kind> {
+    fn model_observations(&self, observations: Tensor<R, M::InputKind>) -> Tensor<R, M::InputKind> {
         observations.to_device(&self.replay_storage_config.optimization_device())
     }
 
@@ -593,10 +597,10 @@ where
     /// Selection uses the optimization device and the observations' native kind and dtype.
     pub(crate) fn act(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
     ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>>
     where
-        FloatDType: Cast<2, S::Kind, OutputKind = Float>,
+        FloatDType: Cast<2, M::InputKind, OutputKind = Float>,
     {
         let observations = self.model_observations(observations.clone());
         let legal_action_mask = if self.legal_action_mask {
@@ -721,7 +725,7 @@ where
     /// Rewards [num_envs, 1] feed episode metrics. Only termination blocks bootstrapping; truncation retains terminal observations.
     fn store_vectorized_transitions(
         &mut self,
-        transitions: QCollectedTransitions<'_, R, S::Kind>,
+        transitions: QCollectedTransitions<'_, R, M::InputKind>,
         episodes: &mut QEpisodeTracker,
     ) -> Result<Vec<QEpisodeLogEntry>, QAgentError<GE, ME>> {
         let environment_count = transitions.terminated.len();
@@ -765,15 +769,12 @@ where
     }
 
     /// Validates one transition's leading environment batch shape.
-    fn validate_timestep<I, const U: usize>(
+    fn validate_timestep<I>(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
         actions: &Tensor<2, Int>,
-        step: &MultiGymStepInfo<I, Tensor<U, S::Kind>>,
-    ) -> Result<usize, QAgentError<GE, ME>>
-    where
-        Tensor<U, S::Kind>: NextRank<Next = Tensor<R, S::Kind>>,
-    {
+        step: &MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
+    ) -> Result<usize, QAgentError<GE, ME>> {
         let count = step.terminated.len();
         for (field, actual) in [
             ("observations", observations.dims()[0]),
@@ -799,14 +800,16 @@ where
     /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
     fn collect_timestep<I, const U: usize>(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<U, S::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
         episodes: &mut QEpisodeTracker,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>>
     where
-        Tensor<U, S::Kind>: NextRank<Next = Tensor<R, S::Kind>>,
+        Tensor<R, M::InputKind>: ObservationBatch<Item = Tensor<U, M::InputKind>>
+            + PrevRank<Prev = Tensor<U, M::InputKind>>,
+        Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
     {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
@@ -880,14 +883,15 @@ where
     /// Each call resets environments; schedule and replay progress persist.
     pub(crate) fn learn<I, const U: usize>(
         &mut self,
-        env: &mut dyn MultiGym<I, R, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S>,
+        env: &mut dyn MultiGym<I, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S>,
         num_timesteps: usize,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>>
     where
-        S: ObservationSpace<R, Item = Tensor<U, <S as TensorBatchTypes>::Kind>>,
-        Tensor<U, S::Kind>: NextRank<Next = Tensor<R, S::Kind>>,
-        FloatDType: Cast<2, S::Kind, OutputKind = Float>,
+        Tensor<R, M::InputKind>: ObservationBatch<Item = Tensor<U, M::InputKind>>
+            + PrevRank<Prev = Tensor<U, M::InputKind>>,
+        Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
+        FloatDType: Cast<2, M::InputKind, OutputKind = Float>,
     {
         let mut elapsed_timesteps = 0;
         let environment_count = env.num_envs();
@@ -924,13 +928,15 @@ where
     /// Processes a caller-collected transition with matching environment batch shapes.
     pub(crate) fn learn_from_timesteps<I, const U: usize>(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<U, S::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>>
     where
-        Tensor<U, S::Kind>: NextRank<Next = Tensor<R, S::Kind>>,
+        Tensor<R, M::InputKind>: ObservationBatch<Item = Tensor<U, M::InputKind>>
+            + PrevRank<Prev = Tensor<U, M::InputKind>>,
+        Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
     {
         let count = self.validate_timestep(observations, &actions, &step)?;
         self.experience_replay

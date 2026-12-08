@@ -5,24 +5,24 @@ use crate::spaces::{ActionSpace, ObservationSpace};
 use crate::tensor_rank::TensorBatchTypes;
 
 /// An ordered group of agents sharing a fixed batch of environment slots.
-/// `O` and `A` are batch ranks; kinds and devices follow each agent's spaces.
+/// `A` is the action batch rank; kinds and devices follow each agent's spaces.
 /// Episodes end jointly: `terminated` and `truncated` must be identical across agents.
 /// Ended slots auto-reset, retaining each agent's terminal observation.
-pub trait MultiAgentGym<I = (), const O: usize = 2, const A: usize = 2> {
+pub trait MultiAgentGym<I = (), const A: usize = 2> {
     type Error;
     type ActionSpace: ActionSpace<A>;
-    type ObservationSpace: ObservationSpace<O>;
+    type ObservationSpace: ObservationSpace;
 
     fn num_agents(&self) -> usize;
     fn num_envs(&self) -> usize;
     fn action_space(&self, agent: usize) -> Self::ActionSpace;
     fn observation_space(&self, agent: usize) -> Self::ObservationSpace;
 
-    /// Resets all slots, returning one `[num_envs, ...observation_shape]` batch per agent in agent order.
+    /// Resets all slots, returning one observation batch per agent in agent order.
     /// Reset before the first step. Observation dtype and device follow the agent's space.
     fn reset(
         &mut self,
-    ) -> Result<Vec<<Self::ObservationSpace as TensorBatchTypes>::Batch>, Self::Error>;
+    ) -> Result<Vec<<Self::ObservationSpace as ObservationSpace>::Batch>, Self::Error>;
 
     /// Steps with one `[num_envs, ...action_shape]` batch per agent in agent order.
     /// Returns one transition batch per agent, with joint flags and auto-reset observations.
@@ -32,7 +32,7 @@ pub trait MultiAgentGym<I = (), const O: usize = 2, const A: usize = 2> {
         &mut self,
         actions: Vec<<Self::ActionSpace as TensorBatchTypes>::Batch>,
     ) -> Result<
-        Vec<MultiGymStepInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>>,
+        Vec<MultiGymStepInfo<I, <Self::ObservationSpace as ObservationSpace>::Batch>>,
         Self::Error,
     >;
 }

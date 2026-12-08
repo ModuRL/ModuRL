@@ -35,6 +35,12 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: removed the observation rank const generic `O` from `ObservationSpace`, `Gym`, `MultiGym`, `MultiAgentGym`,
+  `PerfectStateGym`, `PerfectStateMultiGym`, `LegalActionsGym`, `LegalActionsMultiGym`, and gym wrappers (`VectorizedGymWrapper`,
+  `StackedMultiGym`, `MultithreadedVectorizedGymWrapper`, `MultithreadedStackedMultiGym`, `DeviceMultiGymWrapper`,
+  `InputMapMultiGymWrapper`, `OutputMapMultiGymWrapper`). `ObservationSpace` now declares `type Batch: ObservationBatch`
+  instead of inheriting `TensorBatchTypes<Batch = Tensor<O, Kind>>`, and `MultiGymStepInfo<I, B>` is parameterized by
+  batch type `B: ObservationBatch` (default `Tensor<2>`). `Agent<I, O, A>` retains `O` for now.
 - Added `ObservationBatch` and `ObservationBatchError` for fallible tensor batching and row selection.
   Implemented for single tensors. Vectorized, threaded, stacked, and device gym wrappers now use it.
   Their errors (`VectorizedGymError`, `StackedMultiGymError`, and `TensorMapMultiGymError`) add an
@@ -43,9 +49,10 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `Shape` is available in `modurl::prelude`.
   `Shape::Tuple` is metadata only for now; space traits still exchange single tensors.
 - Removed the combined `Space` trait. Implement `ActionSpace<A>` for action checks and sampling,
-  `ObservationSpace<O>` for observation checks, and `ActionMap<L, A>` for policy-to-environment conversion.
-- Both space roles have an associated tensor `Kind`. `ObservationSpace` has no associated error type;
-  `ActionSpace` retains `Error`. `contains()` returns `bool`, and `shape()` returns the item shape without a batch axis.
+  `ObservationSpace` for observation checks, and `ActionMap<L, A>` for policy-to-environment conversion.
+- Action spaces have an associated tensor `Kind` via `TensorBatchTypes`. `ObservationSpace` has an associated
+  `Batch: ObservationBatch` and no error type; `ActionSpace` retains `Error`. `contains()` returns `bool`,
+  and `shape()` returns the item shape without a batch axis.
 - `Discrete::new` returns `Result<Discrete, SpaceError>` and rejects category counts outside `1..=2^24`
   with `SpaceError::InvalidCategoryCount`. Sampling, policy decoding and the DQN/DDQN builders no longer re-check the count.
 - Removed unbatched `Space::sample`. Use `ActionSpace::sample_batch(batch_size, device)`.
@@ -86,10 +93,9 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
   The DDPG/TD3 log entry's `actor_learning_rate` is now optional and is `None` when the actor does not update.
 
-- `Gym`, `MultiGym`, and `Agent` gain observation and action rank parameters:
-  `Gym<I = (), O = 2, A = 2>`, `MultiGym<I = (), O = 2, A = 2>`, and `Agent<I = (), O = 2, A = 2>`.
-  These const parameters count batch axes even for `Gym`, whose step and reset values are unbatched.
-  `PrevRank` determines each unbatched tensor type.
+- `Gym`, `MultiGym`, and `Agent` gain action rank parameters (`Gym<I = (), A = 2>`, `MultiGym<I = (), A = 2>`, `Agent<I = (), O = 2, A = 2>`).
+  Action const parameters count batch axes even for `Gym`, whose step actions are unbatched (`PrevRank` determines each unbatched action tensor type).
+  Observation spaces determine their own batch and item types via `ObservationSpace::Batch: ObservationBatch`; `Agent` temporarily retains `O`.
 - `Gym` and `MultiGym` replace `SpaceError` and boxed combined spaces with associated `ActionSpace` and `ObservationSpace` types.
   Their space accessors return those types directly. Trait objects must specify both associated space types.
   `Agent` also adds associated space types. Its action-space error is `ActionSpace::Error`; `Agent::SpaceError` is removed.
@@ -107,27 +113,26 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   An episode still ends when either flag is set; the rename does not change bootstrapping.
 - Renamed `MultiGymStepInfo::states` to `observations`, `terminal_states` to `terminal_observations`,
   and `transition_next_states()` to `transition_next_observations()`.
-  `MultiGymStepInfo<I, T>` uses an unbatched terminal tensor type `T` and stores batched observations as `T::Next`.
-  Rewards are Float `Tensor<1>`; termination and truncation remain separate host flags.
+  `MultiGymStepInfo<I, B>` uses a batched observation type `B: ObservationBatch` and stores terminal observations as `Option<B::Item>`.
+  Rewards are Float `Tensor<2>` shaped `[num_envs, 1]`; termination and truncation remain separate host flags.
   The renamed transition helper returns a tensor directly instead of `candle_core::Result<Tensor>`.
 - Vectorized environments retain auto-reset behavior and save terminal observations for transition targets.
   Call the transition helper when targets must use the final observation instead of the reset observation.
-- `VectorizedGymWrapper<G, I, BO, BA>` gains batch-rank parameters.
+- `VectorizedGymWrapper<G, I, BA>` gains an action batch-rank parameter.
   `new(Vec<G>)` now returns `Result` and rejects an empty environment list.
   `From<Vec<G>>` is replaced by `TryFrom<Vec<G>>`; `From<G>` remains available for one environment.
   `envs()` and `envs_mut()` now return slices instead of references to `Vec`.
-- `StackedMultiGym<G, I, O, A>` gains rank parameters and retains fallible construction and `TryFrom<Vec<G>>`.
+- `StackedMultiGym<G, I, A>` gains an action rank parameter and retains fallible construction and `TryFrom<Vec<G>>`.
   Inner groups must have matching item shapes and nonzero slot counts.
 - Threaded wrappers infer space types from the inner environment instead of taking public space-type and space-error parameters.
-  Their type forms are `MultithreadedStackedMultiGym<G, I, O, A>` and
-  `MultithreadedVectorizedGymWrapper<G, I, BO, BA>`.
+  Their type forms are `MultithreadedStackedMultiGym<G, I, A>` and
+  `MultithreadedVectorizedGymWrapper<G, I, BA>`.
   Constructors take the associated space values; threaded vectorized construction now returns `Result` and rejects an empty list.
   These wrappers remain behind `multithreading`.
 - Updated `VectorizedGymError` and `StackedMultiGymError` for the Burn interfaces.
-  Removed `Batch` and `InvalidActionBatch` from both enums, and `ChangedBatchSize` and `InvalidOutputShape` from stacked errors.
+  Removed `Batch` from both enums.
   Added `VectorizedGymError::Empty` and feature-gated `WorkerDisconnected` variants for threaded failures.
-  Added `StackedMultiGymError::NonLeafObservationShape` for non-leaf observation
-  shapes during construction. The `expected` and `actual` fields of
+  The `expected` and `actual` fields of
   `StackedMultiGymError::IncompatibleObservationShape` and
   `StackedMultiGymError::IncompatibleActionShape` now use `Shape` instead of `Vec<usize>`.
   Candle tensor-error conversions are removed;

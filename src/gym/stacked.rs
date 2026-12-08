@@ -12,8 +12,6 @@ use std::marker::PhantomData;
 pub enum StackedMultiGymError<E> {
     #[error("observation batching failed: {0}")]
     ObservationBatch(#[from] ObservationBatchError),
-    #[error("observation space must have a leaf shape")]
-    NonLeafObservationShape,
     #[error("at least one inner gym is required")]
     Empty,
     #[error("inner gym {gym_index} reported no batch slots")]
@@ -65,16 +63,16 @@ pub enum StackedMultiGymError<E> {
 /// Flattens homogeneous MultiGym batches while preserving the order within each group.
 /// Actions `[total_size, ...action_shape]` split into contiguous groups; observation batches concatenate on the same axis.
 /// Inner gyms retain their auto-reset behavior. Reset the stack after an error because earlier groups may have advanced.
-pub struct StackedMultiGym<G, I = (), const O: usize = 2, const A: usize = 2> {
+pub struct StackedMultiGym<G, I = (), const A: usize = 2> {
     gyms: Vec<G>,
     group_offsets: Vec<usize>,
-    observation_shape: Vec<usize>,
+    observation_shape: Shape,
     _info: PhantomData<fn() -> I>,
 }
 
-impl<G, I, const O: usize, const A: usize> StackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize> StackedMultiGym<G, I, A>
 where
-    G: MultiGym<I, O, A>,
+    G: MultiGym<I, A>,
 {
     /// Connects nonempty groups with matching observation and action item shapes.
     pub fn new(gyms: Vec<G>) -> Result<Self, StackedMultiGymError<G::Error>> {
@@ -88,10 +86,6 @@ where
         let observation_shape = first.observation_space().shape();
         let action_shape = first.action_space().shape();
         let group_offsets = batch_offsets(&groups, &observation_shape, &action_shape)?;
-        let observation_shape = observation_shape
-            .as_leaf()
-            .ok_or(StackedMultiGymError::NonLeafObservationShape)?
-            .to_vec();
         Ok(Self {
             gyms,
             group_offsets,
@@ -140,9 +134,9 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize> TryFrom<Vec<G>> for StackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize> TryFrom<Vec<G>> for StackedMultiGym<G, I, A>
 where
-    G: MultiGym<I, O, A>,
+    G: MultiGym<I, A>,
 {
     type Error = StackedMultiGymError<G::Error>;
 
@@ -151,23 +145,21 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize> MultiGym<I, O, A> for StackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize> MultiGym<I, A> for StackedMultiGym<G, I, A>
 where
-    G: MultiGym<I, O, A>,
-    <G::ObservationSpace as TensorBatchTypes>::Batch:
-        ObservationBatch<Item = <G::ObservationSpace as TensorBatchTypes>::Item>,
+    G: MultiGym<I, A>,
 {
     type Error = StackedMultiGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
     /// Splits rank-`A` actions `[total_size, ...action_shape]` across groups without removing the batch axis.
-    /// Concatenates rank-`O` observations `[group_size, ...observation_shape]` and rewards `[group_size, 1]` in group order.
-    /// Validates the action batch, output shapes, and metadata lengths before concatenating. Dtype and device follow the inner gyms' contracts.
+    /// Concatenates group observation batches and rewards `[group_size, 1]` in group order.
+    /// Validates the action batch, observation batch sizes, and metadata lengths before concatenating. Dtype and device follow the inner gyms' contracts.
     fn step(
         &mut self,
         action: <G::ActionSpace as TensorBatchTypes>::Batch,
-    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error>
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
     {
         self.validate_batch_sizes()?;
         let expected = self.num_envs();
@@ -185,13 +177,7 @@ where
                     .map_err(|error| StackedMultiGymError::Inner { gym_index, error })?,
             );
         }
-        combine_steps::<
-            I,
-            <G::ObservationSpace as TensorBatchTypes>::Item,
-            O,
-            <G::ObservationSpace as TensorBatchTypes>::Kind,
-            G::Error,
-        >(steps, &self.group_offsets, &self.observation_shape)
+        combine_steps(steps, &self.group_offsets, &self.observation_shape)
     }
 
     fn action_space(&self) -> Self::ActionSpace {
@@ -206,19 +192,19 @@ where
         self.group_offsets[self.group_offsets.len() - 1]
     }
 
-    /// Validates each reset observation batch/item shape before concatenating to `[total_size, ...observation_shape]`.
+    /// Validates each reset observation batch size before concatenating across groups.
     /// Observation kind, dtype, and device follow the inner gyms. Gradient paths are preserved.
-    fn reset(&mut self) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, Self::Error> {
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         self.validate_batch_sizes()?;
         let mut observations = Vec::with_capacity(self.gyms.len());
         for (gym_index, gym) in self.gyms.iter_mut().enumerate() {
             let observation = gym
                 .reset()
                 .map_err(|error| StackedMultiGymError::Inner { gym_index, error })?;
-            super::validate_group_observations(
+            super::validate_group_observation_shape(
                 gym_index,
                 "reset observations",
-                &observation.dims(),
+                &observation,
                 super::group_size(&self.group_offsets, gym_index),
                 &self.observation_shape,
             )?;
@@ -228,12 +214,9 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize> PerfectStateMultiGym<I, O, A>
-    for StackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize> PerfectStateMultiGym<I, A> for StackedMultiGym<G, I, A>
 where
-    G: PerfectStateMultiGym<I, O, A>,
-    <G::ObservationSpace as TensorBatchTypes>::Batch:
-        ObservationBatch<Item = <G::ObservationSpace as TensorBatchTypes>::Item>,
+    G: PerfectStateMultiGym<I, A>,
 {
     type State = G::State;
 
@@ -252,11 +235,9 @@ where
     }
 }
 
-impl<G, I, const O: usize> LegalActionsMultiGym<I, O> for StackedMultiGym<G, I, O, 2>
+impl<G, I> LegalActionsMultiGym<I> for StackedMultiGym<G, I, 2>
 where
-    G: LegalActionsMultiGym<I, O>,
-    <G::ObservationSpace as TensorBatchTypes>::Batch:
-        ObservationBatch<Item = <G::ObservationSpace as TensorBatchTypes>::Item>,
+    G: LegalActionsMultiGym<I>,
 {
     fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
         let (gym_index, local_slot) = self.locate_slot(slot)?;
@@ -297,7 +278,7 @@ mod tests {
 
     #[test]
     fn stacked_slots_restore_independently_across_groups() {
-        assert_slot_round_trip::<_, (), 2, 2>(
+        assert_slot_round_trip::<_, (), 2>(
             || {
                 StackedMultiGym::new(vec![
                     VectorizedGymWrapper::new(vec![StateTestGym::new(11)]).unwrap(),
@@ -472,7 +453,7 @@ mod tests {
     #[test]
     fn constructors_report_empty_groups_and_incompatible_spaces() {
         assert!(matches!(
-            StackedMultiGym::<GroupEnv, SlotInfo, 2, 2>::new(vec![]),
+            StackedMultiGym::<GroupEnv, SlotInfo, 2>::new(vec![]),
             Err(StackedMultiGymError::Empty)
         ));
         assert!(matches!(
@@ -547,6 +528,67 @@ mod tests {
                 expected,
                 actual,
             }) if expected == vec![2, 3] && actual == vec![1, 3]
+        ));
+    }
+
+    #[test]
+    fn stacked_multi_gym_rejects_uniform_wrong_item_shape_across_groups() {
+        use crate::spaces::BoxSpace;
+
+        struct WrongItemShapeGroup;
+
+        impl MultiGym for WrongItemShapeGroup {
+            type Error = Infallible;
+            type ActionSpace = BoxSpace<2>;
+            type ObservationSpace = BoxSpace<2>;
+
+            /// Accepts actions shaped `[1, 1]` and returns wrong-shape observations `[1, 3]`.
+            fn step(&mut self, _: Tensor<2>) -> Result<MultiGymStepInfo, Infallible> {
+                Ok(MultiGymStepInfo {
+                    observations: Tensor::zeros([1, 3], &Device::flex()),
+                    rewards: Tensor::zeros([1, 1], &Device::flex()),
+                    infos: vec![()],
+                    terminated: vec![false],
+                    truncated: vec![false],
+                    terminal_observations: vec![None],
+                })
+            }
+
+            fn action_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 1], &Device::flex())
+            }
+
+            fn observation_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 2], &Device::flex())
+            }
+
+            fn num_envs(&self) -> usize {
+                1
+            }
+
+            fn reset(&mut self) -> Result<Tensor<2>, Infallible> {
+                Ok(Tensor::zeros([1, 3], &Device::flex()))
+            }
+        }
+
+        let mut env = StackedMultiGym::new(vec![WrongItemShapeGroup, WrongItemShapeGroup]).unwrap();
+        assert!(matches!(
+            env.reset(),
+            Err(StackedMultiGymError::InvalidOutputShape {
+                gym_index: 0,
+                field: "reset observations",
+                expected,
+                actual,
+            }) if expected == vec![1, 2] && actual == vec![1, 3]
+        ));
+        assert!(matches!(
+            env.step(Tensor::zeros([2, 1], &Device::flex())),
+            Err(StackedMultiGymError::InvalidOutputShape {
+                gym_index: 0,
+                field: "observations",
+                expected,
+                actual,
+            }) if expected == vec![1, 2] && actual == vec![1, 3]
         ));
     }
 

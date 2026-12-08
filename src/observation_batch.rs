@@ -1,14 +1,17 @@
 //! Operations on observation tensors with a leading environment batch axis.
 
+use crate::spaces::Shape;
 use crate::tensor_rank::PrevRank;
 use burn::tensor::{
     Bool, DType, Device, Int, IntDType, Slice, Tensor, TensorReadError,
     kind::{Autodiff, Kind},
 };
 use std::fmt::Debug;
+use std::ops::Range;
 
 /// Observation batches shaped `[batch_size, ...item_shape]`.
-/// Batching and indexing preserve gradients until `without_autodiff` is called.
+/// Nonempty batching and indexing preserve gradients until `without_autodiff` is called;
+/// empty slices and empty selections do not preserve gradients.
 pub trait ObservationBatch: Clone + Debug + Send + Sized {
     /// One environment's observation, without the batch axis.
     type Item: Clone + Debug + Send;
@@ -20,10 +23,20 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
     /// Selects `[selection_size, ...item_shape]` using in-range indices on the batch's device.
     /// Reads indices to check their bounds; an empty selection returns an empty batch.
     fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError>;
+    /// Returns a contiguous row slice `[range.len(), ...item_shape]` without host readback.
+    /// An empty in-range slice returns an empty batch preserving item shape, dtype, and device,
+    /// or `UnsupportedDType` for quantized tensors.
+    fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError>;
     /// Returns one item at an in-range batch index.
     fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError>;
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
+    /// Returns the unbatched item shape tree (without the leading batch axis).
+    fn item_shape(&self) -> Shape;
+    /// Returns the device holding this batch.
+    fn device(&self) -> Device;
+    /// Returns the device holding a single unbatched observation item.
+    fn item_device(item: &Self::Item) -> Device;
     /// Moves the batch to a device supporting its numeric dtype, preserving shape and kind.
     /// Cross-device Bool transfers use the destination's default Bool storage dtype.
     fn to_device(self, device: &Device) -> Self;
@@ -52,6 +65,8 @@ pub enum ObservationBatchError {
     DeviceMismatch,
     #[error("row index {index} is outside a batch of size {batch_size}")]
     IndexOutOfBounds { index: i128, batch_size: usize },
+    #[error("empty observation batch slice is not supported for dtype {dtype:?}")]
+    UnsupportedDType { dtype: DType },
     #[error("reading row indices failed: {0}")]
     TensorRead(#[from] TensorReadError),
 }
@@ -114,6 +129,27 @@ where
         Ok(Tensor::select(self, 0, indices))
     }
 
+    fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+        let batch_size = self.batch_size();
+        if range.start > range.end || range.end > batch_size {
+            return Err(ObservationBatchError::IndexOutOfBounds {
+                index: range.end.max(range.start) as i128,
+                batch_size,
+            });
+        }
+        if range.is_empty() {
+            if matches!(self.dtype(), DType::QFloat(_)) {
+                return Err(ObservationBatchError::UnsupportedDType {
+                    dtype: self.dtype(),
+                });
+            }
+            let mut shape = self.dims();
+            shape[0] = 0;
+            return Ok(Tensor::empty(shape, (&self.device(), self.dtype())));
+        }
+        Ok(self.clone().slice([Slice::from(range)]))
+    }
+
     fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
         let batch_size = self.batch_size();
         if index >= batch_size {
@@ -130,6 +166,18 @@ where
 
     fn batch_size(&self) -> usize {
         self.dims()[0]
+    }
+
+    fn item_shape(&self) -> Shape {
+        Shape::Leaf(self.dims()[1..].to_vec())
+    }
+
+    fn device(&self) -> Device {
+        Tensor::device(self)
+    }
+
+    fn item_device(item: &Self::Item) -> Device {
+        Tensor::device(item)
     }
 
     fn to_device(self, device: &Device) -> Self {
@@ -471,5 +519,60 @@ mod tests {
         let device = Device::flex();
         exercise_index_errors(Tensor::<2>::zeros([2, 2], &device));
         exercise_index_errors(Tensor::<2, Int>::zeros([2, 2], (&device, DType::U8)));
+    }
+
+    #[test]
+    fn slice_rows_and_metadata_preserve_layout_for_float_int_and_bool() {
+        let device = Device::flex();
+        let float_batch = Tensor::<2>::from_data([[1.0f32, 2.0], [3.0, 4.0], [5.0, 6.0]], &device);
+        assert_eq!(
+            ObservationBatch::item_shape(&float_batch),
+            Shape::Leaf(vec![2])
+        );
+        assert_eq!(ObservationBatch::device(&float_batch), device);
+        assert_eq!(
+            <Tensor<2> as ObservationBatch>::item_device(&Tensor::zeros([2], &device)),
+            device
+        );
+        let sliced = ObservationBatch::slice_rows(&float_batch, 1..3).unwrap();
+        assert_eq!(sliced.dims(), [2, 2]);
+        assert_eq!(
+            sliced.into_data().try_to_vec::<f32>().unwrap(),
+            vec![3.0, 4.0, 5.0, 6.0]
+        );
+        let empty = ObservationBatch::slice_rows(&float_batch, 2..2).unwrap();
+        assert_eq!(empty.dims(), [0, 2]);
+        assert!(matches!(
+            ObservationBatch::slice_rows(&float_batch, 2..4),
+            Err(ObservationBatchError::IndexOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            ObservationBatch::slice_rows(&float_batch, Range { start: 2, end: 1 }),
+            Err(ObservationBatchError::IndexOutOfBounds { .. })
+        ));
+
+        let bool_batch =
+            Tensor::<2, Bool>::from_data([[true, false], [false, true], [true, true]], &device);
+        let bool_sliced = ObservationBatch::slice_rows(&bool_batch, 0..2).unwrap();
+        assert_eq!(bool_sliced.dims(), [2, 2]);
+        assert_eq!(
+            bool_sliced.into_data().try_to_vec::<bool>().unwrap(),
+            vec![true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn empty_slice_rows_on_quantized_tensor_returns_typed_error() {
+        use burn::tensor::quantization::QuantScheme;
+
+        let device = Device::flex();
+        let tensor = Tensor::<2>::from_data([[1.0f32, 2.0], [3.0, 4.0]], &device);
+        let quantized = tensor.quantize_dynamic(&QuantScheme::default());
+        assert!(matches!(
+            ObservationBatch::slice_rows(&quantized, 1..1),
+            Err(ObservationBatchError::UnsupportedDType {
+                dtype: DType::QFloat(_)
+            })
+        ));
     }
 }

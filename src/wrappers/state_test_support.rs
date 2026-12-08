@@ -5,7 +5,8 @@ use rand::{RngExt, SeedableRng, rngs::Xoshiro256PlusPlus};
 
 use crate::{
     gym::{Gym, LegalActionsGym, PerfectStateGym, PerfectStateMultiGym, ResetInfo, StepInfo},
-    spaces::{BoxSpace, Discrete},
+    observation_batch::ObservationBatch,
+    spaces::{BoxSpace, Discrete, ObservationSpace},
     tensor_rank::TensorBatchTypes,
 };
 
@@ -87,15 +88,17 @@ pub(crate) fn action() -> Tensor<1, Int> {
     Tensor::from_data([0i32], &Device::flex())
 }
 
-pub(super) fn assert_state_round_trip<G, I, const O: usize, const A: usize, T>(
+pub(super) fn assert_state_round_trip<G, I, const A: usize, T>(
     mut gym: G,
     action: <G::ActionSpace as TensorBatchTypes>::Item,
     prefix_steps: usize,
     replay_steps: usize,
-    observation_data: impl Fn(<G::ObservationSpace as TensorBatchTypes>::Item) -> TensorData,
+    observation_data: impl Fn(
+        <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+    ) -> TensorData,
     project_info: impl Fn(&I) -> T,
 ) where
-    G: PerfectStateGym<I, O, A>,
+    G: PerfectStateGym<I, A>,
     G::Error: std::fmt::Debug,
     <G::ActionSpace as TensorBatchTypes>::Item: Clone,
     T: std::fmt::Debug + PartialEq,
@@ -138,14 +141,15 @@ struct SlotStepRecord {
     reward_rows: Vec<TensorData>,
 }
 
-pub(crate) fn assert_slot_round_trip<G, I, const O: usize, const A: usize>(
+pub(crate) fn assert_slot_round_trip<G, I, const A: usize>(
     make: impl Fn() -> G,
     actions: <G::ActionSpace as TensorBatchTypes>::Batch,
     slot: usize,
     prefix_steps: usize,
     replay_steps: usize,
 ) where
-    G: PerfectStateMultiGym<I, O, A>,
+    G: PerfectStateMultiGym<I, A>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<2>>,
     G::Error: std::fmt::Debug,
 {
     let mut a = make();

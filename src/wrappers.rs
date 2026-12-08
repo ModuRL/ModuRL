@@ -3,8 +3,8 @@
 //! The modules group observation transformations, reward transformations, and episode controls.
 
 use crate::observation_batch::{ObservationBatch, ObservationBatchError};
-use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
-use burn::tensor::{Device, Int, Slice, Tensor, kind::Basic};
+use crate::tensor_rank::TensorBatchTypes;
+use burn::tensor::{Device, Int, Tensor, kind::Basic};
 use std::convert::Infallible;
 
 use crate::{
@@ -32,9 +32,9 @@ pub struct InputMapMultiGymWrapper<G, F> {
 impl<G, F> InputMapMultiGymWrapper<G, F> {
     /// Creates a callback for rank-`A` actions `[num_envs, ...action_shape]` in the inner action kind.
     /// The callback must preserve the layout and meet the inner gym's dtype and device requirements.
-    pub fn new<I, E, const O: usize, const A: usize>(gym: G, map_input: F) -> Self
+    pub fn new<I, E, const A: usize>(gym: G, map_input: F) -> Self
     where
-        G: MultiGym<I, O, A>,
+        G: MultiGym<I, A>,
         F: FnMut(
             Tensor<A, <G::ActionSpace as TensorBatchTypes>::Kind>,
         ) -> Result<Tensor<A, <G::ActionSpace as TensorBatchTypes>::Kind>, E>,
@@ -55,9 +55,9 @@ impl<G, F> InputMapMultiGymWrapper<G, F> {
     }
 }
 
-impl<G, F, I, E, const O: usize, const A: usize> MultiGym<I, O, A> for InputMapMultiGymWrapper<G, F>
+impl<G, F, I, E, const A: usize> MultiGym<I, A> for InputMapMultiGymWrapper<G, F>
 where
-    G: MultiGym<I, O, A>,
+    G: MultiGym<I, A>,
     F: FnMut(
         <G::ActionSpace as TensorBatchTypes>::Batch,
     ) -> Result<<G::ActionSpace as TensorBatchTypes>::Batch, E>,
@@ -66,19 +66,19 @@ where
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Maps rank-`A` actions `[num_envs, ...action_shape]` and returns rank-`O` observations `[num_envs, ...observation_shape]`.
-    /// Terminal observations omit the batch axis; rewards keep `[num_envs, 1]`. Output kinds, dtypes, and devices remain unchanged.
+    /// Maps rank-`A` actions `[num_envs, ...action_shape]` and forwards the inner gym's observations.
+    /// Rewards keep `[num_envs, 1]`. Output kinds, dtypes, and devices remain unchanged.
     fn step(
         &mut self,
         action: <G::ActionSpace as TensorBatchTypes>::Batch,
-    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error>
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
     {
         let action = (self.map_input)(action).map_err(TensorMapMultiGymError::Mapping)?;
         self.gym.step(action).map_err(TensorMapMultiGymError::Gym)
     }
 
-    /// Returns unchanged rank-`O` observations `[num_envs, ...observation_shape]` in the inner kind, dtype, and device.
-    fn reset(&mut self) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, Self::Error> {
+    /// Returns unchanged reset observations in the inner kind, dtype, and device.
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         self.gym.reset().map_err(TensorMapMultiGymError::Gym)
     }
 
@@ -95,10 +95,9 @@ where
     }
 }
 
-impl<G, F, I, E, const O: usize, const A: usize> PerfectStateMultiGym<I, O, A>
-    for InputMapMultiGymWrapper<G, F>
+impl<G, F, I, E, const A: usize> PerfectStateMultiGym<I, A> for InputMapMultiGymWrapper<G, F>
 where
-    G: PerfectStateMultiGym<I, O, A>,
+    G: PerfectStateMultiGym<I, A>,
     F: FnMut(
         <G::ActionSpace as TensorBatchTypes>::Batch,
     ) -> Result<<G::ActionSpace as TensorBatchTypes>::Batch, E>,
@@ -118,9 +117,9 @@ where
     }
 }
 
-impl<G, F, I, E, const O: usize> LegalActionsMultiGym<I, O> for InputMapMultiGymWrapper<G, F>
+impl<G, F, I, E> LegalActionsMultiGym<I> for InputMapMultiGymWrapper<G, F>
 where
-    G: LegalActionsMultiGym<I, O>,
+    G: LegalActionsMultiGym<I>,
     F: FnMut(
         <G::ActionSpace as TensorBatchTypes>::Batch,
     ) -> Result<<G::ActionSpace as TensorBatchTypes>::Batch, E>,
@@ -141,23 +140,19 @@ pub struct OutputMapMultiGymWrapper<G, FReset, FStep> {
 }
 
 impl<G, FReset, FStep> OutputMapMultiGymWrapper<G, FReset, FStep> {
-    /// Creates callbacks for rank-`O` observations `[num_envs, ...observation_shape]` and complete step results.
-    /// Step callbacks also receive rewards `[num_envs, 1]` and terminal observations without the batch axis.
+    /// Creates callbacks for batched reset observations and complete step results.
+    /// Step callbacks also receive rewards `[num_envs, 1]` and unbatched terminal observations.
     /// Callbacks must preserve layouts and native kinds; they control output dtypes and devices.
-    pub fn new<I, E, const O: usize, const A: usize>(
-        gym: G,
-        map_reset: FReset,
-        map_step: FStep,
-    ) -> Self
+    pub fn new<I, E, const A: usize>(gym: G, map_reset: FReset, map_step: FStep) -> Self
     where
-        G: MultiGym<I, O, A>,
+        G: MultiGym<I, A>,
         FReset: FnMut(
-            <G::ObservationSpace as TensorBatchTypes>::Batch,
-        ) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, E>,
+            <G::ObservationSpace as ObservationSpace>::Batch,
+        ) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, E>,
         FStep: FnMut(
-            MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>,
+            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
         ) -> Result<
-            MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>,
+            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
             E,
         >,
     {
@@ -181,35 +176,36 @@ impl<G, FReset, FStep> OutputMapMultiGymWrapper<G, FReset, FStep> {
     }
 }
 
-impl<G, FReset, FStep, I, E, const O: usize, const A: usize> MultiGym<I, O, A>
+impl<G, FReset, FStep, I, E, const A: usize> MultiGym<I, A>
     for OutputMapMultiGymWrapper<G, FReset, FStep>
 where
-    G: MultiGym<I, O, A>,
+    G: MultiGym<I, A>,
     FReset: FnMut(
-        <G::ObservationSpace as TensorBatchTypes>::Batch,
-    ) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, E>,
-    FStep: FnMut(
-        MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>,
-    )
-        -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, E>,
+        <G::ObservationSpace as ObservationSpace>::Batch,
+    ) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, E>,
+    FStep:
+        FnMut(
+            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
+        )
+            -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, E>,
 {
     type Error = TensorMapMultiGymError<G::Error, E>;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
     /// Forwards rank-`A` actions `[num_envs, ...action_shape]` and maps the complete step result.
-    /// Observations retain rank `O`, rewards retain `[num_envs, 1]`, and terminal observations omit the batch axis.
+    /// Rewards retain `[num_envs, 1]`, and terminal observations remain unbatched.
     fn step(
         &mut self,
         action: <G::ActionSpace as TensorBatchTypes>::Batch,
-    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error>
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
     {
         let step = self.gym.step(action).map_err(TensorMapMultiGymError::Gym)?;
         (self.map_step)(step).map_err(TensorMapMultiGymError::Mapping)
     }
 
-    /// Maps rank-`O` reset observations `[num_envs, ...observation_shape]` without changing the layout or kind.
-    fn reset(&mut self) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, Self::Error> {
+    /// Maps reset observation batches without changing the layout or kind.
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         let observations = self.gym.reset().map_err(TensorMapMultiGymError::Gym)?;
         (self.map_reset)(observations).map_err(TensorMapMultiGymError::Mapping)
     }
@@ -227,17 +223,18 @@ where
     }
 }
 
-impl<G, FReset, FStep, I, E, const O: usize, const A: usize> PerfectStateMultiGym<I, O, A>
+impl<G, FReset, FStep, I, E, const A: usize> PerfectStateMultiGym<I, A>
     for OutputMapMultiGymWrapper<G, FReset, FStep>
 where
-    G: PerfectStateMultiGym<I, O, A>,
+    G: PerfectStateMultiGym<I, A>,
     FReset: FnMut(
-        <G::ObservationSpace as TensorBatchTypes>::Batch,
-    ) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, E>,
-    FStep: FnMut(
-        MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>,
-    )
-        -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, E>,
+        <G::ObservationSpace as ObservationSpace>::Batch,
+    ) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, E>,
+    FStep:
+        FnMut(
+            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
+        )
+            -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, E>,
 {
     type State = G::State;
 
@@ -254,17 +251,17 @@ where
     }
 }
 
-impl<G, FReset, FStep, I, E, const O: usize> LegalActionsMultiGym<I, O>
-    for OutputMapMultiGymWrapper<G, FReset, FStep>
+impl<G, FReset, FStep, I, E> LegalActionsMultiGym<I> for OutputMapMultiGymWrapper<G, FReset, FStep>
 where
-    G: LegalActionsMultiGym<I, O>,
+    G: LegalActionsMultiGym<I>,
     FReset: FnMut(
-        <G::ObservationSpace as TensorBatchTypes>::Batch,
-    ) -> Result<<G::ObservationSpace as TensorBatchTypes>::Batch, E>,
-    FStep: FnMut(
-        MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>,
-    )
-        -> Result<MultiGymStepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, E>,
+        <G::ObservationSpace as ObservationSpace>::Batch,
+    ) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, E>,
+    FStep:
+        FnMut(
+            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
+        )
+            -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, E>,
 {
     fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
         self.gym
@@ -273,36 +270,37 @@ where
     }
 }
 
-/// Transfers observations `[num_envs, ...observation_shape]` and unbatched rank-`U` terminal observations in one packed tensor.
-/// Adds and removes the terminal batch axis, preserving kind, dtype, item axes, and gradients; scalar values use `[1]`.
-fn transfer_batched_observations<I, const O: usize, K: Basic, const U: usize>(
-    step: &mut MultiGymStepInfo<I, Tensor<U, K>>,
+/// Transfers batched observations and unbatched terminal observations to `device` in one packed batch.
+fn transfer_batched_observations<I, B: ObservationBatch>(
+    step: &mut MultiGymStepInfo<I, B>,
     device: &Device,
-) -> Result<(), ObservationBatchError>
-where
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
-    Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>>,
-{
-    let count = ObservationBatch::batch_size(&step.observations);
+) -> Result<(), ObservationBatchError> {
+    if step.observations.device() == *device
+        && step
+            .terminal_observations
+            .iter()
+            .flatten()
+            .all(|obs| B::item_device(obs) == *device)
+    {
+        return Ok(());
+    }
+    let count = step.observations.batch_size();
     let terminals: Vec<_> = step
         .terminal_observations
         .iter()
         .flatten()
         .cloned()
         .collect();
+    if terminals.is_empty() {
+        step.observations = step.observations.clone().to_device(device);
+        return Ok(());
+    }
     // Pack terminal rows with current observations so one transfer supplies both next-observation layouts.
-    let packed = if terminals.is_empty() {
-        step.observations.clone()
-    } else {
-        ObservationBatch::cat(vec![
-            step.observations.clone(),
-            <Tensor<O, K> as ObservationBatch>::stack(terminals)?,
-        ])?
-    };
-    let packed = ObservationBatch::to_device(packed, device);
-    step.observations = packed.clone().slice([Slice::from(0..count)]);
+    let packed = ObservationBatch::cat(vec![step.observations.clone(), B::stack(terminals)?])?;
+    let packed = packed.to_device(device);
+    step.observations = packed.slice_rows(0..count)?;
     for (offset, observation) in step.terminal_observations.iter_mut().flatten().enumerate() {
-        *observation = ObservationBatch::row(&packed, count + offset)?;
+        *observation = packed.row(count + offset)?;
     }
     Ok(())
 }
@@ -337,37 +335,32 @@ impl<G> DeviceMultiGymWrapper<G> {
     }
 }
 
-impl<G, I, const O: usize, const A: usize, const U: usize, K: Basic, AK: Basic> MultiGym<I, O, A>
-    for DeviceMultiGymWrapper<G>
+impl<G, I, const A: usize, AK: Basic> MultiGym<I, A> for DeviceMultiGymWrapper<G>
 where
-    G: MultiGym<I, O, A>,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: MultiGym<I, A>,
     G::ActionSpace: ActionSpace<A, Kind = AK>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>> + ObservationBatch<Item = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
 {
     type Error = TensorMapMultiGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
     /// Transfers rank-`A` actions `[num_envs, ...action_shape]` to the environment device.
-    /// Returns rank-`O` observations, rewards `[num_envs, 1]`, and unbatched rank-`U` terminal observations on the agent device.
+    /// Returns observations, rewards `[num_envs, 1]`, and unbatched terminal observations on the agent device.
     /// Preserves tensor kinds, dtypes, item axes, and gradients.
     fn step(
         &mut self,
         action: Tensor<A, AK>,
-    ) -> Result<MultiGymStepInfo<I, Tensor<U, K>>, Self::Error> {
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
+    {
         let action = action.to_device(&self.environment_device);
         let mut step = self.gym.step(action).map_err(TensorMapMultiGymError::Gym)?;
-        if step.observations.device() != self.agent_device {
-            transfer_batched_observations(&mut step, &self.agent_device)?;
-        }
+        transfer_batched_observations(&mut step, &self.agent_device)?;
         step.rewards = step.rewards.to_device(&self.agent_device);
         Ok(step)
     }
 
-    /// Transfers rank-`O` reset observations `[num_envs, ...observation_shape]` to the agent device, preserving kind and dtype.
-    fn reset(&mut self) -> Result<Tensor<O, K>, Self::Error> {
+    /// Transfers reset observations to the agent device, preserving kind and dtype.
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         Ok(ObservationBatch::to_device(
             self.gym.reset().map_err(TensorMapMultiGymError::Gym)?,
             &self.agent_device,
@@ -387,14 +380,10 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize, const U: usize, K: Basic, AK: Basic>
-    PerfectStateMultiGym<I, O, A> for DeviceMultiGymWrapper<G>
+impl<G, I, const A: usize, AK: Basic> PerfectStateMultiGym<I, A> for DeviceMultiGymWrapper<G>
 where
-    G: PerfectStateMultiGym<I, O, A>,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: PerfectStateMultiGym<I, A>,
     G::ActionSpace: ActionSpace<A, Kind = AK>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>> + ObservationBatch<Item = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
 {
     type State = G::State;
 
@@ -411,14 +400,10 @@ where
     }
 }
 
-impl<G, I, const O: usize, const U: usize, K: Basic> LegalActionsMultiGym<I, O>
-    for DeviceMultiGymWrapper<G>
+impl<G, I> LegalActionsMultiGym<I> for DeviceMultiGymWrapper<G>
 where
-    G: LegalActionsMultiGym<I, O>,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: LegalActionsMultiGym<I>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>> + ObservationBatch<Item = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
 {
     fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
         self.gym
@@ -459,11 +444,11 @@ mod tests {
     use super::*;
     use crate::spaces::BoxSpace;
     use crate::wrappers::state_test_support::{StateTestGym, assert_slot_round_trip};
-    use burn::tensor::{Bool, DType, Int, TensorData};
+    use burn::tensor::{Bool, DType, Int, Slice, TensorData};
 
     #[test]
     fn input_map_multi_gym_preserves_slot_state() {
-        assert_slot_round_trip::<_, (), 2, 2>(
+        assert_slot_round_trip::<_, (), 2>(
             || {
                 InputMapMultiGymWrapper::new(
                     crate::gym::VectorizedGymWrapper::new(vec![
@@ -483,7 +468,7 @@ mod tests {
 
     #[test]
     fn output_map_multi_gym_preserves_slot_state() {
-        assert_slot_round_trip::<_, (), 2, 2>(
+        assert_slot_round_trip::<_, (), 2>(
             || {
                 OutputMapMultiGymWrapper::new(
                     crate::gym::VectorizedGymWrapper::new(vec![
@@ -504,7 +489,7 @@ mod tests {
 
     #[test]
     fn device_multi_gym_preserves_slot_state() {
-        assert_slot_round_trip::<_, (), 2, 2>(
+        assert_slot_round_trip::<_, (), 2>(
             || {
                 DeviceMultiGymWrapper::new(
                     crate::gym::VectorizedGymWrapper::new(vec![
@@ -709,7 +694,7 @@ mod tests {
     #[test]
     fn packed_transfer_preserves_scalar_integer_and_boolean_layouts() {
         let device = Device::flex();
-        let mut integers = MultiGymStepInfo::<(), Tensor<1, Int>> {
+        let mut integers = MultiGymStepInfo::<(), Tensor<2, Int>> {
             observations: Tensor::<2, Int>::from_data([[4i32], [5]], &device),
             rewards: Tensor::zeros([2, 1], &device),
             infos: vec![(), ()],
@@ -731,7 +716,7 @@ mod tests {
                 .unwrap(),
             vec![4, 8]
         );
-        let mut booleans = MultiGymStepInfo::<(), Tensor<1, Bool>> {
+        let mut booleans = MultiGymStepInfo::<(), Tensor<2, Bool>> {
             observations: Tensor::<2, Bool>::from_data([[true, false], [false, true]], &device),
             rewards: Tensor::zeros([2, 1], &device),
             infos: vec![(), ()],

@@ -1,5 +1,4 @@
 use super::*;
-use crate::tensor_rank::TensorBatchTypes;
 use crate::{
     gym::{Gym, ResetInfo, StepInfo},
     models::{Forward, MLP},
@@ -637,7 +636,7 @@ mod schedule_tests {
             device: Device,
         }
 
-        impl Gym<(), 3> for MatrixGym {
+        impl Gym for MatrixGym {
             type Error = Infallible;
             type ActionSpace = Discrete;
             type ObservationSpace = BoxSpace<3>;
@@ -674,7 +673,7 @@ mod schedule_tests {
         }
 
         let device = Device::flex().autodiff();
-        let mut env: VectorizedGymWrapper<MatrixGym, (), 3> = MatrixGym {
+        let mut env: VectorizedGymWrapper<MatrixGym> = MatrixGym {
             device: device.clone(),
         }
         .into();
@@ -718,13 +717,9 @@ mod schedule_tests {
     fn integer_and_boolean_observations_reach_native_models() {
         struct BoolSpace;
 
-        impl TensorBatchTypes for BoolSpace {
-            type Kind = Bool;
-            type Item = Tensor<1, Bool>;
+        impl ObservationSpace for BoolSpace {
             type Batch = Tensor<2, Bool>;
-        }
 
-        impl ObservationSpace<2> for BoolSpace {
             /// Accepts Bool observations [batch_size, 1] without changing their dtype, device, or axes.
             fn contains(&self, values: &Tensor<2, Bool>) -> bool {
                 values.dims()[1] == 1
@@ -844,13 +839,9 @@ mod schedule_tests {
 
         struct BooleanSpace;
 
-        impl TensorBatchTypes for BooleanSpace {
-            type Kind = Bool;
-            type Item = Tensor<1, Bool>;
+        impl ObservationSpace for BooleanSpace {
             type Batch = Tensor<2, Bool>;
-        }
 
-        impl ObservationSpace<2> for BooleanSpace {
             /// Checks Bool observations [batch_size, 1] without changing their layout, dtype, or device.
             fn contains(&self, values: &Tensor<2, Bool>) -> bool {
                 values.dims()[1] == 1

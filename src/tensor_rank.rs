@@ -77,9 +77,11 @@ mod tests {
 
     /// Returns axis sizes for a space's rank-B observations `[batch_size, ...item_shape]`.
     /// Reads shape metadata without changing the tensor kind, dtype, device, or gradient paths.
-    fn observation_batch_dimensions<S: ObservationSpace<B>, const B: usize>(
-        batch: &S::Batch,
-    ) -> [usize; B] {
+    fn observation_batch_dimensions<S, const B: usize, K: Basic>(batch: &S::Batch) -> [usize; B]
+    where
+        S: ObservationSpace<Batch = Tensor<B, K>>,
+        Tensor<B, K>: crate::observation_batch::ObservationBatch,
+    {
         batch.dims()
     }
 
@@ -96,7 +98,7 @@ mod tests {
             Tensor::from_data([[1.0f64, 2.0, 3.0], [4.0, 5.0, 6.0]], (&device, DType::F64));
         let batch: <BoxSpace<3> as TensorBatchTypes>::Batch = item.unsqueeze_dim(0);
         assert_eq!(
-            observation_batch_dimensions::<BoxSpace<3>, 3>(&batch),
+            observation_batch_dimensions::<BoxSpace<3>, 3, _>(&batch),
             [1, 2, 3]
         );
         assert_eq!(action_batch_dimensions::<BoxSpace<3>, 3>(&batch), [1, 2, 3]);
@@ -105,7 +107,10 @@ mod tests {
 
         let item: <Discrete as TensorBatchTypes>::Item = Tensor::from_data([2i32], &device);
         let batch: <Discrete as TensorBatchTypes>::Batch = item.unsqueeze_dim(0);
-        assert_eq!(observation_batch_dimensions::<Discrete, 2>(&batch), [1, 1]);
+        assert_eq!(
+            observation_batch_dimensions::<Discrete, 2, _>(&batch),
+            [1, 1]
+        );
         assert_eq!(action_batch_dimensions::<Discrete, 2>(&batch), [1, 1]);
         assert_eq!(batch.into_data().try_to_vec::<i32>().unwrap(), [2]);
     }
