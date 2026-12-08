@@ -35,6 +35,9 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Implemented `ObservationBatch` and `ObservationSpace` for 2-, 3-, and 4-tuples (`(A, B)`, `(A, B, C)`, `(A, B, C, D)`).
+  Tuple observation spaces return `Shape::Tuple`, validate matching batch sizes and devices across fields in `contains()`,
+  and flow through vectorized, multithreaded, stacked, and device gym wrappers as well as `MultiGymStepInfo::transition_next_observations()`.
 - Breaking: removed the observation rank const generic `O` from `Agent<I = (), const A: usize = 2>` and removed the
   transitional `TensorBatchOfRank` marker. `ObservationBatch::replace_rows` generalizes terminal-observation substitution,
   `MultiGymStepInfo::transition_next_observations()` is now generic over `B: ObservationBatch` and returns
@@ -51,7 +54,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `ObservationBatch` variant wrapping `ObservationBatchError`; existing shape checks keep their errors.
 - Breaking: observation and action `shape()` methods now return `Shape::Leaf` or `Shape::Tuple` instead of `Vec<usize>`.
   `Shape` is available in `modurl::prelude`.
-  Built-in spaces still exchange single tensors and report `Shape::Leaf`; custom observation spaces can choose their own `ObservationBatch` type.
+  Built-in `BoxSpace` and `Discrete` report `Shape::Leaf`, tuple observation spaces report `Shape::Tuple`, and custom observation spaces can choose their own `ObservationBatch` type.
 - Removed the combined `Space` trait. Implement `ActionSpace<A>` for action checks and sampling,
   `ObservationSpace` for observation checks, and `ActionMap<L, A>` for policy-to-environment conversion.
 - Action spaces have an associated tensor `Kind` via `TensorBatchTypes`. `ObservationSpace` has an associated

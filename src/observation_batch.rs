@@ -1,4 +1,4 @@
-//! Operations on observation tensors with a leading environment batch axis.
+//! Operations on observation batches (tensors and tuples) with a leading environment batch axis.
 
 use crate::spaces::Shape;
 use crate::tensor_rank::PrevRank;
@@ -275,6 +275,207 @@ where
         Tensor::without_autodiff(self)
     }
 }
+
+macro_rules! impl_tuple_observation_batch {
+    ($head_ty:ident : $head_idx:tt : $head_var:ident, $($tail_ty:ident : $tail_idx:tt : $tail_var:ident),+ $(,)?) => {
+        impl<$head_ty, $($tail_ty),+> ObservationBatch for ($head_ty, $($tail_ty),+)
+        where
+            $head_ty: ObservationBatch,
+            $($tail_ty: ObservationBatch),+
+        {
+            type Item = ($head_ty::Item, $($tail_ty::Item),+);
+
+            fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+                if items.is_empty() {
+                    return Err(ObservationBatchError::EmptyBatch);
+                }
+                let len = items.len();
+                let mut $head_var = Vec::with_capacity(len);
+                $(let mut $tail_var = Vec::with_capacity(len);)+
+                for item in items {
+                    $head_var.push(item.$head_idx);
+                    $($tail_var.push(item.$tail_idx);)+
+                }
+                let $head_var = $head_ty::stack($head_var)?;
+                $(let $tail_var = $tail_ty::stack($tail_var)?;)+
+                let expected_batch_size = $head_var.batch_size();
+                let expected_device = $head_var.device();
+                $(
+                    let actual_batch_size = $tail_var.batch_size();
+                    if actual_batch_size != expected_batch_size {
+                        return Err(ObservationBatchError::BatchSizeMismatch {
+                            expected: expected_batch_size,
+                            actual: actual_batch_size,
+                        });
+                    }
+                    if $tail_var.device() != expected_device {
+                        return Err(ObservationBatchError::DeviceMismatch);
+                    }
+                )+
+                Ok(($head_var, $($tail_var),+))
+            }
+
+            fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+                if batches.is_empty() {
+                    return Err(ObservationBatchError::EmptyBatch);
+                }
+                for batch in &batches {
+                    let expected_batch_size = batch.$head_idx.batch_size();
+                    let expected_device = batch.$head_idx.device();
+                    $(
+                        let actual_batch_size = batch.$tail_idx.batch_size();
+                        if actual_batch_size != expected_batch_size {
+                            return Err(ObservationBatchError::BatchSizeMismatch {
+                                expected: expected_batch_size,
+                                actual: actual_batch_size,
+                            });
+                        }
+                        if batch.$tail_idx.device() != expected_device {
+                            return Err(ObservationBatchError::DeviceMismatch);
+                        }
+                    )+
+                }
+                let len = batches.len();
+                let mut $head_var = Vec::with_capacity(len);
+                $(let mut $tail_var = Vec::with_capacity(len);)+
+                for batch in batches {
+                    $head_var.push(batch.$head_idx);
+                    $($tail_var.push(batch.$tail_idx);)+
+                }
+                Ok(($head_ty::cat($head_var)?, $($tail_ty::cat($tail_var)?),+))
+            }
+
+            /// Selects `[indices.len(), ...item_shape]` from each tuple field, preserving dtypes and gradients.
+            fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
+                let expected_batch_size = self.$head_idx.batch_size();
+                let expected_device = self.$head_idx.device();
+                $(
+                    let actual_batch_size = self.$tail_idx.batch_size();
+                    if actual_batch_size != expected_batch_size {
+                        return Err(ObservationBatchError::BatchSizeMismatch {
+                            expected: expected_batch_size,
+                            actual: actual_batch_size,
+                        });
+                    }
+                    if self.$tail_idx.device() != expected_device {
+                        return Err(ObservationBatchError::DeviceMismatch);
+                    }
+                )+
+                Ok((
+                    self.$head_idx.select(indices.clone())?,
+                    $(self.$tail_idx.select(indices.clone())?),+
+                ))
+            }
+
+            fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+                let expected_batch_size = self.$head_idx.batch_size();
+                let expected_device = self.$head_idx.device();
+                $(
+                    let actual_batch_size = self.$tail_idx.batch_size();
+                    if actual_batch_size != expected_batch_size {
+                        return Err(ObservationBatchError::BatchSizeMismatch {
+                            expected: expected_batch_size,
+                            actual: actual_batch_size,
+                        });
+                    }
+                    if self.$tail_idx.device() != expected_device {
+                        return Err(ObservationBatchError::DeviceMismatch);
+                    }
+                )+
+                Ok((
+                    self.$head_idx.slice_rows(range.clone())?,
+                    $(self.$tail_idx.slice_rows(range.clone())?),+
+                ))
+            }
+
+            fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+                let expected_batch_size = self.$head_idx.batch_size();
+                let expected_device = self.$head_idx.device();
+                $(
+                    let actual_batch_size = self.$tail_idx.batch_size();
+                    if actual_batch_size != expected_batch_size {
+                        return Err(ObservationBatchError::BatchSizeMismatch {
+                            expected: expected_batch_size,
+                            actual: actual_batch_size,
+                        });
+                    }
+                    if self.$tail_idx.device() != expected_device {
+                        return Err(ObservationBatchError::DeviceMismatch);
+                    }
+                )+
+                Ok((self.$head_idx.row(index)?, $(self.$tail_idx.row(index)?),+))
+            }
+
+            fn replace_rows(
+                self,
+                replacements: Vec<(usize, Self::Item)>,
+            ) -> Result<Self, ObservationBatchError> {
+                let expected_batch_size = self.$head_idx.batch_size();
+                let expected_device = self.$head_idx.device();
+                $(
+                    let actual_batch_size = self.$tail_idx.batch_size();
+                    if actual_batch_size != expected_batch_size {
+                        return Err(ObservationBatchError::BatchSizeMismatch {
+                            expected: expected_batch_size,
+                            actual: actual_batch_size,
+                        });
+                    }
+                    if self.$tail_idx.device() != expected_device {
+                        return Err(ObservationBatchError::DeviceMismatch);
+                    }
+                )+
+                let len = replacements.len();
+                let mut $head_var = Vec::with_capacity(len);
+                $(let mut $tail_var = Vec::with_capacity(len);)+
+                for (row_index, item) in replacements {
+                    $head_var.push((row_index, item.$head_idx));
+                    $($tail_var.push((row_index, item.$tail_idx));)+
+                }
+                Ok((
+                    self.$head_idx.replace_rows($head_var)?,
+                    $(self.$tail_idx.replace_rows($tail_var)?),+
+                ))
+            }
+
+            fn batch_size(&self) -> usize {
+                self.$head_idx.batch_size()
+            }
+
+            fn item_shape(&self) -> Shape {
+                Shape::Tuple(vec![
+                    self.$head_idx.item_shape(),
+                    $(self.$tail_idx.item_shape()),+
+                ])
+            }
+
+            fn device(&self) -> Device {
+                self.$head_idx.device()
+            }
+
+            fn item_device(item: &Self::Item) -> Device {
+                $head_ty::item_device(&item.$head_idx)
+            }
+
+            fn to_device(self, device: &Device) -> Self {
+                (
+                    self.$head_idx.to_device(device),
+                    $(self.$tail_idx.to_device(device)),+
+                )
+            }
+
+            fn without_autodiff(self) -> Self {
+                (
+                    self.$head_idx.without_autodiff(),
+                    $(self.$tail_idx.without_autodiff()),+
+                )
+            }
+        }
+    };
+}
+
+impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b);
+impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b, C: 2: field_c);
+impl_tuple_observation_batch!(A: 0: field_a, B: 1: field_b, C: 2: field_c, D: 3: field_d);
 
 /// Checks `[...item_shape]` or `[batch_size, ...item_shape]` tensors before combining them.
 fn validate_tensors<const D: usize, K: Autodiff>(
@@ -756,6 +957,360 @@ mod tests {
             ObservationBatch::replace_rows(quantized_batch, vec![(0, quantized_item)]),
             Err(ObservationBatchError::UnsupportedDType {
                 dtype: DType::QFloat(_)
+            })
+        ));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tuple2_mixed_u8_and_float_operations_preserve_values_and_dtypes() {
+        type Pair = (Tensor<4, Int>, Tensor<2>);
+        let device = Device::flex();
+        let items = vec![
+            (
+                Tensor::<3, Int>::from_data([[[1u8, 2], [3, 4]]], (&device, DType::U8)),
+                Tensor::<1>::from_data([10.0f32, 20.0], (&device, DType::F32)),
+            ),
+            (
+                Tensor::<3, Int>::from_data([[[5u8, 6], [7, 8]]], (&device, DType::U8)),
+                Tensor::<1>::from_data([30.0f32, 40.0], (&device, DType::F32)),
+            ),
+        ];
+
+        assert_eq!(Pair::item_device(&items[0]), device);
+        let batch = Pair::stack(items).unwrap();
+        assert_eq!(batch.batch_size(), 2);
+        assert_eq!(batch.device(), device);
+        assert_eq!(
+            batch.item_shape(),
+            Shape::Tuple(vec![Shape::Leaf(vec![1, 2, 2]), Shape::Leaf(vec![2])])
+        );
+        assert_eq!(batch.0.dtype(), DType::U8);
+        assert_eq!(batch.1.dtype(), DType::F32);
+
+        let row = batch.row(1).unwrap();
+        assert_eq!(row.0.dtype(), DType::U8);
+        assert_eq!(row.0.try_to_vec_as::<u8>().unwrap(), vec![5, 6, 7, 8]);
+        assert_eq!(row.1.try_to_vec_as::<f32>().unwrap(), vec![30.0, 40.0]);
+
+        let sliced = batch.slice_rows(1..2).unwrap();
+        assert_eq!(sliced.batch_size(), 1);
+        assert_eq!(sliced.0.dtype(), DType::U8);
+        assert_eq!(sliced.0.try_to_vec_as::<u8>().unwrap(), vec![5, 6, 7, 8]);
+        assert_eq!(sliced.1.try_to_vec_as::<f32>().unwrap(), vec![30.0, 40.0]);
+
+        let empty_slice = batch.slice_rows(1..1).unwrap();
+        assert_eq!(empty_slice.batch_size(), 0);
+        assert_eq!(empty_slice.0.dtype(), DType::U8);
+        assert_eq!(empty_slice.1.dtype(), DType::F32);
+        assert_eq!(empty_slice.item_shape(), batch.item_shape());
+
+        let combined = Pair::cat(vec![batch.clone(), sliced]).unwrap();
+        assert_eq!(combined.batch_size(), 3);
+        assert_eq!(combined.0.dtype(), DType::U8);
+        assert_eq!(
+            combined.1.try_to_vec_as::<f32>().unwrap(),
+            vec![10.0, 20.0, 30.0, 40.0, 30.0, 40.0]
+        );
+
+        let selected = combined
+            .select(Tensor::from_data([2i32, 0], &device))
+            .unwrap();
+        assert_eq!(selected.batch_size(), 2);
+        assert_eq!(selected.0.dtype(), DType::U8);
+        assert_eq!(
+            selected.0.try_to_vec_as::<u8>().unwrap(),
+            vec![5, 6, 7, 8, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            selected.1.try_to_vec_as::<f32>().unwrap(),
+            vec![30.0, 40.0, 10.0, 20.0]
+        );
+
+        let empty_selected = batch
+            .clone()
+            .select(Tensor::empty([0], (&device, DType::I64)))
+            .unwrap();
+        assert_eq!(empty_selected.batch_size(), 0);
+        assert_eq!(empty_selected.0.dtype(), DType::U8);
+        assert_eq!(empty_selected.1.dtype(), DType::F32);
+
+        let replaced = batch
+            .clone()
+            .replace_rows(vec![(
+                0,
+                (
+                    Tensor::<3, Int>::from_data([[[9u8, 10], [11, 12]]], (&device, DType::U8)),
+                    Tensor::<1>::from_data([90.0f32, 100.0], (&device, DType::F32)),
+                ),
+            )])
+            .unwrap();
+        assert_eq!(replaced.0.dtype(), DType::U8);
+        assert_eq!(
+            replaced.0.try_to_vec_as::<u8>().unwrap(),
+            vec![9, 10, 11, 12, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            replaced.1.try_to_vec_as::<f32>().unwrap(),
+            vec![90.0, 100.0, 30.0, 40.0]
+        );
+
+        let moved = batch.clone().to_device(&Device::ndarray());
+        assert_eq!(moved.device(), Device::ndarray());
+        assert_eq!(moved.0.device(), Device::ndarray());
+        assert_eq!(moved.1.device(), Device::ndarray());
+        assert_eq!(moved.0.dtype(), DType::U8);
+        assert_eq!(moved.1.dtype(), DType::F32);
+
+        let detached = (batch.0.clone().autodiff(), batch.1.clone().autodiff()).without_autodiff();
+        assert!(!detached.0.is_autodiff());
+        assert!(!detached.1.is_autodiff());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tuple3_and_tuple4_mixed_kinds_work() {
+        type Triple = (Tensor<2, Int>, Tensor<2>, Tensor<2, Bool>);
+        type Quad = (Tensor<2>, Tensor<2, Int>, Tensor<2, Bool>, Tensor<3>);
+        let device = Device::flex();
+
+        let triple = Triple::stack(vec![
+            (
+                Tensor::from_data([1u8, 2], (&device, DType::U8)),
+                Tensor::from_data([1.5f64], (&device, DType::F64)),
+                Tensor::from_data([true], &device),
+            ),
+            (
+                Tensor::from_data([3u8, 4], (&device, DType::U8)),
+                Tensor::from_data([2.5f64], (&device, DType::F64)),
+                Tensor::from_data([false], &device),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            triple.item_shape(),
+            Shape::Tuple(vec![
+                Shape::Leaf(vec![2]),
+                Shape::Leaf(vec![1]),
+                Shape::Leaf(vec![1]),
+            ])
+        );
+        let triple_moved = triple.clone().to_device(&Device::ndarray());
+        assert_eq!(triple_moved.2.device(), Device::ndarray());
+        assert_eq!(
+            triple_moved.2.into_data().try_to_vec::<bool>().unwrap(),
+            vec![true, false]
+        );
+        let triple_replaced = triple
+            .replace_rows(vec![(
+                1,
+                (
+                    Tensor::from_data([7u8, 8], (&device, DType::U8)),
+                    Tensor::from_data([9.5f64], (&device, DType::F64)),
+                    Tensor::from_data([true], &device),
+                ),
+            )])
+            .unwrap();
+        assert_eq!(
+            triple_replaced.0.try_to_vec_as::<u8>().unwrap(),
+            vec![1, 2, 7, 8]
+        );
+        assert_eq!(
+            triple_replaced.1.try_to_vec_as::<f64>().unwrap(),
+            vec![1.5, 9.5]
+        );
+        assert_eq!(
+            triple_replaced.2.into_data().try_to_vec::<bool>().unwrap(),
+            vec![true, true]
+        );
+
+        let quad = Quad::stack(vec![
+            (
+                Tensor::from_data([1.0f32], &device),
+                Tensor::from_data([10i32], (&device, DType::I32)),
+                Tensor::from_data([true], &device),
+                Tensor::from_data([[1.0f32, 2.0]], &device),
+            ),
+            (
+                Tensor::from_data([2.0f32], &device),
+                Tensor::from_data([20i32], (&device, DType::I32)),
+                Tensor::from_data([false], &device),
+                Tensor::from_data([[3.0f32, 4.0]], &device),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            quad.item_shape(),
+            Shape::Tuple(vec![
+                Shape::Leaf(vec![1]),
+                Shape::Leaf(vec![1]),
+                Shape::Leaf(vec![1]),
+                Shape::Leaf(vec![1, 2]),
+            ])
+        );
+        let row = quad.row(0).unwrap();
+        assert_eq!(row.0.try_to_vec_as::<f32>().unwrap(), vec![1.0]);
+        assert_eq!(row.1.try_to_vec_as::<i32>().unwrap(), vec![10]);
+        assert_eq!(row.2.into_data().try_to_vec::<bool>().unwrap(), vec![true]);
+        assert_eq!(row.3.try_to_vec_as::<f32>().unwrap(), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn tuple_operations_preserve_autodiff_gradients() {
+        type Pair = (Tensor<2>, Tensor<2, Int>);
+        let device = Device::flex();
+        let a = Tensor::<1>::from_data([1.0f32, 2.0], &device)
+            .autodiff()
+            .require_grad();
+        let b = Tensor::<1>::from_data([3.0f32, 4.0], &device)
+            .autodiff()
+            .require_grad();
+        let replacement = Tensor::<1>::from_data([5.0f32, 6.0], &device)
+            .autodiff()
+            .require_grad();
+
+        let batch = Pair::stack(vec![
+            (a.clone(), Tensor::from_data([1u8], (&device, DType::U8))),
+            (b.clone(), Tensor::from_data([2u8], (&device, DType::U8))),
+        ])
+        .unwrap();
+        let updated = batch
+            .replace_rows(vec![(
+                1,
+                (
+                    replacement.clone(),
+                    Tensor::from_data([9u8], (&device, DType::U8)),
+                ),
+            )])
+            .unwrap();
+        let selected = updated
+            .select(Tensor::from_data([1i32, 0], &device))
+            .unwrap();
+        let grads = selected.0.sum().backward();
+        assert_eq!(
+            a.grad(&grads).unwrap().try_to_vec_as::<f32>().unwrap(),
+            vec![1.0, 1.0]
+        );
+        assert_eq!(
+            replacement
+                .grad(&grads)
+                .unwrap()
+                .try_to_vec_as::<f32>()
+                .unwrap(),
+            vec![1.0, 1.0]
+        );
+        assert_eq!(
+            b.grad(&grads).unwrap().try_to_vec_as::<f32>().unwrap(),
+            vec![0.0, 0.0]
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tuple_operations_reject_mismatched_batch_sizes_devices_and_empty_inputs() {
+        type Pair = (Tensor<2>, Tensor<2, Int>);
+        type Nested = ((Tensor<2>, Tensor<2, Int>), Tensor<2, Bool>);
+        let flex = Device::flex();
+        let ndarray = Device::ndarray();
+
+        assert!(matches!(
+            Pair::stack(Vec::new()),
+            Err(ObservationBatchError::EmptyBatch)
+        ));
+        assert!(matches!(
+            Pair::cat(Vec::new()),
+            Err(ObservationBatchError::EmptyBatch)
+        ));
+
+        // Cross-field device mismatch during stack
+        assert!(matches!(
+            Pair::stack(vec![(
+                Tensor::zeros([2], &flex),
+                Tensor::zeros([1], (&ndarray, DType::U8)),
+            )]),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+
+        // Cross-field batch size mismatch
+        let bad_rows: Pair = (
+            Tensor::zeros([2, 2], &flex),
+            Tensor::zeros([3, 1], (&flex, DType::U8)),
+        );
+        assert!(matches!(
+            Pair::cat(vec![bad_rows.clone()]),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            bad_rows.clone().select(Tensor::from_data([0i32], &flex)),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            bad_rows.slice_rows(0..1),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            bad_rows.row(0),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+        assert!(matches!(
+            bad_rows.replace_rows(Vec::new()),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+
+        // Cross-field device mismatch on existing batch
+        let bad_device: Pair = (
+            Tensor::zeros([2, 2], &flex),
+            Tensor::zeros([2, 1], (&ndarray, DType::U8)),
+        );
+        assert!(matches!(
+            Pair::cat(vec![bad_device.clone()]),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            bad_device.clone().select(Tensor::from_data([0i32], &flex)),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            bad_device.slice_rows(0..1),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            bad_device.row(0),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+        assert!(matches!(
+            bad_device.replace_rows(Vec::new()),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
+
+        // Nested tuple catches inner batch size mismatch even on empty replace_rows
+        let bad_nested: Nested = (
+            (
+                Tensor::zeros([2, 2], &flex),
+                Tensor::zeros([3, 1], (&flex, DType::U8)),
+            ),
+            Tensor::from_data([[true], [false]], &flex),
+        );
+        assert!(matches!(
+            bad_nested.replace_rows(Vec::new()),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 3
             })
         ));
     }

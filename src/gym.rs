@@ -445,4 +445,202 @@ mod tests {
             ));
         }
     }
+
+    #[derive(Clone)]
+    struct TupleTestGym {
+        step_count: u8,
+        offset: f32,
+        device: Device,
+    }
+
+    impl TupleTestGym {
+        fn new(offset: f32, device: Device) -> Self {
+            Self {
+                step_count: 0,
+                offset,
+                device,
+            }
+        }
+
+        fn make_obs(&self, count: u8) -> (Tensor<1>, Tensor<1, Int>) {
+            (
+                Tensor::from_data([self.offset, f32::from(count)], (&self.device, DType::F32)),
+                Tensor::from_data([count], (&self.device, DType::U8)),
+            )
+        }
+    }
+
+    impl Gym<(), 2> for TupleTestGym {
+        type Error = std::convert::Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = (crate::spaces::BoxSpace<2>, Discrete);
+
+        /// Steps with scalar action `[1]` and returns a tuple observation `([2], [1])`.
+        fn step(
+            &mut self,
+            _action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), ObservationItem<Self::ObservationSpace>>, Self::Error> {
+            self.step_count += 1;
+            let terminated = self.step_count >= 2;
+            Ok(StepInfo {
+                observation: self.make_obs(self.step_count),
+                reward: 1.0,
+                terminated,
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn reset(
+            &mut self,
+        ) -> Result<ResetInfo<(), ObservationItem<Self::ObservationSpace>>, Self::Error> {
+            self.step_count = 0;
+            Ok(ResetInfo {
+                observation: self.make_obs(0),
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(2).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            (
+                crate::spaces::BoxSpace::new_with_universal_bounds(
+                    [1, 2],
+                    -100.0,
+                    100.0,
+                    &self.device,
+                ),
+                Discrete::new(10).unwrap(),
+            )
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tuple_observations_flow_through_vectorized_stacked_and_device_wrappers() {
+        let env_device = Device::flex();
+        let agent_device = Device::ndarray();
+
+        let vec_gym_a = VectorizedGymWrapper::new(vec![
+            TupleTestGym::new(10.0, env_device.clone()),
+            TupleTestGym::new(20.0, env_device.clone()),
+        ])
+        .unwrap();
+        let vec_gym_b = VectorizedGymWrapper::new(vec![
+            TupleTestGym::new(30.0, env_device.clone()),
+            TupleTestGym::new(40.0, env_device.clone()),
+        ])
+        .unwrap();
+        let stacked = StackedMultiGym::new(vec![vec_gym_a, vec_gym_b]).unwrap();
+        let mut device_gym = crate::wrappers::DeviceMultiGymWrapper::new(
+            stacked,
+            env_device.clone(),
+            agent_device.clone(),
+        );
+
+        let obs_space = device_gym.observation_space();
+        assert_eq!(
+            obs_space.shape(),
+            Shape::Tuple(vec![Shape::Leaf(vec![2]), Shape::Leaf(vec![1])])
+        );
+
+        let reset_obs = device_gym.reset().unwrap();
+        assert!(obs_space.contains(&reset_obs));
+        assert_eq!(reset_obs.device(), agent_device);
+        assert_eq!(reset_obs.1.dtype(), DType::U8);
+        assert_eq!(reset_obs.1.try_to_vec_as::<u8>().unwrap(), vec![0, 0, 0, 0]);
+
+        let actions = Tensor::<2, Int>::zeros([4, 1], &agent_device);
+        let step1 = device_gym.step(actions.clone()).unwrap();
+        assert!(obs_space.contains(&step1.observations));
+        assert_eq!(
+            step1.observations.1.try_to_vec_as::<u8>().unwrap(),
+            vec![1, 1, 1, 1]
+        );
+
+        // Step 2 terminates and auto-resets: observations are reset (0), terminals are 2.
+        let step2 = device_gym.step(actions).unwrap();
+        assert!(step2.terminated.iter().all(|&done| done));
+        assert_eq!(step2.observations.device(), agent_device);
+        assert_eq!(step2.observations.1.dtype(), DType::U8);
+        assert_eq!(
+            step2.observations.1.try_to_vec_as::<u8>().unwrap(),
+            vec![0, 0, 0, 0]
+        );
+        let transition_obs = step2.transition_next_observations().unwrap();
+        assert!(obs_space.contains(&transition_obs));
+        assert_eq!(transition_obs.device(), agent_device);
+        assert_eq!(transition_obs.1.dtype(), DType::U8);
+        assert_eq!(
+            transition_obs.0.try_to_vec_as::<f32>().unwrap(),
+            vec![10.0, 2.0, 20.0, 2.0, 30.0, 2.0, 40.0, 2.0]
+        );
+        assert_eq!(
+            transition_obs.1.try_to_vec_as::<u8>().unwrap(),
+            vec![2, 2, 2, 2]
+        );
+    }
+
+    #[cfg(feature = "multithreading")]
+    #[test]
+    fn tuple_observations_flow_through_threaded_wrappers() {
+        let device = Device::flex();
+        let obs_space = (
+            crate::spaces::BoxSpace::new_with_universal_bounds([1, 2], -100.0, 100.0, &device),
+            Discrete::new(10).unwrap(),
+        );
+        let action_space = Discrete::new(2).unwrap();
+
+        let d1 = device.clone();
+        let d2 = device.clone();
+        let mut threaded_vec = MultithreadedVectorizedGymWrapper::new(
+            vec![
+                Box::new(move || TupleTestGym::new(1.0, d1)) as Box<dyn FnOnce() -> _ + Send>,
+                Box::new(move || TupleTestGym::new(2.0, d2)),
+            ],
+            obs_space.clone(),
+            action_space.clone(),
+        )
+        .unwrap();
+        let reset_obs = threaded_vec.reset().unwrap();
+        assert_eq!(reset_obs.batch_size(), 2);
+        assert_eq!(reset_obs.1.dtype(), DType::U8);
+        let actions = Tensor::<2, Int>::zeros([2, 1], &device);
+        let _ = threaded_vec.step(actions.clone()).unwrap();
+        let step2 = threaded_vec.step(actions).unwrap();
+        let transition_obs = step2.transition_next_observations().unwrap();
+        assert_eq!(transition_obs.1.try_to_vec_as::<u8>().unwrap(), vec![2, 2]);
+
+        let d3 = device.clone();
+        let d4 = device.clone();
+        let mut threaded_stacked = MultithreadedStackedMultiGym::new(
+            vec![
+                Box::new(move || {
+                    VectorizedGymWrapper::new(vec![TupleTestGym::new(5.0, d3)]).unwrap()
+                }) as Box<dyn FnOnce() -> _ + Send>,
+                Box::new(move || {
+                    VectorizedGymWrapper::new(vec![TupleTestGym::new(6.0, d4)]).unwrap()
+                }),
+            ],
+            obs_space,
+            action_space,
+        )
+        .unwrap();
+        let _ = threaded_stacked.reset().unwrap();
+        let stacked_actions = Tensor::<2, Int>::zeros([2, 1], &device);
+        let _ = threaded_stacked.step(stacked_actions.clone()).unwrap();
+        let stacked_step2 = threaded_stacked.step(stacked_actions).unwrap();
+        let stacked_transition = stacked_step2.transition_next_observations().unwrap();
+        assert_eq!(
+            stacked_transition.0.try_to_vec_as::<f32>().unwrap(),
+            vec![5.0, 2.0, 6.0, 2.0]
+        );
+        assert_eq!(
+            stacked_transition.1.try_to_vec_as::<u8>().unwrap(),
+            vec![2, 2]
+        );
+    }
 }

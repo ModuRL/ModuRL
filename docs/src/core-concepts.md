@@ -76,7 +76,8 @@ and `Shape::Tuple(Vec<Shape>)` stores child shapes, which can themselves be
 tuples. Import `Shape` from `modurl::spaces` or `modurl::prelude`. Use
 `as_leaf()` to borrow the dimensions or `as_tuple()` to borrow the children;
 each returns `None` on the other variant. Built-in `BoxSpace` and `Discrete`
-return leaves. `ActionMap::policy_shape()` still returns a `Vec<usize>` for
+return leaves, and 2- to 4-tuples of observation spaces implement
+`ObservationSpace` returning `Shape::Tuple`. `ActionMap::policy_shape()` still returns a `Vec<usize>` for
 the policy output, which can differ from the environment action shape.
 
 CartPole has a discrete action space. That is why the PPO example uses

@@ -39,6 +39,43 @@ pub trait ObservationSpace {
     fn shape(&self) -> Shape;
 }
 
+macro_rules! impl_tuple_observation_space {
+    ($head_ty:ident : $head_idx:tt, $($tail_ty:ident : $tail_idx:tt),+ $(,)?) => {
+        impl<$head_ty, $($tail_ty),+> ObservationSpace for ($head_ty, $($tail_ty),+)
+        where
+            $head_ty: ObservationSpace,
+            $($tail_ty: ObservationSpace),+
+        {
+            type Batch = ($head_ty::Batch, $($tail_ty::Batch),+);
+
+            fn contains(&self, values: &Self::Batch) -> bool {
+                let batch_size = values.$head_idx.batch_size();
+                let device = values.$head_idx.device();
+                $(
+                    if values.$tail_idx.batch_size() != batch_size
+                        || values.$tail_idx.device() != device
+                    {
+                        return false;
+                    }
+                )+
+                self.$head_idx.contains(&values.$head_idx)
+                    $(&& self.$tail_idx.contains(&values.$tail_idx))+
+            }
+
+            fn shape(&self) -> Shape {
+                Shape::Tuple(vec![
+                    self.$head_idx.shape(),
+                    $(self.$tail_idx.shape()),+
+                ])
+            }
+        }
+    };
+}
+
+impl_tuple_observation_space!(A: 0, B: 1);
+impl_tuple_observation_space!(A: 0, B: 1, C: 2);
+impl_tuple_observation_space!(A: 0, B: 1, C: 2, D: 3);
+
 /// Checks valid environment actions and supplies random action batches.
 /// A single environment uses a batch of one.
 /// The associated action tensor omits the batch axis and preserves the tensor kind.
@@ -706,5 +743,107 @@ mod tests {
         assert!(!observations.contains(&Tensor::full([5, 2, 3, 4], 256.0, &device)));
         assert_eq!(actions.sample_batch(5, &device).unwrap().dims(), [5, 1]);
         assert!(actions.contains(&Tensor::from_data([[0i32], [1], [2]], &device)));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn tuple_observation_spaces_check_shape_bounds_batch_size_and_device() {
+        let flex = Device::flex();
+        let ndarray = Device::ndarray();
+
+        let image_space = BoxSpace::<4>::new_with_universal_bounds([1, 1, 2, 2], 0.0, 255.0, &flex);
+        let state_space = BoxSpace::<2>::new_with_universal_bounds([1, 2], -1.0, 1.0, &flex);
+        let lives_space = Discrete::new(4).unwrap();
+        let pair_space = (image_space.clone(), lives_space.clone());
+
+        assert_eq!(
+            pair_space.shape(),
+            Shape::Tuple(vec![Shape::Leaf(vec![1, 2, 2]), Shape::Leaf(vec![1])])
+        );
+        let valid_pair = (
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2, Int>::from_data([[0u8], [3]], (&flex, DType::U8)),
+        );
+        assert!(pair_space.contains(&valid_pair));
+
+        // Out-of-bounds second field
+        let oob_lives = (
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2, Int>::from_data([[0u8], [4]], (&flex, DType::U8)),
+        );
+        assert!(!pair_space.contains(&oob_lives));
+
+        // Out-of-bounds first field
+        let oob_image = (
+            Tensor::<4>::full([2, 1, 2, 2], 256.0, &flex),
+            Tensor::<2, Int>::from_data([[0u8], [1]], (&flex, DType::U8)),
+        );
+        assert!(!pair_space.contains(&oob_image));
+
+        // Mismatched batch sizes across fields
+        let mismatched_batch = (
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2, Int>::from_data([[0u8], [1], [2]], (&flex, DType::U8)),
+        );
+        assert!(!pair_space.contains(&mismatched_batch));
+
+        // Mismatched devices across fields
+        let mismatched_device = (
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2, Int>::from_data([[0u8], [1]], (&ndarray, DType::U8)),
+        );
+        assert!(!pair_space.contains(&mismatched_device));
+
+        // 3-tuple, 4-tuple, and nested tuple shapes + contains
+        let triple_space = (
+            image_space.clone(),
+            state_space.clone(),
+            lives_space.clone(),
+        );
+        assert_eq!(
+            triple_space.shape(),
+            Shape::Tuple(vec![
+                Shape::Leaf(vec![1, 2, 2]),
+                Shape::Leaf(vec![2]),
+                Shape::Leaf(vec![1]),
+            ])
+        );
+        assert!(triple_space.contains(&(
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2>::zeros([2, 2], &flex),
+            Tensor::<2, Int>::from_data([[1i32], [2]], &flex),
+        )));
+
+        let quad_space = (
+            image_space.clone(),
+            state_space.clone(),
+            lives_space.clone(),
+            Discrete::new(2).unwrap(),
+        );
+        assert_eq!(
+            quad_space.shape(),
+            Shape::Tuple(vec![
+                Shape::Leaf(vec![1, 2, 2]),
+                Shape::Leaf(vec![2]),
+                Shape::Leaf(vec![1]),
+                Shape::Leaf(vec![1]),
+            ])
+        );
+        assert!(quad_space.contains(&(
+            Tensor::<4>::zeros([2, 1, 2, 2], &flex),
+            Tensor::<2>::zeros([2, 2], &flex),
+            Tensor::<2, Int>::from_data([[1i32], [2]], &flex),
+            Tensor::<2, Int>::from_data([[0u8], [1]], (&flex, DType::U8)),
+        )));
+
+        let nested_space = ((image_space, lives_space), state_space);
+        assert_eq!(
+            nested_space.shape(),
+            Shape::Tuple(vec![
+                Shape::Tuple(vec![Shape::Leaf(vec![1, 2, 2]), Shape::Leaf(vec![1])]),
+                Shape::Leaf(vec![2]),
+            ])
+        );
+        assert!(nested_space.contains(&(valid_pair, Tensor::<2>::zeros([2, 2], &flex))));
     }
 }
