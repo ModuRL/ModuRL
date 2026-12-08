@@ -24,7 +24,7 @@ use bon::bon;
 use burn::{
     module::Module,
     optim::ModuleOptimizer,
-    tensor::{DType, Tensor, TensorReadError, kind::Autodiff},
+    tensor::{DType, Tensor, TensorReadError},
 };
 use std::sync::Arc;
 
@@ -329,22 +329,10 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
     }
 }
 
-impl<
-    'a,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    K: Autodiff,
-    const O: usize,
-    const H: usize,
-    const L: usize,
-    const A: usize,
->
+impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
     A2CAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, K>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -352,11 +340,11 @@ impl<
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = K>,
-    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    N: PPONetwork<O, H, L>,
+    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    Tensor<O, K>: ObservationBatch + PrevRank + NextRank,
+    Tensor<O, N::InputKind>: ObservationBatch + PrevRank + NextRank,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -394,7 +382,6 @@ impl<
     AS,
     GE,
     I,
-    K: Autodiff,
     const O: usize,
     const H: usize,
     const L: usize,
@@ -405,7 +392,7 @@ impl<
 > Agent<I, O, A>
     for A2CAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, K>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -413,15 +400,15 @@ impl<
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = K>,
-    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    N: PPONetwork<O, H, L>,
+    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A> + Clone,
     AS::Error: std::fmt::Debug,
-    Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>>
-        + PrevRank<Prev = Tensor<U, K>>
-        + NextRank<Next = Tensor<BO, K>>,
+    Tensor<O, N::InputKind>: ObservationBatch<Item = Tensor<U, N::InputKind>>
+        + PrevRank<Prev = Tensor<U, N::InputKind>>
+        + NextRank<Next = Tensor<BO, N::InputKind>>,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
+    Tensor<U, N::InputKind>: NextRank<Next = Tensor<O, N::InputKind>>,
     GE: std::fmt::Debug,
 {
     type Error = A2CError<N::Error, GE, AS::Error>;

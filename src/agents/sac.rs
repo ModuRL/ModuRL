@@ -647,7 +647,6 @@ impl<
     AS,
     GE,
     I,
-    K: Autodiff,
     PE: Debug,
     CE: Debug,
     SE: Debug,
@@ -658,7 +657,14 @@ impl<
 >
     SACAgent<
         'a,
-        SACModelGroup<P, N, Tensor<O, K>, Tensor<A, AS::Kind>, Tensor<L>, Tensor<C, AS::Kind>>,
+        SACModelGroup<
+            P,
+            N,
+            Tensor<O, P::ObservationKind>,
+            Tensor<A, AS::Kind>,
+            Tensor<L>,
+            Tensor<C, AS::Kind>,
+        >,
         OS,
         AS,
         GE,
@@ -666,15 +672,22 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    OS: ObservationSpace<Batch = Tensor<O, P::ObservationKind>>,
     AS: ActionMap<L, A, Error = SE>,
-    Tensor<O, K>: ObservationBatch,
+    Tensor<O, P::ObservationKind>: ObservationBatch,
     AS::Kind: Autodiff,
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
-    P: Module
-        + ExpectationPolicy<O, L, C, ObservationKind = K, CandidateKind = AS::Kind, Error = PE>,
-    N: ActionValueCriticNetwork<O, A, C, ObservationKind = K, ActionKind = AS::Kind, Error = CE>,
+    P: Module + ExpectationPolicy<O, L, C, CandidateKind = AS::Kind, Error = PE>,
+    P::ObservationKind: Autodiff,
+    N: ActionValueCriticNetwork<
+            O,
+            A,
+            C,
+            ObservationKind = P::ObservationKind,
+            ActionKind = AS::Kind,
+            Error = CE,
+        >,
     GE: Debug,
 {
     pub fn get_action_space(&self) -> &AS {
@@ -699,7 +712,7 @@ where
     /// Preserves observation kind and dtype, transfers to the optimization device, and detaches returned actions. Models perform conversions.
     pub fn act_deterministic(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
 
@@ -718,7 +731,7 @@ where
     /// Validates rank-O observations `[batch_size, ...observation_shape]`, preserving native kind, dtype, and device.
     fn validate_observations(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
     ) -> Result<(), SACError<PE, GE, SE, CE>> {
         let mut expected = vec![observations.dims()[0]];
         expected.extend(
@@ -786,7 +799,7 @@ where
     /// Preserves observation kind and dtype while transferring to the optimization device; models perform input conversions.
     fn stochastic_action(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
 
@@ -805,7 +818,7 @@ where
     /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise policy samples.
     fn training_actions(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         if self.schedule_progress.elapsed_steps() < self.training_start {
             self.validate_observations(observations)?;
@@ -832,7 +845,7 @@ where
     /// Reduces policy candidates after critic aggregation; truncation alone retains bootstrapping. All statistics use dtype and the optimization device.
     fn compute_bellman_targets(
         &self,
-        batch: &SACOptimizationBatch<O, A, K, AS::Kind>,
+        batch: &SACOptimizationBatch<O, A, P::ObservationKind, AS::Kind>,
     ) -> Result<Tensor<2>, SACError<PE, GE, SE, CE>> {
         let terms = self
             .policy
@@ -885,7 +898,7 @@ where
     /// Preserves half mean-squared-error and optional clipping around target-network replay values; all statistics use dtype and the optimization device.
     fn optimize_critics(
         &mut self,
-        batch: &SACOptimizationBatch<O, A, K, AS::Kind>,
+        batch: &SACOptimizationBatch<O, A, P::ObservationKind, AS::Kind>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<Vec<Tensor<1>>, SACError<PE, GE, SE, CE>> {
@@ -933,7 +946,7 @@ where
     /// Reduces candidates `[batch_size, candidate_count, 1]` to loss `[1]`; preserves policy/action gradients and excludes critic-parameter gradients.
     fn optimize_actor(
         &mut self,
-        batch: &SACOptimizationBatch<O, A, K, AS::Kind>,
+        batch: &SACOptimizationBatch<O, A, P::ObservationKind, AS::Kind>,
         progress: &ScheduleProgress,
     ) -> Result<SACActorUpdate, SACError<PE, GE, SE, CE>> {
         let learning_rate =
@@ -1008,7 +1021,7 @@ where
     /// Reduces candidates to the entropy constraint `[batch_size, 1]` and loss `[1]`; only log alpha receives gradients.
     fn optimize_temperature(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         log_probabilities: &Tensor<3>,
         weights: &Tensor<3>,
         progress: &ScheduleProgress,
@@ -1126,7 +1139,7 @@ where
     /// Random warmup actions receive zero entropy and zero penalty weight. Statistics use compute dtype; observations retain native dtype and kind.
     fn collection_entropy_metadata(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         environment_count: usize,
         random_actions: bool,
     ) -> Result<SACCollectionEntropy, SACError<PE, GE, SE, CE>> {
@@ -1166,7 +1179,7 @@ where
     fn prepare_replay_collection(
         &mut self,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
-    ) -> Result<Tensor<O, K>, SACError<PE, GE, SE, CE>> {
+    ) -> Result<Tensor<O, P::ObservationKind>, SACError<PE, GE, SE, CE>> {
         let count = env.num_envs();
         self.validate_replay_environment_count(count)?;
         let observations = env.reset().map_err(SACError::GymError)?;
@@ -1208,12 +1221,13 @@ where
     fn collect_transitions<const U: usize>(
         &mut self,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
-        observations: &mut Tensor<O, K>,
+        observations: &mut Tensor<O, P::ObservationKind>,
         episodes: &mut SACEpisodeTracker,
     ) -> Result<SACCollectionLogEntry<I>, SACError<PE, GE, SE, CE>>
     where
-        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
+        Tensor<O, P::ObservationKind>: ObservationBatch<Item = Tensor<U, P::ObservationKind>>
+            + PrevRank<Prev = Tensor<U, P::ObservationKind>>,
+        Tensor<U, P::ObservationKind>: NextRank<Next = Tensor<O, P::ObservationKind>>,
     {
         const {
             assert!(
@@ -1234,13 +1248,13 @@ where
     /// Validates observation, action, and step shapes before collection.
     fn validate_timestep<const U: usize>(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         actions: &Tensor<A, AS::Kind>,
-        step: &MultiGymStepInfo<I, Tensor<O, K>>,
+        step: &MultiGymStepInfo<I, Tensor<O, P::ObservationKind>>,
     ) -> Result<usize, SACError<PE, GE, SE, CE>>
     where
-        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
+        Tensor<O, P::ObservationKind>: ObservationBatch<Item = Tensor<U, P::ObservationKind>>,
+        Tensor<U, P::ObservationKind>: NextRank<Next = Tensor<O, P::ObservationKind>>,
     {
         const {
             assert!(
@@ -1316,14 +1330,15 @@ where
     #[allow(clippy::type_complexity)]
     fn store_timestep<const U: usize>(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         actions: Tensor<A, AS::Kind>,
-        step: MultiGymStepInfo<I, Tensor<O, K>>,
+        step: MultiGymStepInfo<I, Tensor<O, P::ObservationKind>>,
         episodes: &mut SACEpisodeTracker,
-    ) -> Result<SACStoredTimestep<I, O, K>, SACError<PE, GE, SE, CE>>
+    ) -> Result<SACStoredTimestep<I, O, P::ObservationKind>, SACError<PE, GE, SE, CE>>
     where
-        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
+        Tensor<O, P::ObservationKind>: ObservationBatch<Item = Tensor<U, P::ObservationKind>>
+            + PrevRank<Prev = Tensor<U, P::ObservationKind>>,
+        Tensor<U, P::ObservationKind>: NextRank<Next = Tensor<O, P::ObservationKind>>,
     {
         const {
             assert!(
@@ -1460,7 +1475,6 @@ impl<
     AS,
     GE,
     I,
-    K: Autodiff,
     const O: usize,
     const A: usize,
     const L: usize,
@@ -1469,7 +1483,14 @@ impl<
 > Agent<I, O, A>
     for SACAgent<
         '_,
-        SACModelGroup<P, N, Tensor<O, K>, Tensor<A, AS::Kind>, Tensor<L>, Tensor<C, AS::Kind>>,
+        SACModelGroup<
+            P,
+            N,
+            Tensor<O, P::ObservationKind>,
+            Tensor<A, AS::Kind>,
+            Tensor<L>,
+            Tensor<C, AS::Kind>,
+        >,
         OS,
         AS,
         GE,
@@ -1477,15 +1498,23 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    OS: ObservationSpace<Batch = Tensor<O, P::ObservationKind>>,
     AS: ActionMap<L, A>,
     AS::Kind: Autodiff,
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
-    Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
-    P: Module + ExpectationPolicy<O, L, C, ObservationKind = K, CandidateKind = AS::Kind>,
-    N: ActionValueCriticNetwork<O, A, C, ObservationKind = K, ActionKind = AS::Kind>,
+    Tensor<O, P::ObservationKind>: ObservationBatch<Item = Tensor<U, P::ObservationKind>>
+        + PrevRank<Prev = Tensor<U, P::ObservationKind>>,
+    Tensor<U, P::ObservationKind>: NextRank<Next = Tensor<O, P::ObservationKind>>,
+    P: Module + ExpectationPolicy<O, L, C, CandidateKind = AS::Kind>,
+    P::ObservationKind: Autodiff,
+    N: ActionValueCriticNetwork<
+            O,
+            A,
+            C,
+            ObservationKind = P::ObservationKind,
+            ActionKind = AS::Kind,
+        >,
     P::Error: Debug,
     N::Error: Debug,
     AS::Error: Debug,
@@ -1502,7 +1531,7 @@ where
     /// Uses uniform random actions before `training_start`, then policy samples; preserves observation kind and dtype.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
         self.training_actions(observations)
@@ -1511,7 +1540,7 @@ where
     /// Maps observations `[batch_size, ...observation_shape]` to stochastic policy actions `[batch_size, ...action_shape]`; never uses warmup random actions.
     fn act(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
         self.stochastic_action(observations)
@@ -1551,9 +1580,9 @@ where
     /// Schedules need `training_horizon`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<O, K>,
+        observations: &Tensor<O, P::ObservationKind>,
         actions: Tensor<A, AS::Kind>,
-        step: MultiGymStepInfo<I, Tensor<O, K>>,
+        step: MultiGymStepInfo<I, Tensor<O, P::ObservationKind>>,
     ) -> Result<(), Self::Error> {
         self.validate_replay_environment_count(observations.dims()[0])?;
         let count = self.validate_timestep(observations, &actions, &step)?;
