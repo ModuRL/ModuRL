@@ -8,7 +8,7 @@ use burn::{
     module::{Module, ModuleVisitor, Param},
     nn::{Initializer, Tanh},
     optim::GradientsParams,
-    tensor::{Bool, DType, Device, Float},
+    tensor::{Bool, DType, Device, Float, kind::Basic},
 };
 use std::convert::Infallible;
 use std::sync::{
@@ -103,8 +103,9 @@ impl Gym<usize> for TwoStepTestGym {
 mod rollout_batch_tests {
     use burn::tensor::{DType, Device, Tensor};
 
-    use super::{PPOExperience, PPOPreparedExperience};
+    use super::{PPOExperience, PPOPreparedExperience, PPORolloutBatchError};
     use crate::buffers::experience::{Experience, ExperienceBatchError};
+    use crate::observation_batch::ObservationBatchError;
 
     /// Creates Float rank-3 observations `[2, 1, 2]`, rank-2 actions `[2, 1]`, and scalar statistics `[2, 1]`.
     /// Uses F64 on the supplied device and retains observation gradients.
@@ -143,9 +144,9 @@ mod rollout_batch_tests {
             });
         }
         let batch = PPOExperience::batch(&experiences).unwrap();
-        let observations: Tensor<4> = batch.observations;
+        let observations: Tensor<3> = batch.observations;
         let actions: Tensor<3> = batch.actions;
-        assert_eq!(observations.dims(), [2, 2, 1, 2]);
+        assert_eq!(observations.dims(), [4, 1, 2]);
         assert_eq!(actions.dims(), [2, 2, 1]);
         assert_eq!(observations.dtype(), DType::F64);
         assert_eq!(observations.device(), device);
@@ -183,14 +184,34 @@ mod rollout_batch_tests {
     fn rollout_batch_reports_empty_and_mismatched_columns() {
         assert!(matches!(
             <PPOExperience as Experience>::batch(&[]),
-            Err(ExperienceBatchError::EmptyBatch)
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::EmptyBatch
+            ))
         ));
         let device = Device::flex().autodiff();
         let mut experiences = [transition(1.0, &device), transition(10.0, &device)];
         experiences[1].rewards = experiences[1].rewards.clone().cast(DType::F32);
         assert!(matches!(
             PPOExperience::batch(&experiences),
-            Err(ExperienceBatchError::DTypeMismatch { index: 1, .. })
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::DTypeMismatch { index: 1, .. }
+            ))
+        ));
+        let mut bad_obs = [transition(1.0, &device), transition(10.0, &device)];
+        bad_obs[1].observations = bad_obs[1].observations.clone().cast(DType::F32);
+        assert!(matches!(
+            PPOExperience::batch(&bad_obs),
+            Err(PPORolloutBatchError::Observation(
+                ObservationBatchError::DTypeMismatch { index: 1, .. }
+            ))
+        ));
+        let mut bad_env_count = [transition(1.0, &device), transition(10.0, &device)];
+        bad_env_count[1].observations = Tensor::zeros([1, 1, 2], (&device, DType::F64));
+        assert!(matches!(
+            PPOExperience::batch(&bad_env_count),
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::ShapeMismatch { index: 1, .. }
+            ))
         ));
     }
 

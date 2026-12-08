@@ -35,12 +35,16 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: removed the observation rank const generic `O` from `Agent<I = (), const A: usize = 2>` and removed the
+  transitional `TensorBatchOfRank` marker. `ObservationBatch::replace_rows` generalizes terminal-observation substitution,
+  `MultiGymStepInfo::transition_next_observations()` is now generic over `B: ObservationBatch` and returns
+  `Result<B, ObservationBatchError>`, and PPO/A2C rollout storage uses `ObservationBatch` directly.
 - Breaking: removed the observation rank const generic `O` from `ObservationSpace`, `Gym`, `MultiGym`, `MultiAgentGym`,
   `PerfectStateGym`, `PerfectStateMultiGym`, `LegalActionsGym`, `LegalActionsMultiGym`, and gym wrappers (`VectorizedGymWrapper`,
   `StackedMultiGym`, `MultithreadedVectorizedGymWrapper`, `MultithreadedStackedMultiGym`, `DeviceMultiGymWrapper`,
   `InputMapMultiGymWrapper`, `OutputMapMultiGymWrapper`). `ObservationSpace` now declares `type Batch: ObservationBatch`
   instead of inheriting `TensorBatchTypes<Batch = Tensor<O, Kind>>`, and `MultiGymStepInfo<I, B>` is parameterized by
-  batch type `B: ObservationBatch` (default `Tensor<2>`). `Agent<I, O, A>` retains `O` for now.
+  batch type `B: ObservationBatch` (default `Tensor<2>`).
 - Added `ObservationBatch` and `ObservationBatchError` for fallible tensor batching and row selection.
   Implemented for single tensors. Vectorized, threaded, stacked, and device gym wrappers now use it.
   Their errors (`VectorizedGymError`, `StackedMultiGymError`, and `TensorMapMultiGymError`) add an

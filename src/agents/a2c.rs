@@ -14,11 +14,11 @@ use crate::{
     advantage_estimation::{AdvantageEstimator, GAE},
     buffers::experience::ExperienceBatchError,
     gym::{MultiGym, MultiGymStepInfo},
-    observation_batch::ObservationBatch,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::ParameterSchedule,
     sampling::SamplingError,
     spaces::{ActionMap, ObservationSpace},
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
 use bon::bon;
 use burn::{
@@ -100,6 +100,8 @@ where
     TensorError(#[from] TensorReadError),
     #[error("rollout batching failed: {0}")]
     ExperienceBatch(#[from] ExperienceBatchError),
+    #[error("observation batching failed: {0}")]
+    ObservationBatch(#[from] ObservationBatchError),
     #[error("minibatch sampling failed: {0}")]
     Sampling(#[from] SamplingError),
     #[error("space operation failed: {0}")]
@@ -135,6 +137,7 @@ impl<AE: std::fmt::Debug, GE: std::fmt::Debug, SE: std::fmt::Debug> A2CError<AE,
             PPOError::GymError(error) => Self::GymError(error),
             PPOError::TensorError(error) => Self::TensorError(error),
             PPOError::ExperienceBatch(error) => Self::ExperienceBatch(error),
+            PPOError::ObservationBatch(error) => Self::ObservationBatch(error),
             PPOError::Sampling(error) => Self::Sampling(error),
             PPOError::SpaceError(error) => Self::SpaceError(error),
             PPOError::ConfigurationError(error) => A2CConfigurationError::from_ppo(error).into(),
@@ -301,7 +304,7 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS
         OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, N::InputKind>: ObservationBatch + NextRank,
+        Tensor<O, N::InputKind>: ObservationBatch,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
@@ -344,7 +347,7 @@ where
     OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch + PrevRank + NextRank,
+    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -386,10 +389,8 @@ impl<
     const H: usize,
     const L: usize,
     const A: usize,
-    const BO: usize,
     const BL: usize,
-    const U: usize,
-> Agent<I, O, A>
+> Agent<I, A>
     for A2CAgent<
         'a,
         PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
@@ -404,11 +405,8 @@ where
     OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
     AS: ActionMap<L, A> + Clone,
     AS::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch<Item = Tensor<U, N::InputKind>>
-        + PrevRank<Prev = Tensor<U, N::InputKind>>
-        + NextRank<Next = Tensor<BO, N::InputKind>>,
+    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
-    Tensor<U, N::InputKind>: NextRank<Next = Tensor<O, N::InputKind>>,
     GE: std::fmt::Debug,
 {
     type Error = A2CError<N::Error, GE, AS::Error>;

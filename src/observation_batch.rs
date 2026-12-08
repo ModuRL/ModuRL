@@ -3,9 +3,11 @@
 use crate::spaces::Shape;
 use crate::tensor_rank::PrevRank;
 use burn::tensor::{
-    Bool, DType, Device, Int, IntDType, Slice, Tensor, TensorReadError,
+    Bool, DType, Device, IndexingUpdateOp, Int, IntDType, Slice, Tensor, TensorData,
+    TensorReadError,
     kind::{Autodiff, Kind},
 };
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::ops::Range;
 
@@ -29,6 +31,11 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
     fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError>;
     /// Returns one item at an in-range batch index.
     fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError>;
+    /// Replaces rows at the given unique `(row_index, item)` pairs, preserving shape, kind, dtype, device, and gradients.
+    fn replace_rows(
+        self,
+        replacements: Vec<(usize, Self::Item)>,
+    ) -> Result<Self, ObservationBatchError>;
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
     /// Returns the unbatched item shape tree (without the leading batch axis).
@@ -65,6 +72,8 @@ pub enum ObservationBatchError {
     DeviceMismatch,
     #[error("row index {index} is outside a batch of size {batch_size}")]
     IndexOutOfBounds { index: i128, batch_size: usize },
+    #[error("duplicate row index {index}")]
+    DuplicateRowIndex { index: usize },
     #[error("empty observation batch slice is not supported for dtype {dtype:?}")]
     UnsupportedDType { dtype: DType },
     #[error("reading row indices failed: {0}")]
@@ -162,6 +171,72 @@ where
             .clone()
             .slice([Slice::from(index..index + 1)])
             .squeeze_dim(0))
+    }
+
+    fn replace_rows(
+        self,
+        replacements: Vec<(usize, Self::Item)>,
+    ) -> Result<Self, ObservationBatchError> {
+        if replacements.is_empty() {
+            return Ok(self);
+        }
+        let batch_size = self.batch_size();
+        let expected_shape = self.dims()[1..].to_vec();
+        let expected_dtype = self.dtype();
+        let expected_device = self.device();
+        let mut seen = HashSet::with_capacity(replacements.len());
+        let mut indices = Vec::with_capacity(replacements.len());
+        let mut items = Vec::with_capacity(replacements.len());
+        for (pos, (row_index, item)) in replacements.into_iter().enumerate() {
+            if row_index >= batch_size {
+                return Err(ObservationBatchError::IndexOutOfBounds {
+                    index: row_index as i128,
+                    batch_size,
+                });
+            }
+            if !seen.insert(row_index) {
+                return Err(ObservationBatchError::DuplicateRowIndex { index: row_index });
+            }
+            if item.dims().as_slice() != expected_shape.as_slice() {
+                return Err(ObservationBatchError::ShapeMismatch {
+                    index: pos,
+                    expected: expected_shape,
+                    actual: item.dims().to_vec(),
+                });
+            }
+            if item.dtype() != expected_dtype {
+                return Err(ObservationBatchError::DTypeMismatch {
+                    index: pos,
+                    expected: expected_dtype,
+                    actual: item.dtype(),
+                });
+            }
+            if item.device() != expected_device {
+                return Err(ObservationBatchError::DeviceMismatch);
+            }
+            indices.push(row_index as i64);
+            items.push(item);
+        }
+        if K::KIND == Kind::Bool {
+            let mut observations = self;
+            let mut item_batch_shape = observations.dims();
+            item_batch_shape[0] = 1;
+            for (row_index, item) in indices.into_iter().zip(items) {
+                let start = row_index as usize;
+                observations = observations.slice_assign(
+                    [Slice::from(start..start + 1)],
+                    item.reshape(item_batch_shape),
+                );
+            }
+            Ok(observations)
+        } else {
+            let count = indices.len();
+            let rows = Tensor::<1, Int>::from_data(
+                TensorData::new(indices, [count]),
+                (&expected_device, DType::I64),
+            );
+            Ok(self.select_assign(0, rows, Tensor::stack(items, 0), IndexingUpdateOp::Assign))
+        }
     }
 
     fn batch_size(&self) -> usize {
@@ -573,6 +648,97 @@ mod tests {
             Err(ObservationBatchError::UnsupportedDType {
                 dtype: DType::QFloat(_)
             })
+        ));
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn replace_rows_preserves_dtype_gradients_and_validates_inputs() {
+        let device = Device::flex().autodiff();
+        let batch = Tensor::<2>::from_data([[1.0f64, 2.0], [3.0, 4.0]], (&device, DType::F64))
+            .require_grad();
+        let replacement =
+            Tensor::<1>::from_data([9.0f64, 10.0], (&device, DType::F64)).require_grad();
+        let updated =
+            ObservationBatch::replace_rows(batch.clone(), vec![(1, replacement.clone())]).unwrap();
+        assert_eq!(updated.dtype(), DType::F64);
+        assert_eq!(
+            updated.clone().into_data().try_to_vec::<f64>().unwrap(),
+            vec![1.0, 2.0, 9.0, 10.0]
+        );
+        let grads = updated.sum().backward();
+        assert_eq!(
+            batch
+                .grad(&grads)
+                .unwrap()
+                .into_data()
+                .try_to_vec::<f64>()
+                .unwrap(),
+            vec![1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            replacement
+                .grad(&grads)
+                .unwrap()
+                .into_data()
+                .try_to_vec::<f64>()
+                .unwrap(),
+            vec![1.0, 1.0]
+        );
+
+        let unchanged = ObservationBatch::replace_rows(batch.clone(), vec![]).unwrap();
+        assert_eq!(
+            unchanged.into_data().try_to_vec::<f64>().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+
+        let bool_batch = Tensor::<2, Bool>::from_data([[true, true], [true, false]], &device);
+        let bool_updated = ObservationBatch::replace_rows(
+            bool_batch,
+            vec![(0, Tensor::from_data([false, false], &device))],
+        )
+        .unwrap();
+        assert_eq!(
+            bool_updated.into_data().try_to_vec::<bool>().unwrap(),
+            vec![false, false, true, false]
+        );
+
+        let flex = Device::flex();
+        let plain = Tensor::<2>::zeros([2, 2], (&flex, DType::F32));
+        assert!(matches!(
+            ObservationBatch::replace_rows(plain.clone(), vec![(2, Tensor::zeros([2], &flex))]),
+            Err(ObservationBatchError::IndexOutOfBounds {
+                index: 2,
+                batch_size: 2
+            })
+        ));
+        assert!(matches!(
+            ObservationBatch::replace_rows(
+                plain.clone(),
+                vec![
+                    (0, Tensor::zeros([2], &flex)),
+                    (0, Tensor::zeros([2], &flex)),
+                ]
+            ),
+            Err(ObservationBatchError::DuplicateRowIndex { index: 0 })
+        ));
+        assert!(matches!(
+            ObservationBatch::replace_rows(plain.clone(), vec![(0, Tensor::zeros([3], &flex))]),
+            Err(ObservationBatchError::ShapeMismatch { index: 0, .. })
+        ));
+        assert!(matches!(
+            ObservationBatch::replace_rows(
+                plain.clone(),
+                vec![(0, Tensor::zeros([2], (&flex, DType::F64)))]
+            ),
+            Err(ObservationBatchError::DTypeMismatch { index: 0, .. })
+        ));
+        assert!(matches!(
+            ObservationBatch::replace_rows(
+                plain,
+                vec![(0, Tensor::zeros([2], &Device::ndarray()))]
+            ),
+            Err(ObservationBatchError::DeviceMismatch)
         ));
     }
 }

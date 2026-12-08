@@ -415,7 +415,7 @@ fn custom_gym_can_be_vectorized() {
     assert_eq!(env.reset().unwrap().dims(), [4, 1]);
     let actions = Tensor::<2, Int>::zeros([4, 1], &device);
     let step = env.step(actions).unwrap();
-    assert_eq!(step.transition_next_observations().dims(), [4, 1]);
+    assert_eq!(step.transition_next_observations().unwrap().dims(), [4, 1]);
 }
 
 #[test]

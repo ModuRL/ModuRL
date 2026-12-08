@@ -29,7 +29,7 @@ use crate::{
     gym::{MultiGym, MultiGymStepInfo},
     models::probabilistic_model::ExpectationPolicy,
     objectives::{bellman_targets, clipped_value_loss},
-    observation_batch::ObservationBatch,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
     spaces::{ActionMap, ObservationSpace, Shape},
     tensor_operations::transfer_bool_tensor,
@@ -121,6 +121,8 @@ pub enum SACError<PE, GE, SE, CE = std::convert::Infallible> {
     },
     #[error("SAC {field} uses an incompatible device")]
     Device { field: &'static str },
+    #[error("observation batch operation failed: {0}")]
+    ObservationBatchError(#[from] ObservationBatchError),
     #[error("SAC observation batches must be nonempty")]
     EmptyBatch,
 }
@@ -1354,7 +1356,7 @@ where
             count,
             first_timestep < self.training_start,
         )?;
-        let transition_next_observations = step.transition_next_observations();
+        let transition_next_observations = step.transition_next_observations()?;
         let MultiGymStepInfo {
             observations: next_observations,
             rewards,
@@ -1480,7 +1482,7 @@ impl<
     const L: usize,
     const C: usize,
     const U: usize,
-> Agent<I, O, A>
+> Agent<I, A>
     for SACAgent<
         '_,
         SACModelGroup<

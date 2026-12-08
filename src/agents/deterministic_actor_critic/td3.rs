@@ -303,7 +303,7 @@ impl<
     const A: usize,
     const C: usize,
     const U: usize,
-> Agent<I, O, A>
+> Agent<I, A>
     for TD3Agent<
         '_,
         DeterministicActorCriticModelGroup<M, N, Tensor<O, M::InputKind>, Tensor<A>, Tensor<C>>,

@@ -1,13 +1,9 @@
-use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use crate::{
     gym::{MultiGym, MultiGymStepInfo},
     spaces::{ActionSpace, ObservationSpace},
 };
-use burn::tensor::{
-    Tensor,
-    kind::{Autodiff, Basic},
-};
+use burn::tensor::{Tensor, kind::Basic};
 
 pub mod a2c;
 pub mod action_value_critic;
@@ -42,91 +38,16 @@ impl<const D: usize, K: Basic> ToEnvironmentActions for Tensor<D, K> {
     }
 }
 
-mod sealed {
-    use burn::tensor::{Tensor, kind::Autodiff};
-
-    pub trait Sealed {}
-    impl<const O: usize, K: Autodiff> Sealed for Tensor<O, K> {}
-}
-
-/// Enforces that an observation batch is a rank-`O` tensor while `Agent` retains its rank parameter.
-/// Sealed so downstream newtypes cannot bypass the rank check.
-///
-/// ```compile_fail
-/// use burn::tensor::{Device, Int, Tensor};
-/// use modurl::agents::TensorBatchOfRank;
-/// use modurl::observation_batch::{ObservationBatch, ObservationBatchError};
-/// use modurl::spaces::Shape;
-/// use std::ops::Range;
-///
-/// #[derive(Clone, Debug)]
-/// struct FakeBatch(Tensor<2>);
-///
-/// impl ObservationBatch for FakeBatch {
-///     type Item = Tensor<1>;
-///     fn stack(_: Vec<Self::Item>) -> Result<Self, ObservationBatchError> { unreachable!() }
-///     fn cat(_: Vec<Self>) -> Result<Self, ObservationBatchError> { unreachable!() }
-///     fn select(self, _: Tensor<1, Int>) -> Result<Self, ObservationBatchError> { unreachable!() }
-///     fn slice_rows(&self, _: Range<usize>) -> Result<Self, ObservationBatchError> { unreachable!() }
-///     fn row(&self, _: usize) -> Result<Self::Item, ObservationBatchError> { unreachable!() }
-///     fn batch_size(&self) -> usize { 0 }
-///     fn item_shape(&self) -> Shape { Shape::Leaf(vec![2]) }
-///     fn device(&self) -> Device { Device::flex() }
-///     fn item_device(_: &Self::Item) -> Device { Device::flex() }
-///     fn to_device(self, _: &Device) -> Self { self }
-///     fn without_autodiff(self) -> Self { self }
-/// }
-///
-/// impl TensorBatchOfRank<4> for FakeBatch {}
-/// ```
-pub trait TensorBatchOfRank<const O: usize>: ObservationBatch + sealed::Sealed {}
-
-impl<const O: usize, K: Autodiff> TensorBatchOfRank<O> for Tensor<O, K> where Self: ObservationBatch {}
-
 /// Selects native environment actions and trains through batched environment interaction.
-/// Ranks `O` and `A` include the batch axis; `PrevRank` determines each unbatched terminal observation type.
-/// Scalar observations use `[batch_size, 1]` and terminal observations use `[1]`.
-/// Associated spaces determine the native observation and action kinds.
-///
-/// ```compile_fail
-/// use burn::tensor::Tensor;
-/// use modurl::prelude::*;
-/// use std::convert::Infallible;
-///
-/// struct BadRankAgent;
-///
-/// impl Agent<(), 4, 2> for BadRankAgent {
-///     type Error = Infallible;
-///     type Env<'e> = dyn MultiGym<(), 2, Error = Infallible, ActionSpace = Discrete, ObservationSpace = BoxSpace<2>> + 'e;
-///     type ActionSpace = Discrete;
-///     type ObservationSpace = BoxSpace<2>;
-///     type ActContext<'c> = ();
-///     type TrainingActions = Tensor<2, burn::tensor::Int>;
-///
-///     fn act_for_training(&mut self, _: &Tensor<2>, _: &mut ()) -> Result<Self::TrainingActions, Infallible> {
-///         unreachable!()
-///     }
-///     fn learn(&mut self, _: &mut Self::Env<'_>, _: usize) -> Result<(), Infallible> {
-///         unreachable!()
-///     }
-///     fn learn_from_timesteps(
-///         &mut self,
-///         _: &Tensor<2>,
-///         _: Self::TrainingActions,
-///         _: MultiGymStepInfo<(), Tensor<2>>,
-///     ) -> Result<(), Infallible> {
-///         unreachable!()
-///     }
-/// }
-/// ```
-pub trait Agent<I = (), const O: usize = 2, const A: usize = 2> {
+/// Rank `A` describes action batches; associated spaces determine the native observation batch and action kinds.
+pub trait Agent<I = (), const A: usize = 2> {
     type Error: From<<Self::TrainingActions as ToEnvironmentActions>::Error>;
     /// Environment type accepted by `learn`; built-in agents use `dyn MultiGym + 'e` with their gym error type.
     type Env<'e>: ?Sized
         + MultiGym<I, A, ActionSpace = Self::ActionSpace, ObservationSpace = Self::ObservationSpace>;
 
     type ActionSpace: ActionSpace<A>;
-    type ObservationSpace: ObservationSpace<Batch: TensorBatchOfRank<O>>;
+    type ObservationSpace: ObservationSpace;
 
     /// Extra input `act_for_training` and `act` need beyond observations, such as an environment to search; `()` when observations suffice.
     type ActContext<'c>: ?Sized;
