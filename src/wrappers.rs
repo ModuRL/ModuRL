@@ -660,6 +660,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap(),
@@ -711,6 +712,7 @@ mod tests {
         assert_eq!(
             integers
                 .transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<i32>()
                 .unwrap(),
@@ -733,6 +735,7 @@ mod tests {
         assert_eq!(
             booleans
                 .transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<bool>()
                 .unwrap(),

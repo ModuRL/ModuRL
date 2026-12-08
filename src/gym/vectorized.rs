@@ -428,6 +428,7 @@ mod tests {
         assert_eq!(
             ended
                 .transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),
@@ -570,7 +571,7 @@ mod tests {
                 .flatten()
                 .all(|observation| observation.dims() == [1, 2, 2])
         );
-        let targets = step.transition_next_observations();
+        let targets = step.transition_next_observations().unwrap();
         assert_eq!(targets.dims(), [2, 1, 2, 2]);
         assert_eq!(
             targets.into_data().try_to_vec::<f64>().unwrap(),
@@ -599,6 +600,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),
@@ -632,7 +634,7 @@ mod tests {
                 .flatten()
                 .all(|observation| observation.dims() == [1])
         );
-        let targets = step.transition_next_observations();
+        let targets = step.transition_next_observations().unwrap();
         assert_eq!(targets.dims(), [2, 1]);
         assert_eq!(targets.dtype(), DType::F64);
         assert_eq!(
@@ -674,6 +676,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),

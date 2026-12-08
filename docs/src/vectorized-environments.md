@@ -77,7 +77,7 @@ If code needs the observation before reset for each transition, call
 
 ```rust,ignore
 let step = env.step(actions)?;
-let transition_observations = step.transition_next_observations();
+let transition_observations = step.transition_next_observations()?;
 let observations_for_the_loop = step.observations;
 ```
 

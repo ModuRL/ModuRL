@@ -755,7 +755,7 @@ mod tests {
         assert_eq!(step.terminated, [true]);
         assert_eq!(step.truncated, [false]);
         assert_eq!(step.observations.dtype(), DType::U8);
-        let terminal = step.transition_next_observations();
+        let terminal = step.transition_next_observations().unwrap();
         assert_eq!(terminal.dims(), [1, 84, 84]);
         assert_eq!(
             terminal.into_data().try_to_vec::<u8>().unwrap(),

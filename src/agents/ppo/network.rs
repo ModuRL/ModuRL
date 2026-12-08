@@ -13,8 +13,9 @@ use super::PPOConfigurationError;
 use crate::{
     agents::checked_learning_rate,
     models::{Forward, probabilistic_model::ProbabilisticPolicy},
+    observation_batch::ObservationBatch,
     parameter_schedule::{ParameterSchedule, ScheduleProgress},
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
 
 struct PPOGradientSelection<'a> {
@@ -301,7 +302,7 @@ impl<T, P, C, const O: usize, const H: usize, const L: usize> PPONetwork<O, H, L
 where
     T: Module + Forward<O, H, OutputKind = Float, Error: std::fmt::Debug>,
     T::InputKind: Autodiff,
-    Tensor<O, T::InputKind>: NextRank + PrevRank,
+    Tensor<O, T::InputKind>: ObservationBatch,
     Tensor<L>: NextRank,
     P: Module + ProbabilisticPolicy<H, L, ObservationKind = Float, Error: std::fmt::Debug>,
     C: Module + Forward<H, 2, InputKind = Float, OutputKind = Float, Error: std::fmt::Debug>,
@@ -390,7 +391,7 @@ impl<P, C, const O: usize, const L: usize> PPONetwork<O, O, L> for SeparatePPONe
 where
     P: Module + ProbabilisticPolicy<O, L, Error: std::fmt::Debug>,
     P::ObservationKind: Autodiff,
-    Tensor<O, P::ObservationKind>: NextRank + PrevRank,
+    Tensor<O, P::ObservationKind>: ObservationBatch,
     Tensor<L>: NextRank,
     C: Module
         + Forward<O, 2, InputKind = P::ObservationKind, OutputKind = Float, Error: std::fmt::Debug>,
@@ -527,7 +528,7 @@ where
 /// Groups the owned network configuration and native execution tensor types without adding execution methods.
 pub trait PPOModelTypes {
     type Network;
-    type Observation: NextRank + PrevRank;
+    type Observation: ObservationBatch;
     type Action: NextRank;
     type Error: std::fmt::Debug;
 }
@@ -556,7 +557,7 @@ impl<N, const O: usize, const H: usize, const L: usize> PPOModelTypes
     for PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>
 where
     N: PPONetwork<O, H, L>,
-    Tensor<O, N::InputKind>: NextRank + PrevRank,
+    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank,
 {
     type Network = N;

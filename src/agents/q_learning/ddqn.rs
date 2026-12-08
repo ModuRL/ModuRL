@@ -166,7 +166,7 @@ where
     }
 }
 
-impl<M, S, GE, I, const R: usize, const U: usize> Agent<I, R, 2> for DDQNAgent<'_, M, S, GE, I, R>
+impl<M, S, GE, I, const R: usize, const U: usize> Agent<I, 2> for DDQNAgent<'_, M, S, GE, I, R>
 where
     S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
     M: Module + Forward<R, 2, OutputKind = Float>,

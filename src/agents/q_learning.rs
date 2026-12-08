@@ -19,7 +19,7 @@ use crate::{
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
-    observation_batch::ObservationBatch,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{
         LinearSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
@@ -91,6 +91,8 @@ where
     GymError(#[source] GE),
     #[error("space operation failed: {0}")]
     SpaceError(#[from] SpaceError),
+    #[error("observation batch operation failed: {0}")]
+    ObservationBatchError(#[from] ObservationBatchError),
     #[error(
         "legal-action mask observation has {actual} columns, fewer than {action_count} mask columns"
     )]
@@ -813,7 +815,7 @@ where
     {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
-        let transition_next_observations = step.transition_next_observations();
+        let transition_next_observations = step.transition_next_observations()?;
         let collection_rewards = step.rewards.clone();
         let completed_episodes = self.store_vectorized_transitions(
             QCollectedTransitions {

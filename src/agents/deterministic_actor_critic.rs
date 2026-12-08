@@ -15,7 +15,7 @@ use crate::{
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
     objectives::bellman_targets,
-    observation_batch::ObservationBatch,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
     spaces::{ActionMap, ObservationSpace, Shape},
     tensor_operations::transfer_bool_tensor,
@@ -141,6 +141,8 @@ pub enum DeterministicActorCriticError<AE, GE, SE, CE = std::convert::Infallible
     },
     #[error("actor-critic {field} uses an incompatible device")]
     Device { field: &'static str },
+    #[error("observation batch operation failed: {0}")]
+    ObservationBatchError(#[from] ObservationBatchError),
     #[error("observation batches must be nonempty")]
     EmptyBatch,
 }
@@ -1227,7 +1229,7 @@ where
     {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
-        let next_observations = step.transition_next_observations();
+        let next_observations = step.transition_next_observations()?;
         let completed_episodes = self.store_transitions(
             CollectedTransitions {
                 observations,

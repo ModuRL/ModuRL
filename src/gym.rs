@@ -1,10 +1,7 @@
 use crate::observation_batch::{ObservationBatch, ObservationBatchError};
 use crate::spaces::{ActionSpace, Discrete, ObservationSpace, Shape};
-use crate::tensor_rank::{PrevRank, TensorBatchTypes};
-use burn::tensor::{
-    DType, IndexingUpdateOp, Int, Slice, Tensor, TensorData,
-    kind::{Autodiff, Kind},
-};
+use crate::tensor_rank::TensorBatchTypes;
+use burn::tensor::Tensor;
 
 mod stacked;
 #[cfg(test)]
@@ -151,50 +148,25 @@ pub struct MultiGymStepInfo<I = (), B: ObservationBatch = Tensor<2>> {
     pub terminal_observations: Vec<Option<B::Item>>,
 }
 
-impl<I, const O: usize, const U: usize, K: Autodiff> MultiGymStepInfo<I, Tensor<O, K>>
-where
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>>,
-{
-    /// Returns `[num_envs, ...observation_shape]` of rank `O` for transition targets.
+impl<I, B: ObservationBatch> MultiGymStepInfo<I, B> {
+    /// Returns `[num_envs, ...observation_shape]` for transition targets.
     /// Replaces reset observations with saved terminal observations, preserving kind, dtype, device, and gradient paths.
     /// Adds the batch axis to unbatched terminal observations; scalar terminals `[1]` become rows `[1, 1]`.
-    pub fn transition_next_observations(&self) -> Tensor<O, K> {
-        let mut observations = self.observations.clone();
-        let mut indices = Vec::new();
-        let mut terminals = Vec::new();
-        for (index, observation) in self.terminal_observations.iter().enumerate() {
-            if let Some(observation) = observation {
-                indices.push(index as i64);
-                terminals.push(observation.clone());
-            }
+    pub fn transition_next_observations(&self) -> Result<B, ObservationBatchError> {
+        let batch_size = self.observations.batch_size();
+        if self.terminal_observations.len() != batch_size {
+            return Err(ObservationBatchError::BatchSizeMismatch {
+                expected: batch_size,
+                actual: self.terminal_observations.len(),
+            });
         }
-        if !indices.is_empty() {
-            if const { matches!(K::KIND, Kind::Bool) } {
-                // Boolean indexed updates support OR, so replace terminal rows through native slice assignment.
-                for (index, terminal) in indices.into_iter().zip(terminals) {
-                    let start = index as usize;
-                    let mut terminal_batch_shape = observations.dims();
-                    terminal_batch_shape[0] = 1;
-                    observations = observations.slice_assign(
-                        [Slice::from(start..start + 1)],
-                        terminal.reshape(terminal_batch_shape),
-                    );
-                }
-            } else {
-                let count = indices.len();
-                let rows = Tensor::<1, Int>::from_data(
-                    TensorData::new(indices, [count]),
-                    (&observations.device(), DType::I64),
-                );
-                observations = observations.select_assign(
-                    0,
-                    rows,
-                    Tensor::stack(terminals, 0),
-                    IndexingUpdateOp::Assign,
-                );
-            }
-        }
-        observations
+        let replacements = self
+            .terminal_observations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, observation)| observation.as_ref().map(|obs| (index, obs.clone())))
+            .collect();
+        self.observations.clone().replace_rows(replacements)
     }
 }
 
@@ -383,7 +355,7 @@ fn validate_output_shape<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::{Bool, Device};
+    use burn::tensor::{Bool, DType, Device, Int};
 
     #[test]
     fn scalar_terminal_observations_use_one_element_tensors() {
@@ -399,7 +371,7 @@ mod tests {
                 None,
             ],
         };
-        let targets = step.transition_next_observations();
+        let targets = step.transition_next_observations().unwrap();
         assert_eq!(targets.dims(), [2, 1]);
         assert_eq!(targets.dtype(), DType::U64);
         assert_eq!(targets.into_data().try_to_vec::<u64>().unwrap(), vec![3, 9]);
@@ -416,7 +388,7 @@ mod tests {
             truncated: vec![false; 2],
             terminal_observations: vec![Some(Tensor::from_data([false], &device)), None],
         };
-        let observations = step.transition_next_observations();
+        let observations = step.transition_next_observations().unwrap();
         assert_eq!(observations.dims(), [2, 1]);
         assert_eq!(
             observations.into_data().try_to_vec::<bool>().unwrap(),
@@ -439,10 +411,38 @@ mod tests {
         };
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .iter::<bool>()
                 .collect::<Vec<_>>(),
             vec![false, false, true, false]
         );
+    }
+
+    #[test]
+    fn transition_next_observations_rejects_mismatched_terminal_slot_count() {
+        let device = Device::flex();
+        for terminal_observations in [
+            vec![Some(Tensor::from_data([1.0f32], &device))],
+            vec![Some(Tensor::from_data([1.0f32], &device)), None, None],
+            vec![None, None, Some(Tensor::from_data([1.0f32], &device))],
+        ] {
+            let expected_len = terminal_observations.len();
+            let step = MultiGymStepInfo::<(), Tensor<2>> {
+                observations: Tensor::zeros([2, 1], &device),
+                rewards: Tensor::zeros([2, 1], &device),
+                infos: vec![(); 2],
+                terminated: vec![false; 2],
+                truncated: vec![false; 2],
+                terminal_observations,
+            };
+            assert!(matches!(
+                step.transition_next_observations(),
+                Err(ObservationBatchError::BatchSizeMismatch {
+                    expected: 2,
+                    actual
+                }) if actual == expected_len
+            ));
+        }
     }
 }

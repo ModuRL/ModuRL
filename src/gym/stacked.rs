@@ -417,6 +417,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap(),

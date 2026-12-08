@@ -576,6 +576,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),
@@ -607,6 +608,7 @@ mod tests {
         );
         assert_eq!(
             step.transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),
@@ -660,6 +662,7 @@ mod tests {
         assert_eq!(
             ended
                 .transition_next_observations()
+                .unwrap()
                 .into_data()
                 .try_to_vec::<f64>()
                 .unwrap(),
@@ -867,8 +870,8 @@ mod tests {
         assert_eq!(a.infos, b.infos);
         assert_eq!(a.terminated, b.terminated);
         assert_eq!(
-            a.transition_next_observations().into_data(),
-            b.transition_next_observations().into_data()
+            a.transition_next_observations().unwrap().into_data(),
+            b.transition_next_observations().unwrap().into_data()
         );
         let factories: Vec<_> = (0..2)
             .map(|id| {
