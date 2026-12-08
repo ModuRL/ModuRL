@@ -2221,8 +2221,8 @@ mod schedule_tests {
             }
         }
 
-        /// Builds one unbatched `(U8 image [2, 2, 2], I64 lives [1])` observation.
-        fn observation(&self) -> (Tensor<3, Int>, Tensor<1, Int>) {
+        /// Builds one unbatched `(U8 image [2, 2, 2], I64 lives [1], F32 velocity [2])` observation.
+        fn observation(&self) -> (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>) {
             let pixel = ((self.step * 17 + self.lives as usize * 11) % 256) as u8;
             let image = Tensor::<3, Int>::from_data(
                 TensorData::new(vec![pixel; 8], [2, 2, 2]),
@@ -2232,7 +2232,14 @@ mod schedule_tests {
                 TensorData::new(vec![self.lives], [1]),
                 (&self.device, DType::I64),
             );
-            (image, lives)
+            let velocity = Tensor::<1>::from_data(
+                TensorData::new(
+                    vec![self.step as f32 * 0.1, -(self.lives as f32) * 0.2],
+                    [2],
+                ),
+                (&self.device, DType::F32),
+            );
+            (image, lives, velocity)
         }
     }
 
@@ -2257,9 +2264,12 @@ mod schedule_tests {
     impl Gym<(), 2> for ImageAndLivesGym {
         type Error = Infallible;
         type ActionSpace = Discrete;
-        type ObservationSpace = (U8ImageSpace, Discrete);
+        type ObservationSpace = (U8ImageSpace, Discrete, BoxSpace<2>);
 
-        fn reset(&mut self) -> Result<ResetInfo<(), (Tensor<3, Int>, Tensor<1, Int>)>, Infallible> {
+        fn reset(
+            &mut self,
+        ) -> Result<ResetInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Infallible>
+        {
             self.step = 0;
             self.lives = 3;
             Ok(ResetInfo {
@@ -2272,7 +2282,7 @@ mod schedule_tests {
         fn step(
             &mut self,
             action: Tensor<1, Int>,
-        ) -> Result<StepInfo<(), (Tensor<3, Int>, Tensor<1, Int>)>, Infallible> {
+        ) -> Result<StepInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Infallible> {
             self.step += 1;
             let chosen = action
                 .into_data()
@@ -2300,7 +2310,11 @@ mod schedule_tests {
         }
 
         fn observation_space(&self) -> Self::ObservationSpace {
-            (U8ImageSpace { shape: [2, 2, 2] }, Discrete::new(4).unwrap())
+            (
+                U8ImageSpace { shape: [2, 2, 2] },
+                Discrete::new(4).unwrap(),
+                BoxSpace::<2>::new_with_universal_bounds([1, 2], -10.0, 10.0, &self.device),
+            )
         }
     }
 
@@ -2312,28 +2326,29 @@ mod schedule_tests {
     impl ImageAndLivesModel {
         fn new(output_size: usize, device: &Device) -> Self {
             Self {
-                layer: LinearConfig::new(9, output_size)
+                layer: LinearConfig::new(11, output_size)
                     .with_initializer(Initializer::Constant { value: 0.1 })
                     .init(device),
             }
         }
     }
 
-    impl Forward<(Tensor<4, Int>, Tensor<2, Int>)> for ImageAndLivesModel {
+    impl Forward<(Tensor<4, Int>, Tensor<2, Int>, Tensor<2>)> for ImageAndLivesModel {
         type Output = Tensor<2>;
         type Error = crate::models::ModelError;
 
-        /// Encodes `(U8 image [batch, 2, 2, 2], I64 lives [batch, 1])` into F32 `[batch, output_size]`.
+        /// Encodes `(U8 image [batch, 2, 2, 2], I64 lives [batch, 1], F32 velocity [batch, 2])` into F32 `[batch, output_size]`.
         /// Asserts native dtypes are preserved through rollout storage and minibatching.
         fn forward(
             &self,
-            (image, lives): (Tensor<4, Int>, Tensor<2, Int>),
+            (image, lives, velocity): (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>),
         ) -> Result<Tensor<2>, Self::Error> {
             assert_eq!(image.dtype(), DType::U8);
             assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
             let image_features = image.float().cast(DType::F32).flatten::<2>(1, 3) / 255.0;
             let lives_features = lives.float().cast(DType::F32) / 3.0;
-            let combined = Tensor::cat(vec![image_features, lives_features], 1);
+            let combined = Tensor::cat(vec![image_features, lives_features, velocity], 1);
             Forward::forward(&self.layer, combined)
         }
     }
@@ -2453,12 +2468,17 @@ mod schedule_tests {
         ])
         .unwrap();
 
+        let actor_model = ImageAndLivesModel::new(2, &device);
+        let critic_model = ImageAndLivesModel::new(1, &device);
+        let initial_actor = actor_model.layer.weight.val().into_data();
+        let initial_critic = critic_model.layer.weight.val().into_data();
+
         let network = SeparateA2CNetwork::builder()
             .actor_network(ProbabilisticPolicyModel::new(
-                ImageAndLivesModel::new(2, &device),
+                actor_model,
                 CategoricalDistribution,
             ))
-            .critic_network(ImageAndLivesModel::new(1, &device))
+            .critic_network(critic_model)
             .actor_optimizer(SgdConfig::new().init())
             .critic_optimizer(SgdConfig::new().init())
             .actor_learning_rate(1e-2)
@@ -2476,6 +2496,16 @@ mod schedule_tests {
             .unwrap();
 
         agent.learn(&mut env, 16).unwrap();
+
+        let (updated_actor_policy, updated_critic) = agent.inner.network_info.models();
+        assert_ne!(
+            initial_actor,
+            updated_actor_policy.module().layer.weight.val().into_data()
+        );
+        assert_ne!(
+            initial_critic,
+            updated_critic.layer.weight.val().into_data()
+        );
 
         let reset = env.reset().unwrap();
         let deterministic = agent.act_deterministic(&reset).unwrap();

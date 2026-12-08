@@ -4,7 +4,7 @@ use burn::{
         Initializer, Relu,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{DType, Device, Distribution, Float, Int, Tensor},
+    tensor::{DType, Device, Distribution, Int, Tensor},
 };
 use modurl::models::{Forward, MLP, ModelError};
 

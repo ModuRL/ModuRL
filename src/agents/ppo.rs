@@ -845,15 +845,14 @@ where
         Ok(rollout_explained_variance)
     }
 
-    /// Maps rank-O observations `[batch, ...observation_shape]` to rank-H model inputs, preserving the batch axis.
-    /// Shared models compute latent features; separate models preserve every axis, dtype, and device because O = H.
+    /// Maps observation batches `OS::Batch` to `N::Latent` model inputs, preserving the batch axis.
+    /// Shared models compute latent features; separate models pass observations through with `N::Latent = OS::Batch`.
     fn latent_observations(&self, observations: OS::Batch) -> Result<N::Latent, N::Error> {
         self.network_info.forward_observations(observations)
     }
 
-    /// Forwards latent or raw `observations` shaped `[batch, ...model_input_shape]` of rank H and
-    /// returns critic values shaped `[batch, 1]`.
-    /// Accepts the policy's input kind and rejects outputs that differ from the environment reward dtype; all tensors share a device.
+    /// Forwards `N::Latent` model inputs and returns critic values shaped `[batch, 1]`.
+    /// Rejects outputs that differ from the environment reward dtype; all tensors share a device.
     fn critic_network_forward(
         &self,
         network: &N,

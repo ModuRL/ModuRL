@@ -2,7 +2,7 @@ use burn::{
     module::{Module, Param},
     nn::{Initializer, Tanh},
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Tensor},
+    tensor::{DType, Device, Tensor},
 };
 use modurl::prelude::*;
 

@@ -38,10 +38,11 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
   (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
   `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and
-  `ObservationKind`, and updated `PPONetwork<O: ObservationBatch, const L: usize>` to accept any `ObservationBatch` directly
+  `ObservationKind` (built-in tensor `ObservationBatch` implementations start at rank 2, so scalar observations use `[batch, 1]`),
+  and updated `PPONetwork<O: ObservationBatch, const L: usize>` to accept any `ObservationBatch` directly
   with `type Latent` (removing `const O`, `const H`, `InputKind`, and `LatentKind`). Both `SharedPPONetwork`/`SeparatePPONetwork`
   and `PPOAgent`/`A2CAgent` now train directly on tuple observations with mixed native dtypes.
-  `DQNAgent`/`DDQNAgent` and `DiscreteVectorHeadCritic` add a defaulted `K = Float` kind parameter for non-`Float` tensor observations.
+  `DiscreteVectorHeadCritic` adds a defaulted `K = Float` kind parameter for non-`Float` tensor observations.
 - Implemented `ObservationBatch` and `ObservationSpace` for 2- to 12-tuples (`(T0, T1)` through `(T0, ..., T11)`).
   Tuple observation spaces return `Shape::Tuple`, validate matching batch sizes and devices across fields in `contains()`,
   and flow through vectorized, multithreaded, stacked, and device gym wrappers as well as `MultiGymStepInfo::transition_next_observations()`.
@@ -230,7 +231,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Models and initialization
 
-- Added `Forward<I, O, K = Float>` for fallible execution from `Tensor<I, K>` to Float `Tensor<O>`.
+- Added `Forward<Input = Tensor<2>>` with associated `Output` and `Error` for fallible model execution on tensor or composite inputs.
   Parameter-owning models also implement Burn's `Module`, which supplies parameter traversal and optimizer integration.
   Implementations exist for `MLP`, `DuelingMLP`, and supported native Burn layers and activations.
 - `MLP` and `DuelingMLP` own native Burn layers and parameters instead of Candle layers backed by `VarMap`.
@@ -252,16 +253,16 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Policies and distributions
 
-- `ProbabilisticPolicy<O = 2, A = 2>` adds ranks and an associated `ObservationKind`.
-  Sampling, mode, and evaluation take owned observation tensors. Policy actions remain Float tensors;
+- `ProbabilisticPolicy<A = 2>` declares `type Observation: ObservationBatch`.
+  Sampling, mode, and evaluation take owned observation batches. Policy actions remain Float tensors;
   an action map converts them to native environment actions when needed.
-- `ExpectationPolicy<O = 2, A = 2, C = 3>` adds candidate rank and `CandidateKind`.
+- `ExpectationPolicy<A = 2, C = 3>` declares `type Observation: ObservationBatch`, candidate rank `C`, and `CandidateKind`.
   Candidate layouts are `[batch_size, candidate_count, ...event_shape]`;
   weights and log probabilities use `[batch_size, candidate_count, 1]`.
 - Added `PolicyTypes`. `ProbabilisticPolicyModel<T>` replaces the distribution-only type parameter and boxed model
-  with owned model and distribution types plus native observation, parameter, and action tensor types.
-  The tuple form is `(M, D, (Tensor<O, K>, Tensor<P>, Tensor<A>))`.
-  `new` uses a default distribution; `with_distribution` accepts one explicitly. Added the `module()` accessor.
+  with owned model and distribution types plus observation batch, parameter, and action types.
+  The tuple form is `(M, D, (ObservationBatch, Tensor<P>, Tensor<A>))`.
+  `new(model, distribution)` constructs a policy directly. Added the `module()` accessor.
   The policy implements Burn's `Module` and visits only the owned model's parameters.
 - `ProbabilisticPolicyModelError<ME, DE>` now preserves model and distribution errors separately.
   The policy delegates tensor-contract checks to its components; conversions can be composed explicitly outside or inside the model.

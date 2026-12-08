@@ -14,7 +14,7 @@ use burn::{
     module::Module,
     nn::Initializer,
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Int, Tensor},
+    tensor::{DType, Device, Int, Tensor},
 };
 use modurl::prelude::*;
 use std::{env, path::PathBuf};

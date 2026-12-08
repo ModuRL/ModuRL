@@ -269,7 +269,7 @@ impl<A: Module, C: Module> From<SeparateA2CNetwork<A, C>>
 
 /// Advantage Actor-Critic agent with one unclipped full-rollout update.
 pub struct A2CAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2> {
-    inner: PPOAgent<'a, G, OS, AS, GE, I, A>,
+    pub(crate) inner: PPOAgent<'a, G, OS, AS, GE, I, A>,
 }
 
 #[bon]
@@ -352,8 +352,8 @@ where
             .map_err(A2CConfigurationError::from_ppo)
     }
 
-    /// Maps rank-O observation batches to rank-A deterministic environment actions, preserving the batch axis.
-    /// Inputs have shape `[batch_size, ...observation_shape]` and must meet the model's dtype and device contract.
+    /// Maps observation batches `OS::Batch` to rank-A deterministic environment actions, preserving the batch axis.
+    /// Inputs must meet the model's dtype and device contract.
     pub fn act_deterministic(
         &mut self,
         observations: &OS::Batch,
@@ -385,7 +385,7 @@ where
     type ActContext<'c> = ();
     type TrainingActions = PolicySamples<AS, A2CError<N::Error, GE, AS::Error>, L, A>;
 
-    /// Selects policy samples `[batch_size, ...policy_shape]` from rank-O observations `[batch_size, ...observation_shape]`.
+    /// Selects policy samples `[batch_size, ...policy_shape]` from observation batches `OS::Batch`.
     fn act_for_training(
         &mut self,
         observations: &OS::Batch,
@@ -407,8 +407,8 @@ where
             fields(num_timesteps)
         )
     )]
-    /// Trains with rank-O observation batches `[num_envs, ...observation_shape]`.
-    /// Terminal observations omit the batch axis and preserve the environment observation kind, dtype, and device.
+    /// Trains with observation batches `OS::Batch`.
+    /// Terminal observations are unbatched items (`<OS::Batch as ObservationBatch>::Item`) preserving kind, dtype, and device.
     fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error> {
         self.inner
             .learn(env, num_timesteps)

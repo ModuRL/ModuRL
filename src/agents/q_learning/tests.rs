@@ -479,7 +479,7 @@ where
 fn native_high_rank_boolean_model_trains_with_matching_replay() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget, 3, _>::builder()
+    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget, 3>::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
         .online_q_network(network(&device, DType::F64))

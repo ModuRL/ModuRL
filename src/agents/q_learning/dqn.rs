@@ -75,22 +75,22 @@ impl QLearningTarget for DQNTarget {
 /// Deep Q-Network agent with an owned Burn model and optimizer.
 /// Rank R includes the observation batch axis. Native observation kind and dtype are preserved.
 /// The model returns Float Q values [batch_size, action_count]; selected Int actions use [batch_size, 1].
-pub struct DQNAgent<'a, M, S, GE, I = (), const R: usize = 2, K: Autodiff = Float>
+pub struct DQNAgent<'a, M, S, GE, I = (), const R: usize = 2>
 where
     S: ObservationSpace,
-    M: Forward<Tensor<R, K>>,
+    S::Batch: crate::tensor_rank::TensorBatchTypes,
+    <S::Batch as crate::tensor_rank::TensorBatchTypes>::Kind: Autodiff,
 {
-    inner: QLearningAgent<M, S, GE, DQNTarget, R, K>,
+    inner: QLearningAgent<M, S, GE, DQNTarget, R>,
     logging_info: Option<DQNLoggingInfo<'a, I>>,
 }
 
 #[bon]
-impl<'a, M, S, GE, I, const R: usize, K: Autodiff, ME: std::fmt::Debug>
-    DQNAgent<'a, M, S, GE, I, R, K>
+impl<'a, M, S, GE, I, const R: usize, K: Autodiff, ME: std::fmt::Debug> DQNAgent<'a, M, S, GE, I, R>
 where
     S: ObservationSpace<Batch = Tensor<R, K>>,
     M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
-    Tensor<R, K>: ObservationBatch,
+    Tensor<R, K>: ObservationBatch + PrevRank,
     GE: std::fmt::Debug,
 {
     /// Creates an agent for native observations [batch_size, ...observation_shape] and Int actions [batch_size, 1].
@@ -124,7 +124,7 @@ where
         logger: Option<&'a mut dyn DQNLogger<I>>,
         replay_device: Option<Device>,
     ) -> Result<Self, QLearningConfigurationError> {
-        let inner = QLearningAgent::<M, S, GE, DQNTarget, R, K>::builder()
+        let inner = QLearningAgent::<M, S, GE, DQNTarget, R>::builder()
             .action_space(action_space)
             .observation_space(observation_space)
             .online_q_network(online_q_network)
@@ -162,7 +162,7 @@ where
 }
 
 impl<M, S, GE, I, const R: usize, const U: usize, K: Autodiff> Agent<I, 2>
-    for DQNAgent<'_, M, S, GE, I, R, K>
+    for DQNAgent<'_, M, S, GE, I, R>
 where
     S: ObservationSpace<Batch = Tensor<R, K>>,
     M: Module + Forward<Tensor<R, K>, Output = Tensor<2>>,
@@ -599,7 +599,7 @@ mod tests {
     fn public_agent_accepts_native_boolean_observations_with_extra_item_axes() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>, (), 3, _>::builder()
+        let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>, (), 3>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
             .online_q_network(network(&device, DType::F64))

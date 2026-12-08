@@ -1,7 +1,4 @@
-use burn::{
-    module::{Module, Param},
-    tensor::Float,
-};
+use burn::module::{Module, Param};
 use burn::{
     nn::{Initializer, Tanh},
     optim::AdamWConfig,

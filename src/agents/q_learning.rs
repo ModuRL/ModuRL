@@ -423,10 +423,22 @@ struct QCollectedTransitions<'a, const R: usize, K: Autodiff> {
     first_timestep: usize,
 }
 
-pub(crate) struct QLearningAgent<M, S, GE, T, const R: usize = 2, K: Autodiff = Float>
+type QLearningReplay<S, const R: usize> = ExperienceReplay<
+    QLearningInsert<
+        R,
+        <<S as ObservationSpace>::Batch as crate::tensor_rank::TensorBatchTypes>::Kind,
+    >,
+    QLearningReplayStorage<
+        R,
+        <<S as ObservationSpace>::Batch as crate::tensor_rank::TensorBatchTypes>::Kind,
+    >,
+>;
+
+pub(crate) struct QLearningAgent<M, S, GE, T, const R: usize = 2>
 where
     S: ObservationSpace,
-    M: Forward<Tensor<R, K>>,
+    S::Batch: crate::tensor_rank::TensorBatchTypes,
+    <S::Batch as crate::tensor_rank::TensorBatchTypes>::Kind: Autodiff,
 {
     online_q_network: M,
     target_q_network: M,
@@ -438,7 +450,7 @@ where
     schedule_progress: ScheduleProgress,
     action_space: Discrete,
     observation_space: S,
-    experience_replay: ExperienceReplay<QLearningInsert<R, K>, QLearningReplayStorage<R, K>>,
+    experience_replay: QLearningReplay<S, R>,
     gamma: f64,
     update_frequency: usize,
     training_start: usize,
@@ -451,12 +463,11 @@ where
 }
 
 #[bon]
-impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug>
-    QLearningAgent<M, S, GE, T, R, K>
+impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
 where
     S: ObservationSpace<Batch = Tensor<R, K>>,
     M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
-    Tensor<R, K>: ObservationBatch,
+    Tensor<R, K>: ObservationBatch + PrevRank,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -566,12 +577,11 @@ where
     }
 }
 
-impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug>
-    QLearningAgent<M, S, GE, T, R, K>
+impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
 where
     S: ObservationSpace<Batch = Tensor<R, K>>,
     M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
-    Tensor<R, K>: ObservationBatch,
+    Tensor<R, K>: ObservationBatch + PrevRank,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
