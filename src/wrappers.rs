@@ -275,12 +275,12 @@ fn transfer_batched_observations<I, B: ObservationBatch>(
     step: &mut MultiGymStepInfo<I, B>,
     device: &Device,
 ) -> Result<(), ObservationBatchError> {
-    if step.observations.device() == *device
+    if step.observations.is_on_device(device)
         && step
             .terminal_observations
             .iter()
             .flatten()
-            .all(|obs| B::item_device(obs) == *device)
+            .all(|obs| B::item_is_on_device(obs, device))
     {
         return Ok(());
     }
@@ -762,6 +762,52 @@ mod tests {
         step.terminal_observations = vec![None, None];
         transfer_batched_observations(&mut step, &device).unwrap();
         assert_eq!(step.observations.dims(), [2, 3]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn packed_transfer_does_not_skip_mixed_device_tuple_observations() {
+        let flex = Device::flex();
+        let ndarray = Device::ndarray();
+
+        // No terminals: second field on ndarray must still be moved to flex.
+        let mut step = MultiGymStepInfo::<(), (Tensor<2>, Tensor<2, Int>)> {
+            observations: (
+                Tensor::zeros([2, 2], &flex),
+                Tensor::from_data([[1u8], [2]], (&ndarray, DType::U8)),
+            ),
+            rewards: Tensor::zeros([2, 1], &flex),
+            infos: vec![(); 2],
+            terminated: vec![false; 2],
+            truncated: vec![false; 2],
+            terminal_observations: vec![None, None],
+        };
+        transfer_batched_observations(&mut step, &flex).unwrap();
+        assert!(step.observations.is_on_device(&flex));
+        assert_eq!(step.observations.1.device(), flex);
+
+        // With mixed-device terminal: must not silently succeed with a wrong-device field.
+        let mut step_with_terminal = MultiGymStepInfo::<(), (Tensor<2>, Tensor<2, Int>)> {
+            observations: (
+                Tensor::zeros([2, 2], &flex),
+                Tensor::from_data([[1u8], [2]], (&flex, DType::U8)),
+            ),
+            rewards: Tensor::zeros([2, 1], &flex),
+            infos: vec![(); 2],
+            terminated: vec![true, false],
+            truncated: vec![false; 2],
+            terminal_observations: vec![
+                Some((
+                    Tensor::zeros([2], &flex),
+                    Tensor::from_data([9u8], (&ndarray, DType::U8)),
+                )),
+                None,
+            ],
+        };
+        assert!(matches!(
+            transfer_batched_observations(&mut step_with_terminal, &flex),
+            Err(ObservationBatchError::DeviceMismatch)
+        ));
     }
 }
 
