@@ -15,10 +15,11 @@ use crate::{
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
     objectives::bellman_targets,
+    observation_batch::ObservationBatch,
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
     spaces::{ActionMap, ObservationSpace, Shape},
     tensor_operations::transfer_bool_tensor,
-    tensor_rank::{NextRank, TensorBatchTypes},
+    tensor_rank::{NextRank, PrevRank},
 };
 use bon::bon;
 use burn::{
@@ -517,16 +518,17 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
         #[builder(default = DType::F32)] dtype: DType,
     ) -> Result<Self, DeterministicActorCriticConfigurationError>
     where
-        OS: ObservationSpace<O>,
-        OS::Kind: Autodiff,
+        OS: ObservationSpace<Batch = Tensor<O, M::InputKind>>,
+        M::InputKind: Autodiff,
+        Tensor<O, M::InputKind>: ObservationBatch,
         AS: ActionMap<A, A, Kind = Float, Error = SE>,
         Tensor<A>: NextRank<Next = Tensor<C>>,
-        M: Module + Forward<O, A, InputKind = OS::Kind, OutputKind = Float, Error = AE>,
+        M: Module + Forward<O, A, OutputKind = Float, Error = AE>,
         N: ActionValueCriticNetwork<
                 O,
                 A,
                 C,
-                ObservationKind = OS::Kind,
+                ObservationKind = M::InputKind,
                 ActionKind = Float,
                 Error = CE,
             >,
@@ -534,7 +536,7 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
         GE: Debug,
         M: DeterministicActorCriticModelFor<
                 N,
-                Tensor<O, OS::Kind>,
+                Tensor<O, M::InputKind>,
                 Tensor<A>,
                 Tensor<C>,
                 ModelGroup = G,
@@ -621,6 +623,7 @@ impl<
     AS,
     S,
     GE,
+    K: Autodiff,
     AE: Debug,
     CE: Debug,
     SE: Debug,
@@ -629,7 +632,7 @@ impl<
     const C: usize,
 >
     DeterministicActorCriticAgent<
-        DeterministicActorCriticModelGroup<M, N, Tensor<O, OS::Kind>, Tensor<A>, Tensor<C>>,
+        DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         S,
@@ -637,19 +640,12 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<O>,
-    OS::Kind: Autodiff,
+    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    Tensor<O, K>: ObservationBatch,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    M: Module + Forward<O, A, InputKind = OS::Kind, OutputKind = Float, Error = AE>,
-    N: ActionValueCriticNetwork<
-            O,
-            A,
-            C,
-            ObservationKind = OS::Kind,
-            ActionKind = Float,
-            Error = CE,
-        >,
+    M: Module + Forward<O, A, InputKind = K, OutputKind = Float, Error = AE>,
+    N: ActionValueCriticNetwork<O, A, C, ObservationKind = K, ActionKind = Float, Error = CE>,
     S: DeterministicActorCriticStrategy,
     GE: Debug,
 {
@@ -665,7 +661,7 @@ where
     /// Requires a nonempty batch and the established replay dtype once replay storage exists.
     fn validate_observations(
         &self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = observations.dims()[0];
         if count == 0 {
@@ -745,7 +741,7 @@ where
     /// Transfers observations to the optimization device without casting; preserves actor gradients through the action map.
     pub(crate) fn act_deterministic(
         &self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.validate_observations(observations)?;
         let latent = self
@@ -763,7 +759,7 @@ where
     /// Adds Gaussian noise to policy outputs before action-space clipping; preserves dtype, device, and actor gradients.
     pub(crate) fn act(
         &self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.validate_observations(observations)?;
         let latent = self
@@ -783,7 +779,7 @@ where
     /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise noisy policy actions.
     pub(crate) fn training_actions(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let actions = if self.schedule_progress.elapsed_steps() < self.training_start {
             self.validate_observations(observations)?;
@@ -813,8 +809,7 @@ where
     /// Preserves native observation dtype and transfers every field to the optimization device.
     fn sample_batch(
         &self,
-    ) -> Result<DeterministicBatch<O, A, OS::Kind>, DeterministicActorCriticError<AE, GE, SE, CE>>
-    {
+    ) -> Result<DeterministicBatch<O, A, K>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let replay = self
             .replay
             .as_ref()
@@ -834,7 +829,7 @@ where
     /// Smooths target policy actions before clipping. Truncation alone retains bootstrapping; all Float statistics use compute dtype.
     fn bellman_targets(
         &self,
-        batch: &DeterministicBatch<O, A, OS::Kind>,
+        batch: &DeterministicBatch<O, A, K>,
     ) -> Result<Tensor<2>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = batch.rewards.dims()[0];
         let latent = self
@@ -888,7 +883,7 @@ where
     /// Uses full mean squared error and returns detached losses [1] and predictions [batch_size, 1].
     fn optimize_critics(
         &mut self,
-        batch: &DeterministicBatch<O, A, OS::Kind>,
+        batch: &DeterministicBatch<O, A, K>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<CriticUpdate, DeterministicActorCriticError<AE, GE, SE, CE>> {
@@ -927,7 +922,7 @@ where
     /// Keeps action gradients and excludes critic-parameter gradients. Returns detached loss [1], values [batch_size, 1], and actions of rank A.
     fn optimize_actor(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         progress: &ScheduleProgress,
     ) -> Result<ActorUpdate<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let learning_rate =
@@ -1045,7 +1040,7 @@ where
     /// Keeps termination distinct from truncation and reads rewards to the host for episode summaries.
     fn store_transitions(
         &mut self,
-        transitions: CollectedTransitions<'_, O, A, OS::Kind>,
+        transitions: CollectedTransitions<'_, O, A, K>,
         episodes: &mut EpisodeTracker,
     ) -> Result<
         Vec<DeterministicActorCriticEpisodeLogEntry>,
@@ -1114,12 +1109,13 @@ where
     /// Checks observation, action, and step shapes before collection.
     fn validate_timestep<I, const U: usize>(
         &self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         actions: &Tensor<A>,
-        step: &MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: &MultiGymStepInfo<I, Tensor<O, K>>,
     ) -> Result<usize, DeterministicActorCriticError<AE, GE, SE, CE>>
     where
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         let count = step.terminated.len();
         for (field, actual) in [
@@ -1210,14 +1206,15 @@ where
     /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
     fn collect_timestep<I, const U: usize>(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<O, K>>,
         episodes: &mut EpisodeTracker,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
     where
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
@@ -1265,13 +1262,13 @@ where
     )]
     pub(crate) fn learn<I, const U: usize>(
         &mut self,
-        env: &mut dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
+        env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         num_timesteps: usize,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
     where
-        OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         const {
             assert!(
@@ -1314,13 +1311,14 @@ where
     /// Processes a caller-collected transition with matching environment batch shapes.
     pub(crate) fn learn_from_timesteps<I, const U: usize>(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<O, K>>,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
     where
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         let count = step.terminated.len();
         self.validate_environment_count(count)?;

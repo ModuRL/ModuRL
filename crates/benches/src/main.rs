@@ -480,7 +480,7 @@ mod tests {
     struct ByteGym;
 
     #[cfg(feature = "cuda")]
-    impl Gym<(), 4, 2> for ByteGym {
+    impl Gym<(), 2> for ByteGym {
         type Error = std::convert::Infallible;
         type ActionSpace = Discrete;
         type ObservationSpace = atari::FrameObservationSpace;

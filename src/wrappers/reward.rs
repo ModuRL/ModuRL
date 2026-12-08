@@ -1,5 +1,6 @@
 //! Wrappers that transform rewards.
 
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use burn::tensor::{Int, kind::Basic};
 
@@ -25,30 +26,40 @@ impl<G> ClipRewardGym<G> {
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BO, BA>
-    for ClipRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> Gym<I, BA> for ClipRewardGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type Error = ClipRewardGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Returns the inner gym's unbatched rank-`BO - 1` observation, preserving its kind, dtype, device, and item axes.
+    /// Returns the inner gym's unbatched observation, preserving its kind, dtype, device, and item axes.
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         self.gym.reset().map_err(ClipRewardGymError::GymError)
     }
 
-    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched rank-`BO - 1` observation; scalars use `[1]`.
+    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched observation; scalar actions use `[1]`.
     /// Preserves tensor shapes, kinds, dtypes, and devices, subject to the inner gym's input requirements.
     fn step(
         &mut self,
         action: <Self::ActionSpace as TensorBatchTypes>::Item,
-    ) -> Result<StepInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         let mut info = self
             .gym
             .step(action)
@@ -70,11 +81,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> PerfectStateGym<I, BO, BA>
-    for ClipRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> PerfectStateGym<I, BA> for ClipRewardGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type State = G::State;
@@ -90,10 +99,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, K: Basic> LegalActionsGym<I, BO> for ClipRewardGym<G>
+impl<G, I> LegalActionsGym<I> for ClipRewardGym<G>
 where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: LegalActionsGym<I>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {

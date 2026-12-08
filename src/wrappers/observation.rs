@@ -1,6 +1,7 @@
 //! Wrappers that transform observations.
 
 use crate::gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo};
+use crate::observation_batch::ObservationBatch;
 use crate::spaces::{ActionSpace, BoxSpace, ObservationSpace};
 use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 use burn::tensor::{
@@ -85,9 +86,9 @@ fn append_legal_action_mask<E>(
     Ok(Tensor::cat(vec![observation, mask], 0))
 }
 
-impl<G, I> Gym<I, 2, 2> for LegalActionMaskGym<G>
+impl<G, I> Gym<I, 2> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, 2, ObservationSpace = BoxSpace<2>>,
+    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>>,
 {
     type Error = LegalActionMaskGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
@@ -155,9 +156,9 @@ where
     }
 }
 
-impl<G, I> LegalActionsGym<I, 2> for LegalActionMaskGym<G>
+impl<G, I> LegalActionsGym<I> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, 2, ObservationSpace = BoxSpace<2>>,
+    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
         self.gym
@@ -166,9 +167,9 @@ where
     }
 }
 
-impl<G, I> PerfectStateGym<I, 2, 2> for LegalActionMaskGym<G>
+impl<G, I> PerfectStateGym<I, 2> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, 2, ObservationSpace = BoxSpace<2>> + PerfectStateGym<I, 2, 2>,
+    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>> + PerfectStateGym<I, 2>,
 {
     type State = G::State;
 
@@ -212,18 +213,19 @@ pub enum FrameStackGymConfigurationError {
 /// Supported stacked batch ranks are 3 through 1025, as defined by `PrevRank`.
 pub struct FrameStackGym<G, const BF: usize = 3, S = BoxSpace<BF>>
 where
-    S: ObservationSpace<BF, Item: PrevRank>,
+    S: ObservationSpace,
+    <S::Batch as ObservationBatch>::Item: PrevRank,
 {
     gym: G,
     stack_size: usize,
-    frames: VecDeque<<S::Item as PrevRank>::Prev>,
+    frames: VecDeque<<<S::Batch as ObservationBatch>::Item as PrevRank>::Prev>,
     observation_space: S,
 }
 
 impl<G, const O: usize, const F: usize, const BF: usize, S, K: Basic> FrameStackGym<G, BF, S>
 where
-    S: ObservationSpace<BF, Kind = K, Item = Tensor<F, K>>,
-    Tensor<BF, K>: PrevRank<Prev = Tensor<F, K>>,
+    S: ObservationSpace<Batch = Tensor<BF, K>>,
+    Tensor<BF, K>: ObservationBatch<Item = Tensor<F, K>> + PrevRank<Prev = Tensor<F, K>>,
     Tensor<F, K>: PrevRank<Prev = Tensor<O, K>> + NextRank<Next = Tensor<BF, K>>,
     Tensor<O, K>: NextRank<Next = Tensor<F, K>>,
 {
@@ -265,14 +267,16 @@ where
 }
 
 impl<G, I, const O: usize, const BA: usize, const F: usize, const BF: usize, S, K: Basic, AK: Basic>
-    Gym<I, BF, BA> for FrameStackGym<G, BF, S>
+    Gym<I, BA> for FrameStackGym<G, BF, S>
 where
-    G: Gym<I, F, BA>,
-    G::ObservationSpace: ObservationSpace<F, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<F, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    S: ObservationSpace<BF, Kind = K, Item = Tensor<F, K>> + Clone,
-    Tensor<BF, K>: PrevRank<Prev = Tensor<F, K>>,
-    Tensor<F, K>: PrevRank<Prev = Tensor<O, K>> + NextRank<Next = Tensor<BF, K>>,
+    S: ObservationSpace<Batch = Tensor<BF, K>> + Clone,
+    Tensor<BF, K>: ObservationBatch<Item = Tensor<F, K>> + PrevRank<Prev = Tensor<F, K>>,
+    Tensor<F, K>: ObservationBatch<Item = Tensor<O, K>>
+        + PrevRank<Prev = Tensor<O, K>>
+        + NextRank<Next = Tensor<BF, K>>,
     Tensor<O, K>: NextRank<Next = Tensor<F, K>>,
 {
     type Error = FrameStackGymError<G::Error>;
@@ -325,14 +329,16 @@ where
 }
 
 impl<G, I, const O: usize, const BA: usize, const F: usize, const BF: usize, S, K: Basic, AK: Basic>
-    PerfectStateGym<I, BF, BA> for FrameStackGym<G, BF, S>
+    PerfectStateGym<I, BA> for FrameStackGym<G, BF, S>
 where
-    G: PerfectStateGym<I, F, BA>,
-    G::ObservationSpace: ObservationSpace<F, Kind = K, Item = Tensor<O, K>>,
+    G: PerfectStateGym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<F, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    S: ObservationSpace<BF, Kind = K, Item = Tensor<F, K>> + Clone,
-    Tensor<BF, K>: PrevRank<Prev = Tensor<F, K>>,
-    Tensor<F, K>: PrevRank<Prev = Tensor<O, K>> + NextRank<Next = Tensor<BF, K>>,
+    S: ObservationSpace<Batch = Tensor<BF, K>> + Clone,
+    Tensor<BF, K>: ObservationBatch<Item = Tensor<F, K>> + PrevRank<Prev = Tensor<F, K>>,
+    Tensor<F, K>: ObservationBatch<Item = Tensor<O, K>>
+        + PrevRank<Prev = Tensor<O, K>>
+        + NextRank<Next = Tensor<BF, K>>,
     Tensor<O, K>: NextRank<Next = Tensor<F, K>>,
 {
     type State = (G::State, VecDeque<Tensor<O, K>>);
@@ -355,15 +361,17 @@ where
     }
 }
 
-impl<G, I, const O: usize, const F: usize, const BF: usize, S, K: Basic> LegalActionsGym<I, BF>
+impl<G, I, const O: usize, const F: usize, const BF: usize, S, K: Basic> LegalActionsGym<I>
     for FrameStackGym<G, BF, S>
 where
-    G: LegalActionsGym<I, F>,
-    G::ObservationSpace: ObservationSpace<F, Kind = K, Item = Tensor<O, K>>,
+    G: LegalActionsGym<I>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<F, K>>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
-    S: ObservationSpace<BF, Kind = K, Item = Tensor<F, K>> + Clone,
-    Tensor<BF, K>: PrevRank<Prev = Tensor<F, K>>,
-    Tensor<F, K>: PrevRank<Prev = Tensor<O, K>> + NextRank<Next = Tensor<BF, K>>,
+    S: ObservationSpace<Batch = Tensor<BF, K>> + Clone,
+    Tensor<BF, K>: ObservationBatch<Item = Tensor<F, K>> + PrevRank<Prev = Tensor<F, K>>,
+    Tensor<F, K>: ObservationBatch<Item = Tensor<O, K>>
+        + PrevRank<Prev = Tensor<O, K>>
+        + NextRank<Next = Tensor<BF, K>>,
     Tensor<O, K>: NextRank<Next = Tensor<F, K>>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
@@ -401,14 +409,13 @@ impl<G> MaxAndSkipGym<G> {
     }
 }
 
-impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BO, BA>
+impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BA>
     for MaxAndSkipGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
+    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
     K: Ordered,
 {
     type Error = MaxAndSkipGymError<G::Error>;
@@ -461,13 +468,12 @@ where
 }
 
 impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    PerfectStateGym<I, BO, BA> for MaxAndSkipGym<G>
+    PerfectStateGym<I, BA> for MaxAndSkipGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: PerfectStateGym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
+    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
     K: Ordered,
 {
     type State = G::State;
@@ -483,14 +489,13 @@ where
     }
 }
 
-impl<G, I, const O: usize, const BO: usize, K: Basic + Ordered> LegalActionsGym<I, BO>
+impl<G, I, const O: usize, const BO: usize, K: Basic + Ordered> LegalActionsGym<I>
     for MaxAndSkipGym<G>
 where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: LegalActionsGym<I>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
     G::ActionSpace: ActionSpace<2, Kind = Int>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
+    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
         self.gym
@@ -501,11 +506,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::tensor_rank::TensorBatchTypes;
     use crate::{
         gym::{Gym, LegalActionsGym, ResetInfo, StepInfo},
+        observation_batch::ObservationBatch,
         spaces::{BoxSpace, Discrete, ObservationSpace, Shape},
-        tensor_rank::PrevRank,
         wrappers::{
             state_test_support::{StateTestGym, action as state_action, assert_state_round_trip},
             test_support::{TestGym, action, scalar},
@@ -613,19 +617,12 @@ mod tests {
         kind: PhantomData<K>,
     }
 
-    impl<const D: usize, K: Basic> TensorBatchTypes for TypedSpace<D, K>
+    impl<const D: usize, K: Basic> ObservationSpace for TypedSpace<D, K>
     where
-        Tensor<D, K>: PrevRank,
+        Tensor<D, K>: ObservationBatch,
     {
-        type Kind = K;
-        type Item = <Tensor<D, K> as PrevRank>::Prev;
         type Batch = Tensor<D, K>;
-    }
 
-    impl<const D: usize, K: Basic> ObservationSpace<D> for TypedSpace<D, K>
-    where
-        Tensor<D, K>: PrevRank,
-    {
         /// Checks the rank-`D` batch's item axes against the declared item shape without inspecting values.
         fn contains(&self, values: &Tensor<D, K>) -> bool {
             values.dims()[1..] == self.shape[1..]

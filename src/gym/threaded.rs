@@ -12,38 +12,28 @@ struct WorkerCommand<const A: usize, K: Basic> {
     action: Option<Tensor<A, K>>,
 }
 
-enum WorkerResponse<I, T: NextRank, E> {
+enum WorkerResponse<I, B: ObservationBatch, E> {
     Metadata(GymBatchMetadata),
-    Step(Box<Result<MultiGymStepInfo<I, T>, E>>),
-    Reset(Box<Result<T::Next, E>>),
+    Step(Box<Result<MultiGymStepInfo<I, B>, E>>),
+    Reset(Box<Result<B, E>>),
 }
 
-struct GymWorker<I, T: NextRank, E, const A: usize, K: Basic> {
+struct GymWorker<I, B: ObservationBatch, E, const A: usize, K: Basic> {
     commands: mpsc::Sender<WorkerCommand<A, K>>,
-    responses: mpsc::Receiver<WorkerResponse<I, T, E>>,
+    responses: mpsc::Receiver<WorkerResponse<I, B, E>>,
 }
 
 /// Constructs and owns a MultiGym on a persistent worker thread.
-/// Step commands carry actions `[num_envs, ...action_shape]` of rank `A`; responses carry rank-`O` observations and rank-2 rewards.
+/// Step commands carry actions `[num_envs, ...action_shape]` of rank `A`; responses carry batched observations and rank-2 rewards.
 /// Native tensor kinds come from G's spaces. Commands preserve dtype, device, and axis order.
-fn start_worker<
-    G,
-    F,
-    I,
-    K: Basic + 'static,
-    AK: Basic + 'static,
-    const O: usize,
-    const A: usize,
-    const U: usize,
->(
+fn start_worker<G, F, I, AK: Basic + 'static, const A: usize>(
     make_gym: F,
-) -> GymWorker<I, Tensor<U, K>, G::Error, A, AK>
+) -> GymWorker<I, <G::ObservationSpace as ObservationSpace>::Batch, G::Error, A, AK>
 where
-    G: MultiGym<I, O, A> + 'static,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: MultiGym<I, A> + 'static,
+    <G::ObservationSpace as ObservationSpace>::Batch: 'static,
+    <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item: 'static,
     G::ActionSpace: ActionSpace<A, Kind = AK>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     F: FnOnce() -> G + Send + 'static,
     G::Error: Send + 'static,
     I: Send + 'static,
@@ -74,36 +64,41 @@ where
     }
 }
 
+type MultiGymWorker<G, I, const A: usize> = GymWorker<
+    I,
+    <<G as MultiGym<I, A>>::ObservationSpace as ObservationSpace>::Batch,
+    <G as MultiGym<I, A>>::Error,
+    A,
+    <<G as MultiGym<I, A>>::ActionSpace as TensorBatchTypes>::Kind,
+>;
+
+type SingleGymWorker<G, I, const BA: usize> = GymWorker<
+    I,
+    <<G as Gym<I, BA>>::ObservationSpace as ObservationSpace>::Batch,
+    VectorizedGymError<<G as Gym<I, BA>>::Error>,
+    BA,
+    <<G as Gym<I, BA>>::ActionSpace as TensorBatchTypes>::Kind,
+>;
+
 /// Flattens homogeneous MultiGym batches, with one persistent worker per group.
 /// Constructors run on their owning threads. Dispatches all groups before waiting and preserves group order.
 /// Reset after an error because other groups may have advanced.
-pub struct MultithreadedStackedMultiGym<G, I = (), const O: usize = 2, const A: usize = 2>
+pub struct MultithreadedStackedMultiGym<G, I = (), const A: usize = 2>
 where
-    G: MultiGym<I, O, A>,
+    G: MultiGym<I, A>,
 {
-    groups: Vec<
-        GymWorker<
-            I,
-            <G::ObservationSpace as TensorBatchTypes>::Item,
-            G::Error,
-            A,
-            <G::ActionSpace as TensorBatchTypes>::Kind,
-        >,
-    >,
+    groups: Vec<MultiGymWorker<G, I, A>>,
     group_offsets: Vec<usize>,
     action_space: G::ActionSpace,
     observation_space: G::ObservationSpace,
-    observation_shape: Vec<usize>,
 }
 
-impl<G, I, const O: usize, const A: usize, const U: usize, K: Basic + 'static, AK: Basic + 'static>
-    MultithreadedStackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize, AK: Basic + 'static> MultithreadedStackedMultiGym<G, I, A>
 where
-    G: MultiGym<I, O, A> + 'static,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: MultiGym<I, A> + 'static,
+    <G::ObservationSpace as ObservationSpace>::Batch: 'static,
+    <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item: 'static,
     G::ActionSpace: ActionSpace<A, Kind = AK>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>> + ObservationBatch<Item = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     G::Error: Send + 'static,
     G::ObservationSpace: Clone,
     G::ActionSpace: Clone,
@@ -135,16 +130,11 @@ where
         let observation_shape = observation_space.shape();
         let action_shape = action_space.shape();
         let group_offsets = batch_offsets(&metadata, &observation_shape, &action_shape)?;
-        let observation_shape = observation_shape
-            .as_leaf()
-            .ok_or(StackedMultiGymError::NonLeafObservationShape)?
-            .to_vec();
         Ok(Self {
             groups,
             group_offsets,
             action_space,
             observation_space,
-            observation_shape,
         })
     }
 
@@ -157,14 +147,13 @@ where
     }
 }
 
-impl<G, I, const O: usize, const A: usize, const U: usize, K: Basic + 'static, AK: Basic + 'static>
-    MultiGym<I, O, A> for MultithreadedStackedMultiGym<G, I, O, A>
+impl<G, I, const A: usize, AK: Basic + 'static> MultiGym<I, A>
+    for MultithreadedStackedMultiGym<G, I, A>
 where
-    G: MultiGym<I, O, A> + 'static,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<U, K>>,
+    G: MultiGym<I, A> + 'static,
+    <G::ObservationSpace as ObservationSpace>::Batch: 'static,
+    <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item: 'static,
     G::ActionSpace: ActionSpace<A, Kind = AK>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<U, K>> + ObservationBatch<Item = Tensor<U, K>>,
-    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     G::Error: Send + 'static,
     G::ObservationSpace: Clone,
     G::ActionSpace: Clone,
@@ -175,12 +164,13 @@ where
     type ObservationSpace = G::ObservationSpace;
 
     /// Splits rank-`A` actions `[total_size, ...action_shape]` into rank-`A` group batches and steps them concurrently.
-    /// Returns concatenated rank-`O` observations `[total_size, ...observation_shape]` and rewards `[total_size, 1]`.
-    /// Validates the action batch, output shapes, and metadata lengths before concatenating. Dtype and device follow the inner gyms' contracts.
+    /// Returns concatenated observation batches and rewards `[total_size, 1]`.
+    /// Validates the action batch, observation batch sizes, and metadata lengths before concatenating. Dtype and device follow the inner gyms' contracts.
     fn step(
         &mut self,
         action: Tensor<A, AK>,
-    ) -> Result<MultiGymStepInfo<I, Tensor<U, K>>, Self::Error> {
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
+    {
         let expected = self.num_envs();
         let actual = action.dims()[0];
         if actual != expected {
@@ -224,11 +214,8 @@ where
                 })
                 .collect();
         let steps = replies.into_iter().collect::<Result<Vec<_>, _>>()?;
-        combine_steps::<I, Tensor<U, K>, O, K, G::Error>(
-            steps,
-            &self.group_offsets,
-            &self.observation_shape,
-        )
+        let observation_shape = self.observation_space.shape();
+        combine_steps(steps, &self.group_offsets, &observation_shape)
     }
 
     fn action_space(&self) -> Self::ActionSpace {
@@ -243,9 +230,9 @@ where
         self.group_offsets[self.group_offsets.len() - 1]
     }
 
-    /// Resets groups concurrently, validating each reset batch/item shape before concatenating observations.
+    /// Resets groups concurrently, validating each reset observation batch size before concatenating.
     /// Observation kind, dtype, and device follow the supplied space. Gradient paths are preserved.
-    fn reset(&mut self) -> Result<Tensor<O, K>, Self::Error> {
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         let sent: Vec<_> = self
             .groups
             .iter()
@@ -268,13 +255,14 @@ where
                 })
                 .collect();
         let observations = replies.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let observation_shape = self.observation_space.shape();
         for (gym_index, observation) in observations.iter().enumerate() {
-            super::validate_group_observations(
+            super::validate_group_observation_shape(
                 gym_index,
                 "reset observations",
-                &observation.dims(),
+                observation,
                 super::group_size(&self.group_offsets, gym_index),
-                &self.observation_shape,
+                &observation_shape,
             )?;
         }
         Ok(ObservationBatch::cat(observations)?)
@@ -284,39 +272,22 @@ where
 /// Steps independent environments concurrently while preserving environment order.
 /// Each worker owns a one-environment vectorizer, which saves terminal observations before auto-reset.
 /// Reset after an error because some environments may already have advanced.
-pub struct MultithreadedVectorizedGymWrapper<G, I = (), const BO: usize = 2, const BA: usize = 2>
+pub struct MultithreadedVectorizedGymWrapper<G, I = (), const BA: usize = 2>
 where
-    G: Gym<I, BO, BA>,
+    G: Gym<I, BA>,
 {
-    envs: Vec<
-        GymWorker<
-            I,
-            <G::ObservationSpace as TensorBatchTypes>::Item,
-            VectorizedGymError<G::Error>,
-            BA,
-            <G::ActionSpace as TensorBatchTypes>::Kind,
-        >,
-    >,
+    envs: Vec<SingleGymWorker<G, I, BA>>,
     action_space: G::ActionSpace,
     observation_space: G::ObservationSpace,
 }
 
-impl<
-    G,
-    I,
-    const O: usize,
-    const A: usize,
-    const BO: usize,
-    const BA: usize,
-    K: Basic + 'static,
-    AK: Basic + 'static,
-> MultithreadedVectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const A: usize, const BA: usize, AK: Basic + 'static>
+    MultithreadedVectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA> + 'static,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA> + 'static,
+    <G::ObservationSpace as ObservationSpace>::Batch: 'static,
+    <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item: 'static,
     G::ActionSpace: ActionSpace<BA, Kind = AK, Item = Tensor<A, AK>>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>> + ObservationBatch<Item = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<BA, AK>: PrevRank<Prev = Tensor<A, AK>>,
     Tensor<A, AK>: NextRank<Next = Tensor<BA, AK>>,
     G::Error: Send + 'static,
@@ -354,22 +325,13 @@ where
     }
 }
 
-impl<
-    G,
-    I,
-    const O: usize,
-    const A: usize,
-    const BO: usize,
-    const BA: usize,
-    K: Basic + 'static,
-    AK: Basic + 'static,
-> MultiGym<I, BO, BA> for MultithreadedVectorizedGymWrapper<G, I, BO, BA>
+impl<G, I, const A: usize, const BA: usize, AK: Basic + 'static> MultiGym<I, BA>
+    for MultithreadedVectorizedGymWrapper<G, I, BA>
 where
-    G: Gym<I, BO, BA> + 'static,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA> + 'static,
+    <G::ObservationSpace as ObservationSpace>::Batch: 'static,
+    <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item: 'static,
     G::ActionSpace: ActionSpace<BA, Kind = AK, Item = Tensor<A, AK>>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>> + ObservationBatch<Item = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<BA, AK>: PrevRank<Prev = Tensor<A, AK>>,
     Tensor<A, AK>: NextRank<Next = Tensor<BA, AK>>,
     G::Error: Send + 'static,
@@ -382,13 +344,13 @@ where
     type ObservationSpace = G::ObservationSpace;
 
     /// Sends rank-`BA` action slices `[1, ...action_shape]` to each worker's vectorizer, which removes the batch axis before Gym execution.
-    /// Concatenates rank-`BO` observations `[1, ...observation_shape]` and F32 rewards `[1]` in environment order.
-    /// Terminal observations remain unbatched rank `O`; scalar terminal observations use `[1]`.
+    /// Concatenates worker observation batches and F32 rewards `[1, 1]` in environment order.
     /// Rejects an action batch mismatch before dispatch. Inputs must match the environments' dtype and device contracts.
     fn step(
         &mut self,
         action: Tensor<BA, AK>,
-    ) -> Result<MultiGymStepInfo<I, Tensor<O, K>>, Self::Error> {
+    ) -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, Self::Error>
+    {
         let expected = self.num_envs();
         let actual = action.dims()[0];
         if actual != expected {
@@ -427,7 +389,7 @@ where
             })
             .collect();
         let steps = replies.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(combine_step_outputs::<I, Tensor<O, K>, BO, K>(steps)?)
+        Ok(combine_step_outputs(steps)?)
     }
 
     fn action_space(&self) -> Self::ActionSpace {
@@ -442,9 +404,9 @@ where
         self.envs.len()
     }
 
-    /// Resets workers concurrently and concatenates rank-`BO` observations into `[num_envs, ...observation_shape]`.
+    /// Resets workers concurrently and concatenates their observation batches.
     /// Observation kind, dtype, device, and item dimensions must match across environments. Gradients are preserved.
-    fn reset(&mut self) -> Result<Tensor<BO, K>, Self::Error> {
+    fn reset(&mut self) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, Self::Error> {
         let sent: Vec<_> = self
             .envs
             .iter()
@@ -805,6 +767,72 @@ mod tests {
                 expected,
                 actual,
             }) if expected == vec![2, 3] && actual == vec![1, 3]
+        ));
+    }
+
+    #[test]
+    fn threaded_stacked_gym_rejects_uniform_wrong_item_shape_across_groups() {
+        use std::convert::Infallible;
+
+        struct WrongItemShapeGroup;
+
+        impl MultiGym for WrongItemShapeGroup {
+            type Error = Infallible;
+            type ActionSpace = BoxSpace<2>;
+            type ObservationSpace = BoxSpace<2>;
+
+            /// Accepts actions shaped `[1, 1]` and returns wrong-shape observations `[1, 3]`.
+            fn step(&mut self, _: Tensor<2>) -> Result<MultiGymStepInfo, Infallible> {
+                Ok(MultiGymStepInfo {
+                    observations: Tensor::zeros([1, 3], &Device::flex()),
+                    rewards: Tensor::zeros([1, 1], &Device::flex()),
+                    infos: vec![()],
+                    terminated: vec![false],
+                    truncated: vec![false],
+                    terminal_observations: vec![None],
+                })
+            }
+
+            fn action_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 1], &Device::flex())
+            }
+
+            fn observation_space(&self) -> BoxSpace<2> {
+                BoxSpace::new_unbounded([1, 2], &Device::flex())
+            }
+
+            fn num_envs(&self) -> usize {
+                1
+            }
+
+            fn reset(&mut self) -> Result<Tensor<2>, Infallible> {
+                Ok(Tensor::zeros([1, 3], &Device::flex()))
+            }
+        }
+
+        let mut env = MultithreadedStackedMultiGym::new(
+            vec![|| WrongItemShapeGroup, || WrongItemShapeGroup],
+            BoxSpace::new_unbounded([1, 2], &Device::flex()),
+            BoxSpace::new_unbounded([1, 1], &Device::flex()),
+        )
+        .unwrap();
+        assert!(matches!(
+            env.reset(),
+            Err(StackedMultiGymError::InvalidOutputShape {
+                gym_index: 0,
+                field: "reset observations",
+                expected,
+                actual,
+            }) if expected == vec![1, 2] && actual == vec![1, 3]
+        ));
+        assert!(matches!(
+            env.step(Tensor::zeros([2, 1], &Device::flex())),
+            Err(StackedMultiGymError::InvalidOutputShape {
+                gym_index: 0,
+                field: "observations",
+                expected,
+                actual,
+            }) if expected == vec![1, 2] && actual == vec![1, 3]
         ));
     }
 

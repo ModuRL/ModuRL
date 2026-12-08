@@ -1,5 +1,5 @@
 use burn::tensor::{DType, Device, Int, Tensor};
-use modurl::{prelude::*, tensor_rank::TensorBatchTypes};
+use modurl::{observation_batch::ObservationBatch, prelude::*};
 use modurl_ale::{
     AtariGym, AtariInfo, RgbScreen,
     wrappers::{EpisodicLifeGym, FireResetGym, FireResetGymError, NoopResetGym, WarpGym},
@@ -10,13 +10,9 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct FrameObservationSpace;
 
-impl TensorBatchTypes for FrameObservationSpace {
-    type Kind = Int;
-    type Item = Tensor<3, Int>;
+impl ObservationSpace for FrameObservationSpace {
     type Batch = Tensor<4, Int>;
-}
 
-impl ObservationSpace<4> for FrameObservationSpace {
     /// Checks native U8 observations [batch_size, 4, 84, 84] without changing kind or axes.
     fn contains(&self, observations: &Tensor<4, Int>) -> bool {
         observations.dims()[1..] == [4, 84, 84] && observations.dtype() == DType::U8
@@ -32,9 +28,9 @@ enum OptionalFireResetGym<G> {
     Fire(FireResetGym<G>),
 }
 
-impl<G, I, const O: usize> Gym<I, O, 2> for OptionalFireResetGym<G>
+impl<G, I> Gym<I, 2> for OptionalFireResetGym<G>
 where
-    G: Gym<I, O, 2, ActionSpace = Discrete>,
+    G: Gym<I, 2, ActionSpace = Discrete>,
 {
     type Error = FireResetGymError<G::Error>;
     type ActionSpace = Discrete;
@@ -43,7 +39,10 @@ where
     /// Resets native observations with the wrapped item shape and kind; FIRE games receive startup actions.
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         match self {
             Self::Plain(gym) => gym.reset().map_err(FireResetGymError::GymError),
             Self::Fire(gym) => gym.reset(),
@@ -54,7 +53,10 @@ where
     fn step(
         &mut self,
         action: Tensor<1, Int>,
-    ) -> Result<StepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         match self {
             Self::Plain(gym) => gym.step(action).map_err(FireResetGymError::GymError),
             Self::Fire(gym) => gym.step(action),
@@ -85,7 +87,7 @@ pub fn make_atari_env(
     render: bool,
 ) -> impl Gym<
     RawRewardInfo<EpisodeStatisticsInfo<AtariInfo>>,
-    4,
+    2,
     ActionSpace = Discrete,
     ObservationSpace = FrameObservationSpace,
     Error: Send + Sync + std::fmt::Debug,

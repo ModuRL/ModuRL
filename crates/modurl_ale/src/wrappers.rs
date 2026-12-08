@@ -1,13 +1,14 @@
 use crate::AtariInfo;
 use burn::tensor::{
     DType, Device, Int, Tensor, TensorData, TensorReadError,
-    kind::{Basic, Kind},
+    kind::{Autodiff, Basic, Kind},
 };
 use modurl::{
     gym::{Gym, ResetInfo, StepInfo},
+    observation_batch::ObservationBatch,
     sampling::{SamplingError, sample_u32_inclusive},
     spaces::{Discrete, ObservationSpace, Shape},
-    tensor_rank::{NextRank, PrevRank, TensorBatchTypes},
+    tensor_rank::{NextRank, PrevRank},
     wrappers::EpisodeStatisticsInfo,
 };
 use std::sync::OnceLock;
@@ -40,9 +41,9 @@ pub enum NoopResetGymError<E> {
     Sampling(#[source] SamplingError),
 }
 
-impl<G, I, const O: usize> Gym<I, O, 2> for NoopResetGym<G>
+impl<G, I> Gym<I, 2> for NoopResetGym<G>
 where
-    G: Gym<I, O, 2, ActionSpace = Discrete>,
+    G: Gym<I, 2, ActionSpace = Discrete>,
 {
     type Error = NoopResetGymError<G::Error>;
     type ActionSpace = Discrete;
@@ -50,7 +51,10 @@ where
 
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         let mut reset = self.gym.reset().map_err(NoopResetGymError::GymError)?;
         for _ in 0..sample_u32_inclusive(1, self.noop_max, &Device::flex())
             .map_err(NoopResetGymError::Sampling)?
@@ -76,7 +80,10 @@ where
     fn step(
         &mut self,
         action: Tensor<1, Int>,
-    ) -> Result<StepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         self.gym.step(action).map_err(NoopResetGymError::GymError)
     }
 
@@ -132,9 +139,9 @@ impl<G> EpisodicLifeGym<G> {
     }
 }
 
-impl<G, I, const O: usize> Gym<I, O, 2> for EpisodicLifeGym<G>
+impl<G, I> Gym<I, 2> for EpisodicLifeGym<G>
 where
-    G: Gym<I, O, 2, ActionSpace = Discrete>,
+    G: Gym<I, 2, ActionSpace = Discrete>,
     I: AtariLives,
 {
     type Error = G::Error;
@@ -143,7 +150,10 @@ where
 
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         let reset = if self.inner_episode_ended {
             self.gym.reset()?
         } else {
@@ -167,7 +177,10 @@ where
     fn step(
         &mut self,
         action: Tensor<1, Int>,
-    ) -> Result<StepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         let mut step = self.gym.step(action)?;
         let current_lives = step.info.lives();
 
@@ -211,9 +224,9 @@ impl<G> FireResetGym<G> {
     }
 }
 
-impl<G, I, const O: usize> Gym<I, O, 2> for FireResetGym<G>
+impl<G, I> Gym<I, 2> for FireResetGym<G>
 where
-    G: Gym<I, O, 2, ActionSpace = Discrete>,
+    G: Gym<I, 2, ActionSpace = Discrete>,
 {
     type Error = FireResetGymError<G::Error>;
     type ActionSpace = Discrete;
@@ -221,7 +234,10 @@ where
 
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         self.gym.reset().map_err(FireResetGymError::GymError)?;
         let first = self
             .gym
@@ -248,7 +264,10 @@ where
     fn step(
         &mut self,
         action: Tensor<1, Int>,
-    ) -> Result<StepInfo<I, <G::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<I, <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item>,
+        Self::Error,
+    > {
         self.gym.step(action).map_err(FireResetGymError::GymError)
     }
 
@@ -279,7 +298,7 @@ pub enum WarpGymError<E> {
 
 /// Converts CPU RGB or grayscale observations into grayscale [84, 84].
 /// Preserves U8 Int or F32 Float representation and uses the reference area-resize calculation.
-pub struct WarpGym<G, const O: usize = 4> {
+pub struct WarpGym<G> {
     gym: G,
 }
 
@@ -288,13 +307,9 @@ pub struct WarpObservationSpace<K: Basic> {
     kind: std::marker::PhantomData<K>,
 }
 
-impl<K: Basic> TensorBatchTypes for WarpObservationSpace<K> {
-    type Kind = K;
-    type Item = Tensor<2, K>;
+impl<K: Autodiff> ObservationSpace for WarpObservationSpace<K> {
     type Batch = Tensor<3, K>;
-}
 
-impl<K: Basic> ObservationSpace<3> for WarpObservationSpace<K> {
     /// Checks observations [batch_size, 84, 84] on CPU Flex without changing kind or axes.
     fn contains(&self, observations: &Tensor<3, K>) -> bool {
         let dtype_matches = if const { matches!(K::KIND, Kind::Int) } {
@@ -349,7 +364,7 @@ fn area_spans(source_len: usize, target_len: usize) -> Vec<AreaSpan> {
 static ATARI_HORIZONTAL_SPANS: OnceLock<Vec<AreaSpan>> = OnceLock::new();
 static ATARI_VERTICAL_SPANS: OnceLock<Vec<AreaSpan>> = OnceLock::new();
 
-impl<G, const O: usize> WarpGym<G, O> {
+impl<G> WarpGym<G> {
     pub fn new(gym: G) -> Self {
         Self { gym }
     }
@@ -518,12 +533,12 @@ impl<G, const O: usize> WarpGym<G, O> {
     }
 }
 
-impl<G, I, K: Basic, const O: usize, const D: usize> Gym<I, 3, 2> for WarpGym<G, O>
+impl<G, I, K: Autodiff, const O: usize, const D: usize> Gym<I, 2> for WarpGym<G>
 where
-    G: Gym<I, O, 2, ActionSpace = Discrete>,
-    G::ObservationSpace: ObservationSpace<O, Kind = K, Item = Tensor<D, K>>,
+    G: Gym<I, 2, ActionSpace = Discrete>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<O, K>>,
+    Tensor<O, K>: ObservationBatch<Item = Tensor<D, K>> + PrevRank<Prev = Tensor<D, K>>,
     Tensor<D, K>: NextRank<Next = Tensor<O, K>>,
-    Tensor<O, K>: PrevRank<Prev = Tensor<D, K>>,
 {
     type Error = WarpGymError<G::Error>;
     type ActionSpace = Discrete;
@@ -681,7 +696,7 @@ mod tests {
 
     struct ImageGym;
 
-    impl Gym<AtariInfo, 4, 2> for ImageGym {
+    impl Gym<AtariInfo, 2> for ImageGym {
         type Error = std::convert::Infallible;
         type ActionSpace = Discrete;
         type ObservationSpace = crate::AtariObservationSpace<4>;
@@ -754,7 +769,7 @@ mod tests {
 
     #[test]
     fn warp_preserves_u8_through_grayscale_and_resize() {
-        let wrapper = WarpGym::<_, 4>::new(ScriptGym::new(vec![]));
+        let wrapper = WarpGym::new(ScriptGym::new(vec![]));
         let rgb = Tensor::<3, Int>::zeros([210, 160, 3], (&Device::flex(), DType::U8));
 
         let warped = wrapper
@@ -767,7 +782,7 @@ mod tests {
 
     #[test]
     fn warp_preserves_grayscale_bytes_and_float_values() {
-        let wrapper = WarpGym::<_, 3>::new(ScriptGym::new(vec![]));
+        let wrapper = WarpGym::new(ScriptGym::new(vec![]));
         let bytes = Tensor::<2, Int>::full([84, 84], 37, (&Device::flex(), DType::U8));
         let output = wrapper
             .preprocess_observation::<_, std::convert::Infallible, 2>(bytes)

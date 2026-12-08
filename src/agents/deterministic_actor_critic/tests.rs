@@ -575,13 +575,9 @@ fn noise_is_seeded_clipped_and_keeps_float_dtypes() {
 
 struct BooleanSpace;
 
-impl crate::tensor_rank::TensorBatchTypes for BooleanSpace {
-    type Kind = Bool;
-    type Item = Tensor<2, Bool>;
+impl ObservationSpace for BooleanSpace {
     type Batch = Tensor<3, Bool>;
-}
 
-impl ObservationSpace<3> for BooleanSpace {
     /// Checks native Bool observations [batch_size, 1, 1] without changing axes or dtype.
     fn contains(&self, values: &Tensor<3, Bool>) -> bool {
         values.dims()[1..] == [1, 1]
@@ -682,7 +678,7 @@ struct BooleanEnv {
     malformed: bool,
 }
 
-impl MultiGym<(), 3, 2> for BooleanEnv {
+impl MultiGym<(), 2> for BooleanEnv {
     type Error = Infallible;
     type ActionSpace = BoxSpace<2>;
     type ObservationSpace = BooleanSpace;
@@ -691,7 +687,7 @@ impl MultiGym<(), 3, 2> for BooleanEnv {
     fn step(
         &mut self,
         actions: Tensor<2>,
-    ) -> Result<MultiGymStepInfo<(), Tensor<2, Bool>>, Self::Error> {
+    ) -> Result<MultiGymStepInfo<(), Tensor<3, Bool>>, Self::Error> {
         assert_eq!(actions.dims(), [2, 1]);
         assert!(!actions.is_autodiff());
         let terminal = if self.malformed {

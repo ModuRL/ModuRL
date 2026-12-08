@@ -1,4 +1,3 @@
-use crate::tensor_rank::TensorBatchTypes;
 use bon::bon;
 use burn::{
     module::Module,
@@ -16,9 +15,10 @@ use crate::{
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
     objectives::bellman_targets,
+    observation_batch::ObservationBatch,
     parameter_schedule::{LinearSchedule, ParameterSchedule},
     spaces::{Discrete, ObservationSpace},
-    tensor_rank::NextRank,
+    tensor_rank::{NextRank, PrevRank},
 };
 
 pub trait DDQNLogger<I = ()> {
@@ -81,8 +81,9 @@ impl QLearningTarget for DDQNTarget {
 /// The model returns Float Q values [batch_size, action_count]; selected Int actions use [batch_size, 1].
 pub struct DDQNAgent<'a, M, S, GE, I = (), const R: usize = 2>
 where
-    S: ObservationSpace<R>,
-    S::Kind: Autodiff,
+    S: ObservationSpace,
+    M: Forward<R, 2>,
+    M::InputKind: Autodiff,
 {
     inner: QLearningAgent<M, S, GE, DDQNTarget, R>,
     logging_info: Option<DDQNLoggingInfo<'a, I>>,
@@ -91,9 +92,10 @@ where
 #[bon]
 impl<'a, M, S, GE, I, const R: usize, ME: std::fmt::Debug> DDQNAgent<'a, M, S, GE, I, R>
 where
-    S: ObservationSpace<R>,
-    S::Kind: Autodiff,
-    M: Module + Forward<R, 2, InputKind = S::Kind, OutputKind = Float, Error = ME>,
+    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
+    M: Module + Forward<R, 2, OutputKind = Float, Error = ME>,
+    M::InputKind: Autodiff,
+    Tensor<R, M::InputKind>: ObservationBatch,
     GE: std::fmt::Debug,
 {
     /// Creates an agent for native observations [batch_size, ...observation_shape] and Int actions [batch_size, 1].
@@ -166,17 +168,19 @@ where
 
 impl<M, S, GE, I, const R: usize, const U: usize> Agent<I, R, 2> for DDQNAgent<'_, M, S, GE, I, R>
 where
-    S: ObservationSpace<R, Item = Tensor<U, <S as TensorBatchTypes>::Kind>>,
-    S::Kind: Autodiff,
-    FloatDType: Cast<2, S::Kind, OutputKind = Float>,
-    M: Module + Forward<R, 2, InputKind = S::Kind, OutputKind = Float>,
+    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
+    M: Module + Forward<R, 2, OutputKind = Float>,
+    M::InputKind: Autodiff,
     M::Error: std::fmt::Debug,
+    FloatDType: Cast<2, M::InputKind, OutputKind = Float>,
     GE: std::fmt::Debug,
-    Tensor<U, S::Kind>: NextRank<Next = Tensor<R, S::Kind>>,
+    Tensor<R, M::InputKind>:
+        ObservationBatch<Item = Tensor<U, M::InputKind>> + PrevRank<Prev = Tensor<U, M::InputKind>>,
+    Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
 {
     type Error = QAgentError<GE, M::Error>;
     type Env<'e> =
-        dyn MultiGym<I, R, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S> + 'e;
+        dyn MultiGym<I, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S> + 'e;
     type ActionSpace = Discrete;
     type ObservationSpace = S;
     type ActContext<'c> = ();
@@ -186,7 +190,7 @@ where
     /// Transfers observations to the optimization device and preserves their kind and dtype.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<2, Int>, Self::Error> {
         self.inner.act(observations)
@@ -212,9 +216,9 @@ where
     /// Stores one caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<R, S::Kind>,
+        observations: &Tensor<R, M::InputKind>,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<U, S::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(observations, actions, step, &mut self.logging_info)

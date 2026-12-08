@@ -18,9 +18,10 @@ use crate::{
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
+    observation_batch::ObservationBatch,
     parameter_schedule::ParameterSchedule,
     spaces::{ActionMap, ObservationSpace},
-    tensor_rank::{NextRank, TensorBatchTypes},
+    tensor_rank::{NextRank, PrevRank},
 };
 use bon::bon;
 use burn::{
@@ -169,15 +170,16 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
         #[builder(default = DType::F32)] dtype: DType,
     ) -> Result<Self, DeterministicActorCriticConfigurationError>
     where
-        OS: ObservationSpace<O>,
-        OS::Kind: Autodiff,
+        OS: ObservationSpace<Batch = Tensor<O, M::InputKind>>,
+        M::InputKind: Autodiff,
+        Tensor<O, M::InputKind>: ObservationBatch,
         AS: ActionMap<A, A, Kind = Float, Error = SE>,
         Tensor<A>: NextRank<Next = Tensor<C>>,
         M: Module
-            + Forward<O, A, InputKind = OS::Kind, OutputKind = Float, Error = AE>
+            + Forward<O, A, OutputKind = Float, Error = AE>
             + DeterministicActorCriticModelFor<
                 N,
-                Tensor<O, OS::Kind>,
+                Tensor<O, M::InputKind>,
                 Tensor<A>,
                 Tensor<C>,
                 ModelGroup = G,
@@ -186,7 +188,7 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
                 O,
                 A,
                 C,
-                ObservationKind = OS::Kind,
+                ObservationKind = M::InputKind,
                 ActionKind = Float,
                 Error = CE,
             >,
@@ -234,6 +236,7 @@ impl<
     AS,
     GE,
     I,
+    K: Autodiff,
     AE: Debug,
     CE: Debug,
     SE: Debug,
@@ -243,7 +246,7 @@ impl<
 >
     TD3Agent<
         '_,
-        DeterministicActorCriticModelGroup<M, N, Tensor<O, OS::Kind>, Tensor<A>, Tensor<C>>,
+        DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         GE,
@@ -251,19 +254,12 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<O>,
-    OS::Kind: Autodiff,
+    OS: ObservationSpace<Batch = Tensor<O, K>>,
+    Tensor<O, K>: ObservationBatch,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    M: Module + Forward<O, A, InputKind = OS::Kind, OutputKind = Float, Error = AE>,
-    N: ActionValueCriticNetwork<
-            O,
-            A,
-            C,
-            ObservationKind = OS::Kind,
-            ActionKind = Float,
-            Error = CE,
-        >,
+    M: Module + Forward<O, A, InputKind = K, OutputKind = Float, Error = AE>,
+    N: ActionValueCriticNetwork<O, A, C, ObservationKind = K, ActionKind = Float, Error = CE>,
     GE: Debug,
 {
     /// Returns the bounded action-space contract.
@@ -280,7 +276,7 @@ where
     /// Preserves the batch axis and actor gradients. Transfers inputs to the optimization device and applies the action transform without noise.
     pub fn act_deterministic(
         &self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.inner.act_deterministic(observations)
     }
@@ -293,6 +289,7 @@ impl<
     AS,
     GE,
     I,
+    K: Autodiff,
     AE: Debug,
     CE: Debug,
     SE: Debug,
@@ -303,13 +300,7 @@ impl<
 > Agent<I, O, A>
     for TD3Agent<
         '_,
-        DeterministicActorCriticModelGroup<
-            M,
-            N,
-            Tensor<O, <OS as TensorBatchTypes>::Kind>,
-            Tensor<A>,
-            Tensor<C>,
-        >,
+        DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         GE,
@@ -317,24 +308,17 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-    OS::Kind: Autodiff,
+    OS: ObservationSpace<Batch = Tensor<O, K>>,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
-    M: Module + Forward<O, A, InputKind = OS::Kind, OutputKind = Float, Error = AE>,
-    N: ActionValueCriticNetwork<
-            O,
-            A,
-            C,
-            ObservationKind = OS::Kind,
-            ActionKind = Float,
-            Error = CE,
-        >,
+    Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
+    M: Module + Forward<O, A, InputKind = K, OutputKind = Float, Error = AE>,
+    N: ActionValueCriticNetwork<O, A, C, ObservationKind = K, ActionKind = Float, Error = CE>,
     GE: Debug,
 {
     type Error = DeterministicActorCriticError<AE, GE, SE, CE>;
-    type Env<'e> = dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
+    type Env<'e> = dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
     type ActionSpace = AS;
     type ObservationSpace = OS;
     type ActContext<'c> = ();
@@ -344,7 +328,7 @@ where
     /// Preserves input kind and dtype; returned actions use the configured dtype and optimization device.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A>, Self::Error> {
         self.inner.training_actions(observations)
@@ -353,7 +337,7 @@ where
     /// Maps observations [batch_size, ...observation_shape] to exploration-noised policy actions [batch_size, ...action_shape]; never uses warmup random actions.
     fn act(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A>, Self::Error> {
         Ok(self.inner.act(observations)?.without_autodiff())
@@ -377,9 +361,9 @@ where
     /// Stores one caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<O, K>>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(observations, actions, step, &mut self.logging_info)

@@ -1,7 +1,6 @@
 use super::*;
 use super::{ddqn::DDQNAgent, dqn::DQNAgent};
 use crate::sampling::tests::RNG_LOCK;
-use crate::tensor_rank::{PrevRank, TensorBatchTypes};
 use crate::{
     gym::{Gym, ResetInfo, StepInfo, VectorizedGymError, VectorizedGymWrapper},
     objectives::bellman_targets,
@@ -461,19 +460,12 @@ pub(super) struct ObservationFixture<const R: usize, K> {
     pub(super) _kind: PhantomData<K>,
 }
 
-impl<const R: usize, K: Basic> TensorBatchTypes for ObservationFixture<R, K>
+impl<const R: usize, K: Basic> ObservationSpace for ObservationFixture<R, K>
 where
-    Tensor<R, K>: PrevRank,
+    Tensor<R, K>: crate::observation_batch::ObservationBatch,
 {
-    type Kind = K;
-    type Item = <Tensor<R, K> as PrevRank>::Prev;
     type Batch = Tensor<R, K>;
-}
 
-impl<const R: usize, K: Basic> ObservationSpace<R> for ObservationFixture<R, K>
-where
-    Tensor<R, K>: PrevRank,
-{
     /// Checks native rank-R observations [batch_size, 1, ...] against size-one item axes.
     fn contains(&self, observations: &Tensor<R, K>) -> bool {
         observations.dims()[1..].iter().all(|size| *size == 1)

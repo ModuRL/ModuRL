@@ -18,6 +18,7 @@ use crate::{
     buffers::experience::{self, Experience, ExperienceBatchError},
     gym::{MultiGym, MultiGymStepInfo},
     objectives::clipped_value_loss,
+    observation_batch::ObservationBatch,
     parameter_schedule::{
         ConstantSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
@@ -547,12 +548,12 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
         logger: Option<&'a mut dyn PPOLogger<I>>,
     ) -> Result<Self, PPOConfigurationError>
     where
-        N: PPONetwork<O, H, L, InputKind = OS::Kind, ModelGroup = G>,
+        N: PPONetwork<O, H, L, ModelGroup = G>,
         G: PPOModelTypes<Network = N, Observation = OS::Batch, Action = Tensor<L>>,
-        OS: ObservationSpace<O>,
+        OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, OS::Kind>: NextRank,
+        Tensor<O, N::InputKind>: ObservationBatch + NextRank,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
@@ -619,10 +620,22 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
 }
 
 #[bon]
-impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
+impl<
+    'a,
+    N,
+    OS,
+    AS,
+    GE,
+    I,
+    K: Autodiff,
+    const O: usize,
+    const H: usize,
+    const L: usize,
+    const A: usize,
+>
     PPOAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, K>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -630,12 +643,11 @@ impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O>,
+    N: PPONetwork<O, H, L, InputKind = K>,
+    OS: ObservationSpace<Batch = Tensor<O, K>>,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank + NextRank,
+    Tensor<O, K>: ObservationBatch + PrevRank + NextRank,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -650,7 +662,7 @@ where
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
+        Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         let batch = PPOExperience::<OS::Batch, Tensor<L>>::batch(&self.rollout_buffer)?;
@@ -1198,7 +1210,7 @@ where
     /// which collection should resume.
     fn prepare_rollout_collection(
         &mut self,
-        env: &mut dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
+        env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
     ) -> Result<OS::Batch, PPOError<N::Error, GE, AS::Error>> {
         let observations = if let Some(observations) = self.current_observations.take() {
             observations
@@ -1249,12 +1261,12 @@ where
     fn collect_rollout<const U: usize>(
         &mut self,
         validation: &N,
-        env: &mut dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
+        env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         next_observations: &mut OS::Batch,
     ) -> Result<usize, PPOError<N::Error, GE, AS::Error>>
     where
-        OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         let environment_count = env.num_envs();
         while self.rollout_buffer.len() * environment_count < self.batch_size {
@@ -1280,7 +1292,7 @@ where
         environment_count: usize,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
+        Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         let collected = self.rollout_buffer.len() * environment_count;
@@ -1302,9 +1314,9 @@ where
 
     /// Checks leading environment batch shape across observations, actions, and step values.
     fn validate_timestep_batch(
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         training_actions: &Tensor<L>,
-        step: &MultiGymStepInfo<I, <OS as TensorBatchTypes>::Item>,
+        step: &MultiGymStepInfo<I, Tensor<O, K>>,
     ) -> Result<usize, PPOError<N::Error, GE, AS::Error>> {
         let count = observations.dims()[0];
         for (field, actual) in [
@@ -1338,13 +1350,13 @@ where
     fn store_timestep<const U: usize>(
         &mut self,
         validation: &N,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &Tensor<O, K>,
         collection_action: PPOCollectionAction<AS, L>,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, Tensor<O, K>>,
     ) -> Result<OS::Batch, PPOError<N::Error, GE, AS::Error>>
     where
-        OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+        Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+        Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     {
         Self::check_critic_dtype(&collection_action.values, step.rewards.dtype())?;
         let environment_count = observations.dims()[0];
@@ -1398,7 +1410,7 @@ where
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
+        Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         self.schedule_progress.advance_steps(collected_timesteps);
@@ -1417,6 +1429,7 @@ impl<
     AS,
     GE,
     I,
+    K: Autodiff,
     const O: usize,
     const H: usize,
     const L: usize,
@@ -1427,7 +1440,7 @@ impl<
 > Agent<I, O, A>
     for PPOAgent<
         'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
+        PPOModelGroup<N, Tensor<O, K>, Tensor<H, N::LatentKind>, Tensor<L>>,
         OS,
         AS,
         GE,
@@ -1435,19 +1448,19 @@ impl<
         A,
     >
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O, Item = Tensor<U, <OS as crate::tensor_rank::TensorBatchTypes>::Kind>>,
+    N: PPONetwork<O, H, L, InputKind = K>,
+    OS: ObservationSpace<Batch = Tensor<O, K>>,
     AS: ActionMap<L, A> + Clone,
     <AS as ActionSpace<A>>::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank,
-    Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
+    Tensor<O, K>: ObservationBatch<Item = Tensor<U, K>>
+        + PrevRank<Prev = Tensor<U, K>>
+        + NextRank<Next = Tensor<BO, K>>,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
-    Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
+    Tensor<U, K>: NextRank<Next = Tensor<O, K>>,
     GE: std::fmt::Debug,
 {
     type Error = PPOError<N::Error, GE, AS::Error>;
-    type Env<'e> = dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
+    type Env<'e> = dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
     type ActionSpace = AS;
     type ObservationSpace = OS;
     type ActContext<'c> = ();
@@ -1519,7 +1532,7 @@ where
         &mut self,
         observations: &OS::Batch,
         training_actions: Self::TrainingActions,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<(), Self::Error> {
         let environment_count =
             Self::validate_timestep_batch(observations, &training_actions.neurons, &step)?;
