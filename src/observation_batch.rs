@@ -74,7 +74,9 @@ pub enum ObservationBatchError {
     IndexOutOfBounds { index: i128, batch_size: usize },
     #[error("duplicate row index {index}")]
     DuplicateRowIndex { index: usize },
-    #[error("empty observation batch slice is not supported for dtype {dtype:?}")]
+    #[error("expected {expected} observation batch entries, got {actual}")]
+    BatchSizeMismatch { expected: usize, actual: usize },
+    #[error("observation batch operation is not supported for dtype {dtype:?}")]
     UnsupportedDType { dtype: DType },
     #[error("reading row indices failed: {0}")]
     TensorRead(#[from] TensorReadError),
@@ -216,6 +218,11 @@ where
             }
             indices.push(row_index as i64);
             items.push(item);
+        }
+        if matches!(expected_dtype, DType::QFloat(_)) {
+            return Err(ObservationBatchError::UnsupportedDType {
+                dtype: expected_dtype,
+            });
         }
         if K::KIND == Kind::Bool {
             let mut observations = self;
@@ -739,6 +746,17 @@ mod tests {
                 vec![(0, Tensor::zeros([2], &Device::ndarray()))]
             ),
             Err(ObservationBatchError::DeviceMismatch)
+        ));
+
+        let quantized_batch = Tensor::<2>::from_data([[1.0f32, 2.0], [3.0, 4.0]], &flex)
+            .quantize_dynamic(&burn::tensor::quantization::QuantScheme::default());
+        let quantized_item = Tensor::<1>::from_data([5.0f32, 6.0], &flex)
+            .quantize_dynamic(&burn::tensor::quantization::QuantScheme::default());
+        assert!(matches!(
+            ObservationBatch::replace_rows(quantized_batch, vec![(0, quantized_item)]),
+            Err(ObservationBatchError::UnsupportedDType {
+                dtype: DType::QFloat(_)
+            })
         ));
     }
 }

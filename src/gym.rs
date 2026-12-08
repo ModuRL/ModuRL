@@ -153,6 +153,13 @@ impl<I, B: ObservationBatch> MultiGymStepInfo<I, B> {
     /// Replaces reset observations with saved terminal observations, preserving kind, dtype, device, and gradient paths.
     /// Adds the batch axis to unbatched terminal observations; scalar terminals `[1]` become rows `[1, 1]`.
     pub fn transition_next_observations(&self) -> Result<B, ObservationBatchError> {
+        let batch_size = self.observations.batch_size();
+        if self.terminal_observations.len() != batch_size {
+            return Err(ObservationBatchError::BatchSizeMismatch {
+                expected: batch_size,
+                actual: self.terminal_observations.len(),
+            });
+        }
         let replacements = self
             .terminal_observations
             .iter()
@@ -410,5 +417,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![false, false, true, false]
         );
+    }
+
+    #[test]
+    fn transition_next_observations_rejects_mismatched_terminal_slot_count() {
+        let device = Device::flex();
+        for terminal_observations in [
+            vec![Some(Tensor::from_data([1.0f32], &device))],
+            vec![Some(Tensor::from_data([1.0f32], &device)), None, None],
+            vec![None, None, Some(Tensor::from_data([1.0f32], &device))],
+        ] {
+            let expected_len = terminal_observations.len();
+            let step = MultiGymStepInfo::<(), Tensor<2>> {
+                observations: Tensor::zeros([2, 1], &device),
+                rewards: Tensor::zeros([2, 1], &device),
+                infos: vec![(); 2],
+                terminated: vec![false; 2],
+                truncated: vec![false; 2],
+                terminal_observations,
+            };
+            assert!(matches!(
+                step.transition_next_observations(),
+                Err(ObservationBatchError::BatchSizeMismatch {
+                    expected: 2,
+                    actual
+                }) if actual == expected_len
+            ));
+        }
     }
 }
