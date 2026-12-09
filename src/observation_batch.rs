@@ -46,16 +46,12 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
     fn item_shape(&self) -> Shape;
     /// Returns the device holding this batch.
     fn device(&self) -> Device;
-    /// Returns the device holding a single unbatched observation item.
-    fn item_device(item: &Self::Item) -> Device;
     /// Returns whether every tensor in this batch resides on `device`.
     fn is_on_device(&self, device: &Device) -> bool {
         self.device() == *device
     }
     /// Returns whether every tensor in a single unbatched observation item resides on `device`.
-    fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
-        Self::item_device(item) == *device
-    }
+    fn item_is_on_device(item: &Self::Item, device: &Device) -> bool;
     /// Moves the batch to a device supporting its numeric dtype, preserving shape and kind.
     /// Cross-device Bool transfers use the destination's default Bool storage dtype.
     fn to_device(self, device: &Device) -> Self;
@@ -268,8 +264,8 @@ where
         Tensor::device(self)
     }
 
-    fn item_device(item: &Self::Item) -> Device {
-        Tensor::device(item)
+    fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+        Tensor::device(item) == *device
     }
 
     fn to_device(self, device: &Device) -> Self {
@@ -284,6 +280,25 @@ where
     fn without_autodiff(self) -> Self {
         Tensor::without_autodiff(self)
     }
+}
+
+macro_rules! validate_tuple_fields {
+    ($head:expr, $($tail:expr),+ $(,)?) => {{
+        let expected_batch_size = $head.batch_size();
+        let expected_device = $head.device();
+        $(
+            let actual_batch_size = $tail.batch_size();
+            if actual_batch_size != expected_batch_size {
+                return Err(ObservationBatchError::BatchSizeMismatch {
+                    expected: expected_batch_size,
+                    actual: actual_batch_size,
+                });
+            }
+            if $tail.device() != expected_device {
+                return Err(ObservationBatchError::DeviceMismatch);
+            }
+        )+
+    }};
 }
 
 macro_rules! impl_tuple_observation_batch {
@@ -308,20 +323,7 @@ macro_rules! impl_tuple_observation_batch {
                 }
                 let $head_var = $head_ty::stack($head_var)?;
                 $(let $tail_var = $tail_ty::stack($tail_var)?;)+
-                let expected_batch_size = $head_var.batch_size();
-                let expected_device = $head_var.device();
-                $(
-                    let actual_batch_size = $tail_var.batch_size();
-                    if actual_batch_size != expected_batch_size {
-                        return Err(ObservationBatchError::BatchSizeMismatch {
-                            expected: expected_batch_size,
-                            actual: actual_batch_size,
-                        });
-                    }
-                    if $tail_var.device() != expected_device {
-                        return Err(ObservationBatchError::DeviceMismatch);
-                    }
-                )+
+                validate_tuple_fields!($head_var, $($tail_var),+);
                 Ok(($head_var, $($tail_var),+))
             }
 
@@ -330,20 +332,7 @@ macro_rules! impl_tuple_observation_batch {
                     return Err(ObservationBatchError::EmptyBatch);
                 }
                 for batch in &batches {
-                    let expected_batch_size = batch.$head_idx.batch_size();
-                    let expected_device = batch.$head_idx.device();
-                    $(
-                        let actual_batch_size = batch.$tail_idx.batch_size();
-                        if actual_batch_size != expected_batch_size {
-                            return Err(ObservationBatchError::BatchSizeMismatch {
-                                expected: expected_batch_size,
-                                actual: actual_batch_size,
-                            });
-                        }
-                        if batch.$tail_idx.device() != expected_device {
-                            return Err(ObservationBatchError::DeviceMismatch);
-                        }
-                    )+
+                    validate_tuple_fields!(batch.$head_idx, $(batch.$tail_idx),+);
                 }
                 let len = batches.len();
                 let mut $head_var = Vec::with_capacity(len);
@@ -357,20 +346,7 @@ macro_rules! impl_tuple_observation_batch {
 
             /// Selects `[indices.len(), ...item_shape]` from each tuple field, preserving dtypes and gradients.
             fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
-                let expected_batch_size = self.$head_idx.batch_size();
-                let expected_device = self.$head_idx.device();
-                $(
-                    let actual_batch_size = self.$tail_idx.batch_size();
-                    if actual_batch_size != expected_batch_size {
-                        return Err(ObservationBatchError::BatchSizeMismatch {
-                            expected: expected_batch_size,
-                            actual: actual_batch_size,
-                        });
-                    }
-                    if self.$tail_idx.device() != expected_device {
-                        return Err(ObservationBatchError::DeviceMismatch);
-                    }
-                )+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
                 Ok((
                     self.$head_idx.select(indices.clone())?,
                     $(self.$tail_idx.select(indices.clone())?),+
@@ -378,20 +354,7 @@ macro_rules! impl_tuple_observation_batch {
             }
 
             fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
-                let expected_batch_size = self.$head_idx.batch_size();
-                let expected_device = self.$head_idx.device();
-                $(
-                    let actual_batch_size = self.$tail_idx.batch_size();
-                    if actual_batch_size != expected_batch_size {
-                        return Err(ObservationBatchError::BatchSizeMismatch {
-                            expected: expected_batch_size,
-                            actual: actual_batch_size,
-                        });
-                    }
-                    if self.$tail_idx.device() != expected_device {
-                        return Err(ObservationBatchError::DeviceMismatch);
-                    }
-                )+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
                 Ok((
                     self.$head_idx.slice_rows(range.clone())?,
                     $(self.$tail_idx.slice_rows(range.clone())?),+
@@ -399,20 +362,7 @@ macro_rules! impl_tuple_observation_batch {
             }
 
             fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
-                let expected_batch_size = self.$head_idx.batch_size();
-                let expected_device = self.$head_idx.device();
-                $(
-                    let actual_batch_size = self.$tail_idx.batch_size();
-                    if actual_batch_size != expected_batch_size {
-                        return Err(ObservationBatchError::BatchSizeMismatch {
-                            expected: expected_batch_size,
-                            actual: actual_batch_size,
-                        });
-                    }
-                    if self.$tail_idx.device() != expected_device {
-                        return Err(ObservationBatchError::DeviceMismatch);
-                    }
-                )+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
                 Ok((self.$head_idx.row(index)?, $(self.$tail_idx.row(index)?),+))
             }
 
@@ -420,20 +370,7 @@ macro_rules! impl_tuple_observation_batch {
                 self,
                 replacements: Vec<(usize, Self::Item)>,
             ) -> Result<Self, ObservationBatchError> {
-                let expected_batch_size = self.$head_idx.batch_size();
-                let expected_device = self.$head_idx.device();
-                $(
-                    let actual_batch_size = self.$tail_idx.batch_size();
-                    if actual_batch_size != expected_batch_size {
-                        return Err(ObservationBatchError::BatchSizeMismatch {
-                            expected: expected_batch_size,
-                            actual: actual_batch_size,
-                        });
-                    }
-                    if self.$tail_idx.device() != expected_device {
-                        return Err(ObservationBatchError::DeviceMismatch);
-                    }
-                )+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
                 let len = replacements.len();
                 let mut $head_var = Vec::with_capacity(len);
                 $(let mut $tail_var = Vec::with_capacity(len);)+
@@ -460,10 +397,6 @@ macro_rules! impl_tuple_observation_batch {
 
             fn device(&self) -> Device {
                 self.$head_idx.device()
-            }
-
-            fn item_device(item: &Self::Item) -> Device {
-                $head_ty::item_device(&item.$head_idx)
             }
 
             fn is_on_device(&self, device: &Device) -> bool {
@@ -840,10 +773,10 @@ mod tests {
             Shape::Leaf(vec![2])
         );
         assert_eq!(ObservationBatch::device(&float_batch), device);
-        assert_eq!(
-            <Tensor<2> as ObservationBatch>::item_device(&Tensor::zeros([2], &device)),
-            device
-        );
+        assert!(<Tensor<2> as ObservationBatch>::item_is_on_device(
+            &Tensor::zeros([2], &device),
+            &device
+        ));
         let sliced = ObservationBatch::slice_rows(&float_batch, 1..3).unwrap();
         assert_eq!(sliced.dims(), [2, 2]);
         assert_eq!(
@@ -1004,7 +937,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(Pair::item_device(&items[0]), device);
+        assert!(Pair::item_is_on_device(&items[0], &device));
         let batch = Pair::stack(items).unwrap();
         assert_eq!(batch.batch_size(), 2);
         assert_eq!(batch.device(), device);

@@ -51,10 +51,11 @@ macro_rules! impl_tuple_observation_space {
             fn contains(&self, values: &Self::Batch) -> bool {
                 let batch_size = values.$head_idx.batch_size();
                 let device = values.$head_idx.device();
+                if !values.is_on_device(&device) {
+                    return false;
+                }
                 $(
-                    if values.$tail_idx.batch_size() != batch_size
-                        || values.$tail_idx.device() != device
-                    {
+                    if values.$tail_idx.batch_size() != batch_size {
                         return false;
                     }
                 )+
