@@ -3,8 +3,8 @@
 use crate::spaces::Shape;
 use crate::tensor_rank::PrevRank;
 use burn::tensor::{
-    Bool, DType, Device, IndexingUpdateOp, Int, IntDType, Slice, Tensor, TensorData,
-    TensorReadError,
+    Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Slice, Tensor,
+    TensorData, TensorReadError,
     kind::{Autodiff, Kind},
 };
 use std::collections::HashSet;
@@ -44,11 +44,31 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
     fn zeros_like(&self, batch_size: usize, device: &Device)
     -> Result<Self, ObservationBatchError>;
     /// Overwrites contiguous rows `range` in place with `values`, validating shapes, dtypes, and devices.
+    /// Validation completes across all fields before any mutation so failed assignments leave `self` unchanged.
     fn assign_rows(
         &mut self,
         range: Range<usize>,
         values: Self,
     ) -> Result<(), ObservationBatchError>;
+    #[doc(hidden)]
+    fn validate_assign_rows(
+        &self,
+        _range: &Range<usize>,
+        _values: &Self,
+    ) -> Result<(), ObservationBatchError> {
+        Ok(())
+    }
+    #[doc(hidden)]
+    fn supports_trailing_legal_action_mask() -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn trailing_legal_action_mask(
+        &self,
+        _action_count: usize,
+    ) -> Option<Result<Tensor<2>, (usize, usize)>> {
+        None
+    }
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
     /// Returns the unbatched item shape tree (without the leading batch axis).
@@ -280,10 +300,10 @@ where
         }
     }
 
-    fn assign_rows(
-        &mut self,
-        range: Range<usize>,
-        values: Self,
+    fn validate_assign_rows(
+        &self,
+        range: &Range<usize>,
+        values: &Self,
     ) -> Result<(), ObservationBatchError> {
         let batch_size = self.batch_size();
         if range.start > range.end || range.end > batch_size {
@@ -326,11 +346,51 @@ where
                 dtype: expected_dtype,
             });
         }
+        Ok(())
+    }
+
+    fn assign_rows(
+        &mut self,
+        range: Range<usize>,
+        values: Self,
+    ) -> Result<(), ObservationBatchError> {
+        self.validate_assign_rows(&range, &values)?;
         if range.is_empty() {
             return Ok(());
         }
         self.inplace(|tensor| tensor.slice_assign([Slice::from(range)], values));
         Ok(())
+    }
+
+    fn supports_trailing_legal_action_mask() -> bool {
+        R == 2
+    }
+
+    fn trailing_legal_action_mask(
+        &self,
+        action_count: usize,
+    ) -> Option<Result<Tensor<2>, (usize, usize)>> {
+        if const { R != 2 } {
+            return None;
+        }
+        let dims = self.dims();
+        let flat = self.clone().reshape([dims[0], dims[1]]);
+        let (_, mask) = match crate::wrappers::split_legal_action_mask(flat, action_count) {
+            Ok(parts) => parts,
+            Err(error) => return Some(Err((error.columns, error.action_count))),
+        };
+        let float_mask = match K::KIND {
+            Kind::Float => {
+                Tensor::<2, Float>::from_dispatch(mask.into_dispatch()).cast(FloatDType::F32)
+            }
+            Kind::Int => Tensor::<2, Int>::from_dispatch(mask.into_dispatch())
+                .float()
+                .cast(FloatDType::F32),
+            Kind::Bool => Tensor::<2, Bool>::from_dispatch(mask.into_dispatch())
+                .float()
+                .cast(FloatDType::F32),
+        };
+        Some(Ok(float_mask))
     }
 
     fn batch_size(&self) -> usize {
@@ -477,13 +537,24 @@ macro_rules! impl_tuple_observation_batch {
                 ))
             }
 
+            fn validate_assign_rows(
+                &self,
+                range: &Range<usize>,
+                values: &Self,
+            ) -> Result<(), ObservationBatchError> {
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
+                validate_tuple_fields!(values.$head_idx, $(values.$tail_idx),+);
+                self.$head_idx.validate_assign_rows(range, &values.$head_idx)?;
+                $(self.$tail_idx.validate_assign_rows(range, &values.$tail_idx)?;)+
+                Ok(())
+            }
+
             fn assign_rows(
                 &mut self,
                 range: Range<usize>,
                 values: Self,
             ) -> Result<(), ObservationBatchError> {
-                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
-                validate_tuple_fields!(values.$head_idx, $(values.$tail_idx),+);
+                self.validate_assign_rows(&range, &values)?;
                 self.$head_idx.assign_rows(range.clone(), values.$head_idx)?;
                 $(self.$tail_idx.assign_rows(range.clone(), values.$tail_idx)?;)+
                 Ok(())
@@ -1601,5 +1672,70 @@ mod tests {
             storage.assign_rows(0..1, wrong_shape),
             Err(ObservationBatchError::ShapeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn tuple_assign_rows_is_atomic_when_later_field_fails() {
+        type Nested = (Tensor<2, Int>, (Tensor<2>, Tensor<2, Int>));
+        let device = Device::flex();
+        let storage_device = device.clone().without_autodiff();
+        let sample: Nested = (
+            Tensor::<2, Int>::from_data([[1u8, 2]], (&storage_device, DType::U8)),
+            (
+                Tensor::<2>::from_data([[1.0f64, 2.0]], (&storage_device, DType::F64)),
+                Tensor::<2, Int>::from_data([[10i64]], (&storage_device, DType::I64)),
+            ),
+        );
+        let mut storage = sample.zeros_like(2, &device).unwrap();
+        let initial: Nested = (
+            Tensor::<2, Int>::from_data([[11u8, 12], [13, 14]], (&storage_device, DType::U8)),
+            (
+                Tensor::<2>::from_data([[1.0f64, 2.0], [3.0, 4.0]], (&storage_device, DType::F64)),
+                Tensor::<2, Int>::from_data([[100i64], [200]], (&storage_device, DType::I64)),
+            ),
+        );
+        storage.assign_rows(0..2, initial).unwrap();
+
+        // Field 0 is valid with distinct values, but nested field 1.1 has the wrong dtype.
+        let bad_later_dtype: Nested = (
+            Tensor::<2, Int>::from_data([[99u8, 98]], (&storage_device, DType::U8)),
+            (
+                Tensor::<2>::from_data([[9.0f64, 8.0]], (&storage_device, DType::F64)),
+                Tensor::<2, Int>::from_data([[7i32]], (&storage_device, DType::I32)),
+            ),
+        );
+        assert!(matches!(
+            storage.assign_rows(0..1, bad_later_dtype),
+            Err(ObservationBatchError::DTypeMismatch {
+                expected: DType::I64,
+                actual: DType::I32,
+                ..
+            })
+        ));
+        assert_eq!(
+            storage.row(0).unwrap().0.try_to_vec_as::<u8>().unwrap(),
+            vec![11, 12]
+        );
+        assert_eq!(
+            storage.row(0).unwrap().1.0.try_to_vec_as::<f64>().unwrap(),
+            vec![1.0, 2.0]
+        );
+
+        // Field 0 is valid, but nested field 1.0 has the wrong shape.
+        let bad_later_shape: Nested = (
+            Tensor::<2, Int>::from_data([[77u8, 76]], (&storage_device, DType::U8)),
+            (
+                Tensor::<2>::from_data([[9.0f64]], (&storage_device, DType::F64)),
+                Tensor::<2, Int>::from_data([[7i64]], (&storage_device, DType::I64)),
+            ),
+        );
+        assert!(matches!(
+            storage.assign_rows(0..1, bad_later_shape),
+            Err(ObservationBatchError::ShapeMismatch { .. })
+        ));
+        assert_eq!(
+            storage.row(0).unwrap().0.try_to_vec_as::<u8>().unwrap(),
+            vec![11, 12]
+        );
     }
 }

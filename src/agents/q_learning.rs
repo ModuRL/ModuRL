@@ -3,16 +3,12 @@ use burn::{
     module::Module,
     optim::{GradientsParams, ModuleOptimizer},
     tensor::{
-        Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor,
-        TensorData, TensorReadError,
+        Bool, DType, Device, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor, TensorData,
+        TensorReadError,
     },
 };
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
-use std::{
-    any::{Any, TypeId},
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
     agents::{ReplayStorageConfig, checked_learning_rate},
@@ -28,7 +24,6 @@ use crate::{
     },
     spaces::{ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
-    wrappers::split_legal_action_mask,
 };
 
 pub mod ddqn;
@@ -60,10 +55,10 @@ pub enum QLearningConfigurationError {
     InvalidEpsilon,
     #[error("learning rate must be finite and positive")]
     InvalidLearningRate,
-    #[error("observation space has {actual} item axes, expected {expected}")]
-    ObservationRank { expected: usize, actual: usize },
     #[error("legal-action masking requires rank-2 observations, got rank {actual}")]
     LegalActionMaskRequiresRank2 { actual: usize },
+    #[error("legal-action masking requires rank-2 tensor observations (`Tensor<2, K>`)")]
+    UnsupportedLegalActionMaskBatch,
 }
 
 /// Q-learning replay storage failures.
@@ -288,18 +283,11 @@ fn validate_observation_item_shape(
             actual: actual_full,
         });
     }
-    Err(ObservationBatchError::ShapeMismatch {
-        index: 0,
-        expected: expected
-            .as_leaf()
-            .map(|dims| dims.to_vec())
-            .unwrap_or_default(),
-        actual: actual
-            .as_leaf()
-            .map(|dims| dims.to_vec())
-            .unwrap_or_default(),
-    }
-    .into())
+    Err(ReplayStorageError::ShapeTreeMismatch {
+        field,
+        expected: expected.clone(),
+        actual: actual.clone(),
+    })
 }
 
 impl<B: ObservationBatch> QLearningReplayStorage<B> {
@@ -470,35 +458,6 @@ type QLearningReplay<S> = ExperienceReplay<
     QLearningReplayStorage<<S as ObservationSpace>::Batch>,
 >;
 
-fn is_rank2_tensor_batch<B: 'static>() -> bool {
-    let type_id = TypeId::of::<B>();
-    type_id == TypeId::of::<Tensor<2, Float>>()
-        || type_id == TypeId::of::<Tensor<2, Int>>()
-        || type_id == TypeId::of::<Tensor<2, Bool>>()
-}
-
-fn extract_trailing_legal_action_mask<B: ObservationBatch + 'static>(
-    observations: &B,
-    action_count: usize,
-) -> Result<Tensor<2>, (usize, usize)> {
-    let any = observations as &dyn Any;
-    if let Some(tensor) = any.downcast_ref::<Tensor<2, Float>>() {
-        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
-            .map_err(|error| (error.columns, error.action_count))?;
-        Ok(mask.cast(FloatDType::F32))
-    } else if let Some(tensor) = any.downcast_ref::<Tensor<2, Int>>() {
-        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
-            .map_err(|error| (error.columns, error.action_count))?;
-        Ok(mask.float().cast(FloatDType::F32))
-    } else if let Some(tensor) = any.downcast_ref::<Tensor<2, Bool>>() {
-        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
-            .map_err(|error| (error.columns, error.action_count))?;
-        Ok(mask.float().cast(FloatDType::F32))
-    } else {
-        unreachable!("legal_action_mask configuration enforces rank-2 tensor batches")
-    }
-}
-
 pub(crate) struct QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
@@ -529,12 +488,11 @@ where
 impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
-    S::Batch: 'static,
     M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
-    /// Creates a trainable Q model for rank-R observations [batch_size, ...observation_shape] and Q outputs [batch_size, action_count].
+    /// Creates a trainable Q model for observation batches `[batch_size, ...observation_shape]` and Q outputs `[batch_size, action_count]`.
     /// The target starts from the online model and remains detached between hard updates.
     /// Observations retain native kind and dtype. Model Q outputs must match the environment reward dtype.
     /// Model parameters must use the optimization device. Replay preserves observation and reward dtypes.
@@ -564,7 +522,11 @@ where
         let observation_shape = observation_space.shape();
         if legal_action_mask {
             match &observation_shape {
-                Shape::Leaf(dims) if dims.len() == 1 && is_rank2_tensor_batch::<S::Batch>() => {}
+                Shape::Leaf(dims)
+                    if dims.len() == 1 && S::Batch::supports_trailing_legal_action_mask() => {}
+                Shape::Leaf(dims) if dims.len() == 1 => {
+                    return Err(QLearningConfigurationError::UnsupportedLegalActionMaskBatch);
+                }
                 Shape::Leaf(dims) => {
                     return Err(QLearningConfigurationError::LegalActionMaskRequiresRank2 {
                         actual: dims.len() + 1,
@@ -636,7 +598,6 @@ where
 impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
-    S::Batch: 'static,
     M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
@@ -667,14 +628,15 @@ where
     ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>> {
         let observations = self.model_observations(observations.clone());
         let legal_action_mask = if self.legal_action_mask {
-            let mask = extract_trailing_legal_action_mask(
-                &observations,
-                self.action_space.get_possible_values(),
-            )
-            .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
-                actual,
-                action_count,
-            })?;
+            let mask = observations
+                .trailing_legal_action_mask(self.action_space.get_possible_values())
+                .ok_or(QAgentError::ConfigurationError(
+                    QLearningConfigurationError::UnsupportedLegalActionMaskBatch,
+                ))?
+                .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
+                    actual,
+                    action_count,
+                })?;
             Some(mask)
         } else {
             None
@@ -696,7 +658,7 @@ where
         })
     }
 
-    /// Samples detached rank-R observations, Int actions [batch_size, 1], and statistics [batch_size, 1].
+    /// Samples detached observations `[batch_size, ...observation_shape]`, Int actions `[batch_size, 1]`, and statistics `[batch_size, 1]`.
     /// Computes a Float loss [1] in the environment reward dtype on the optimization device and updates only the online model.
     #[cfg_attr(
         feature = "tracing",
@@ -786,7 +748,7 @@ where
         self.target_q_network = self.online_q_network.clone().valid();
     }
 
-    /// Stores native rank-R observations and next observations [num_envs, ...observation_shape] with actions [num_envs, 1].
+    /// Stores native observations and next observations `[num_envs, ...observation_shape]` with actions `[num_envs, 1]`.
     /// Rewards [num_envs, 1] feed episode metrics. Only termination blocks bootstrapping; truncation retains terminal observations.
     fn store_vectorized_transitions(
         &mut self,

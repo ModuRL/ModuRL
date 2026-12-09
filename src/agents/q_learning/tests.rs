@@ -6,7 +6,11 @@ use crate::{
     objectives::bellman_targets,
     spaces::{BoxSpace, Shape},
 };
-use burn::{module::Param, optim::SgdConfig, tensor::kind::Basic};
+use burn::{
+    module::Param,
+    optim::SgdConfig,
+    tensor::{Float, kind::Basic},
+};
 use std::{
     convert::Infallible,
     sync::{
@@ -1251,4 +1255,170 @@ fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
     ddqn.learn(&mut env, 10).unwrap();
     let after_ddqn = ddqn.network().head.weight.val().into_data();
     assert_ne!(before_ddqn, after_ddqn);
+}
+
+#[test]
+fn tuple_replay_reports_shape_tree_mismatch_and_custom_leaf_batch_rejects_legal_action_mask() {
+    use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+    use crate::spaces::{ObservationSpace, Shape};
+    use burn::nn::{Linear, LinearConfig};
+
+    let device = Device::flex();
+
+    // Tuple shape mismatch reports field + actual Shape trees instead of empty vectors.
+    let expected_shape = Shape::Tuple(vec![Shape::Leaf(vec![2]), Shape::Leaf(vec![1])]);
+    let mut storage = QLearningReplayStorage::<(Tensor<2>, Tensor<2>)>::new(
+        4,
+        expected_shape.clone(),
+        device.clone(),
+    );
+    let wrong_obs = (
+        Tensor::<2>::zeros([2, 3], &device),
+        Tensor::<2>::zeros([2, 1], &device),
+    );
+    let valid_next = (
+        Tensor::<2>::zeros([2, 2], &device),
+        Tensor::<2>::zeros([2, 1], &device),
+    );
+    let insert = QLearningInsert {
+        observations: wrong_obs,
+        next_observations: valid_next,
+        actions: Tensor::zeros([2, 1], (&device, DType::U32)),
+        rewards: Tensor::zeros([2, 1], &device),
+        next_terminated: Tensor::from_data([[false], [false]], &device),
+        next_truncated: Tensor::from_data([[false], [false]], &device),
+    };
+    let expected_actual = Shape::Tuple(vec![Shape::Leaf(vec![3]), Shape::Leaf(vec![1])]);
+    assert!(matches!(
+        storage.insert(0, insert),
+        Err(QLearningReplayError::Storage(
+            ReplayStorageError::ShapeTreeMismatch {
+                field: "observations",
+                expected,
+                actual,
+            }
+        )) if expected == expected_shape && actual == expected_actual
+    ));
+
+    // A custom ObservationBatch with Shape::Leaf(vec![2]) is not Tensor<2, K>, so legal_action_mask(true)
+    // returns UnsupportedLegalActionMaskBatch rather than LegalActionMaskRequiresRank2 { actual: 2 }.
+    #[derive(Clone, Debug)]
+    struct CustomLeafBatch(Tensor<2>);
+
+    impl ObservationBatch for CustomLeafBatch {
+        type Item = Tensor<1>;
+
+        fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::stack(items).map(Self)
+        }
+
+        fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::cat(batches.into_iter().map(|b| b.0).collect())
+                .map(Self)
+        }
+
+        /// Selects rows indexed by Int `[selection_size]`.
+        fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::select(self.0, indices).map(Self)
+        }
+
+        fn slice_rows(&self, range: std::ops::Range<usize>) -> Result<Self, ObservationBatchError> {
+            self.0.slice_rows(range).map(Self)
+        }
+
+        fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+            self.0.row(index)
+        }
+
+        fn replace_rows(
+            self,
+            replacements: Vec<(usize, Self::Item)>,
+        ) -> Result<Self, ObservationBatchError> {
+            self.0.replace_rows(replacements).map(Self)
+        }
+
+        fn zeros_like(
+            &self,
+            batch_size: usize,
+            device: &Device,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::zeros_like(&self.0, batch_size, device).map(Self)
+        }
+
+        fn assign_rows(
+            &mut self,
+            range: std::ops::Range<usize>,
+            values: Self,
+        ) -> Result<(), ObservationBatchError> {
+            self.0.assign_rows(range, values.0)
+        }
+
+        fn batch_size(&self) -> usize {
+            self.0.batch_size()
+        }
+
+        fn item_shape(&self) -> Shape {
+            self.0.item_shape()
+        }
+
+        fn device(&self) -> Device {
+            self.0.device()
+        }
+
+        fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+            Tensor::<2>::item_is_on_device(item, device)
+        }
+
+        fn to_device(self, device: &Device) -> Self {
+            Self(self.0.to_device(device))
+        }
+
+        fn without_autodiff(self) -> Self {
+            Self(self.0.without_autodiff())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct CustomLeafSpace;
+
+    impl ObservationSpace for CustomLeafSpace {
+        type Batch = CustomLeafBatch;
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![2])
+        }
+
+        fn contains(&self, _values: &Self::Batch) -> bool {
+            true
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct CustomLeafModel {
+        head: Linear,
+    }
+
+    impl Forward<CustomLeafBatch> for CustomLeafModel {
+        type Output = Tensor<2>;
+        type Error = std::convert::Infallible;
+
+        fn forward(&self, input: CustomLeafBatch) -> Result<Self::Output, Self::Error> {
+            Ok(self.head.forward(input.0))
+        }
+    }
+
+    let result = DQNAgent::<_, _, std::convert::Infallible>::builder()
+        .action_space(Discrete::new(2).unwrap())
+        .observation_space(CustomLeafSpace)
+        .online_q_network(CustomLeafModel {
+            head: LinearConfig::new(2, 2).init(&device),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .legal_action_mask(true)
+        .build();
+    assert!(matches!(
+        result,
+        Err(QLearningConfigurationError::UnsupportedLegalActionMaskBatch)
+    ));
 }

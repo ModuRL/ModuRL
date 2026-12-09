@@ -86,7 +86,6 @@ where
 impl<'a, M, S, GE, I, ME: std::fmt::Debug> DQNAgent<'a, M, S, GE, I>
 where
     S: ObservationSpace,
-    S::Batch: 'static,
     M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
     GE: std::fmt::Debug,
 {

@@ -1,4 +1,5 @@
 use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+use crate::spaces::Shape;
 use burn::tensor::{
     Bool, DType, Device, Float, Int, Slice, Tensor, TensorCreationOptions, TensorData,
     TensorReadError, kind::Autodiff,
@@ -30,6 +31,12 @@ pub enum ReplayStorageError {
         field: &'static str,
         expected: Vec<usize>,
         actual: Vec<usize>,
+    },
+    #[error("replay field {field} has shape {actual:?}, expected {expected:?}")]
+    ShapeTreeMismatch {
+        field: &'static str,
+        expected: Shape,
+        actual: Shape,
     },
     #[error("replay field {field} has dtype {actual:?}, expected {expected:?}")]
     DTypeMismatch {
@@ -956,5 +963,47 @@ mod tests {
                 prop_assert!(sample.iter().all(|&index| index < len));
             }
         }
+    }
+
+    #[test]
+    fn tuple_aligned_replay_insert_is_atomic_when_non_first_field_disagrees_with_storage() {
+        type Pair = (Tensor<2, Int>, Tensor<2>);
+        let device = Device::flex();
+        let initial_states: Pair = (
+            Tensor::<2, Int>::from_data([[10u8], [20]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[1.0f64], [2.0]], (&device, DType::F64)),
+        );
+        let initial_next: Pair = (
+            Tensor::<2, Int>::from_data([[30u8], [40]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[3.0f64], [4.0]], (&device, DType::F64)),
+        );
+        let not_truncated = Tensor::<2, Bool>::from_data([[false], [false]], &device);
+        let mut replay =
+            AlignedObservationReplay::new_like(&initial_states, 4, 2, &device).unwrap();
+        replay
+            .insert(0, initial_states, initial_next, &not_truncated)
+            .unwrap();
+
+        // Both states and next_states agree with each other (so B::cat succeeds),
+        // but field 1 disagrees with storage's F64 dtype.
+        let bad_states: Pair = (
+            Tensor::<2, Int>::from_data([[99u8], [98]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[9.0f32], [8.0]], (&device, DType::F32)),
+        );
+        let bad_next: Pair = (
+            Tensor::<2, Int>::from_data([[97u8], [96]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[7.0f32], [6.0]], (&device, DType::F32)),
+        );
+        assert!(matches!(
+            replay.insert(0, bad_states, bad_next, &not_truncated),
+            Err(ReplayStorageError::DTypeMismatch {
+                field: "observations",
+                expected: DType::F64,
+                actual: DType::F32,
+            })
+        ));
+        let (states, next) = replay.gather(&[0, 1]).unwrap();
+        assert_eq!(states.0.try_to_vec_as::<u8>().unwrap(), vec![10, 20]);
+        assert_eq!(next.0.try_to_vec_as::<u8>().unwrap(), vec![30, 40]);
     }
 }
