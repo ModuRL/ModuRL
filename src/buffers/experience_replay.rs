@@ -285,15 +285,12 @@ impl<B: ObservationBatch> AlignedObservationReplay<B> {
         Ok(())
     }
 
-    /// Validates that `observations` match the stored per-field dtypes and shapes without mutating storage.
+    /// Validates that `observations` match the stored per-field dtypes without transferring devices or checking write ranges.
     pub(crate) fn validate_observation_dtypes(
         &self,
         observations: &B,
     ) -> Result<(), ObservationBatchError> {
-        let sample = observations
-            .slice_rows(0..1)?
-            .to_device(&self.observations.device());
-        self.observations.validate_assign_rows(&(0..1), &sample)
+        self.observations.validate_dtypes_match(observations)
     }
 
     /// Validates and stores `states` and `next_states` shaped `[environment_count, ...item_shape]`.
@@ -1063,6 +1060,9 @@ mod tests {
                 device: &Device,
             ) -> Result<Self, ObservationBatchError> {
                 ObservationBatch::zeros_like(&self.0, batch_size, device).map(Self)
+            }
+            fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+                self.0.validate_dtypes_match(&other.0)
             }
             fn validate_assign_rows(
                 &self,

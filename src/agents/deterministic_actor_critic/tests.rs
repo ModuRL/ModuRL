@@ -1244,3 +1244,225 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
         })
     ));
 }
+
+#[test]
+fn act_checks_custom_observation_dtype_without_single_row_write_check() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+    use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+    use std::ops::Range;
+
+    #[derive(Clone, Debug)]
+    struct EvenWriteBatch(Tensor<2>);
+
+    impl ObservationBatch for EvenWriteBatch {
+        type Item = Tensor<1>;
+
+        fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::stack(items).map(Self)
+        }
+        fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::cat(batches.into_iter().map(|b| b.0).collect())
+                .map(Self)
+        }
+        /// Selects rows indexed by rank-1 Int indices `[selection_size]`.
+        fn select(
+            self,
+            indices: Tensor<1, burn::tensor::Int>,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::select(self.0, indices).map(Self)
+        }
+        fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::slice_rows(&self.0, range).map(Self)
+        }
+        fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::row(&self.0, index)
+        }
+        fn replace_rows(
+            self,
+            replacements: Vec<(usize, Self::Item)>,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::replace_rows(self.0, replacements).map(Self)
+        }
+        fn zeros_like(
+            &self,
+            batch_size: usize,
+            device: &Device,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::zeros_like(&self.0, batch_size, device).map(Self)
+        }
+        fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+            self.0.validate_dtypes_match(&other.0)
+        }
+        fn validate_assign_rows(
+            &self,
+            range: &Range<usize>,
+            values: &Self,
+        ) -> Result<(), ObservationBatchError> {
+            if !range.len().is_multiple_of(2) {
+                return Err(ObservationBatchError::BatchSizeMismatch {
+                    expected: 2,
+                    actual: range.len(),
+                });
+            }
+            self.0.validate_assign_rows(range, &values.0)
+        }
+        fn assign_rows(
+            &mut self,
+            range: Range<usize>,
+            values: Self,
+        ) -> Result<(), ObservationBatchError> {
+            self.validate_assign_rows(&range, &values)?;
+            self.0.assign_rows(range, values.0)
+        }
+        fn batch_size(&self) -> usize {
+            self.0.batch_size()
+        }
+        fn item_shape(&self) -> Shape {
+            self.0.item_shape()
+        }
+        fn device(&self) -> Device {
+            self.0.device()
+        }
+        fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+            Tensor::<2>::item_is_on_device(item, device)
+        }
+        fn to_device(self, device: &Device) -> Self {
+            Self(self.0.to_device(device))
+        }
+        fn without_autodiff(self) -> Self {
+            Self(self.0.without_autodiff())
+        }
+    }
+
+    struct EvenWriteSpace;
+    impl ObservationSpace for EvenWriteSpace {
+        type Batch = EvenWriteBatch;
+        fn contains(&self, values: &EvenWriteBatch) -> bool {
+            values.0.dims()[1] == 1
+        }
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![1])
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct EvenActor {
+        inner: LinearModel,
+    }
+    impl Forward<EvenWriteBatch> for EvenActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+        fn forward(&self, input: EvenWriteBatch) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(input.0)
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct EvenCritic {
+        inner: LinearModel,
+    }
+    impl ActionValueCriticNetwork<EvenWriteBatch, 2, 3> for EvenCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+        /// Maps custom observations and Float actions `[batch_size, 1]` to Q-values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &EvenWriteBatch,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(Tensor::cat(
+                vec![observations.0.clone(), actions.clone()],
+                1,
+            ))
+        }
+        /// Maps custom observations and Float candidates `[batch_size, candidates, 1]` to Q-values `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &EvenWriteBatch,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let [batch, candidates, _] = candidate_actions.dims();
+            let actions = candidate_actions.clone().reshape([batch * candidates, 1]);
+            let obs = observations
+                .0
+                .clone()
+                .unsqueeze_dim::<3>(1)
+                .repeat_dim(1, candidates)
+                .reshape([batch * candidates, 1]);
+            Ok(self
+                .inner
+                .forward(Tensor::cat(vec![obs, actions], 1))?
+                .reshape([batch, candidates, 1]))
+        }
+        /// Maps custom observations and Float candidates `[batch_size, candidates, 1]` to actor Q-values `[batch_size, candidates, 1]`.
+        fn actor_values(
+            &self,
+            observations: &EvenWriteBatch,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            self.policy_values(observations, candidate_actions)
+        }
+    }
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let critic = ActionValueCritic::builder()
+        .online_network(EvenCritic {
+            inner: linear_model(&[0.5, 0.5], &device, DType::F32),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, EvenWriteSpace, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(EvenActor {
+            inner: linear_model(&[0.25], &device, DType::F32),
+        })
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(EvenWriteSpace)
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let obs_f32 = EvenWriteBatch(Tensor::<2>::ones([2, 1], (&device, DType::F32)));
+    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let step = MultiGymStepInfo {
+        observations: obs_f32.clone(),
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&obs_f32, actions, step).unwrap();
+
+    // Even though `EvenWriteBatch::validate_assign_rows` rejects 1-row writes, `act` must accept
+    // matching F32 observations (and still reject mismatched F64 observations).
+    let single_f32 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F32)));
+    assert_eq!(ddpg.act(&single_f32, &mut ()).unwrap().dims(), [1, 1]);
+
+    let single_f64 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F64)));
+    assert!(matches!(
+        ddpg.act(&single_f64, &mut ()),
+        Err(DeterministicActorCriticError::DType {
+            field: "observations",
+            expected: DType::F32,
+            actual: DType::F64,
+        })
+    ));
+}

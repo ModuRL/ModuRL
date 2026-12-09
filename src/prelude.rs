@@ -39,7 +39,7 @@ pub use crate::agents::{
     sac::{
         SACAgent, SACCollectionLogEntry, SACConfigurationError, SACEntropyConfiguration,
         SACEpisodeLogEntry, SACError, SACLogEntry, SACLogger, SACModelGroup, SACModelTypes,
-        SACReplayError,
+        SACPolicy, SACPolicyModel, SACReplayError,
     },
 };
 pub use crate::distributions::{

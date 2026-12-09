@@ -26,15 +26,129 @@ use crate::{
     buffers::experience_replay::{
         ExperienceReplayError, ReplayStorageError, validate_replay_alignment,
     },
+    distributions::DifferentiableExpectation,
     gym::{MultiGym, MultiGymStepInfo},
-    models::probabilistic_model::ExpectationPolicy,
+    models::{
+        DuelingMLP, Forward, MLP, MaskedLogits,
+        probabilistic_model::{ExpectationPolicy, ProbabilisticPolicyModel},
+    },
     objectives::{bellman_targets, clipped_value_loss},
-    observation_batch::{ObservationBatch, ObservationBatchError},
+    observation_batch::{LegalActionMaskedObservation, ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
-    spaces::{ActionMap, ObservationSpace, Shape},
+    spaces::{ActionMap, ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
     tensor_rank::NextRank,
 };
+
+/// Supplies warmup action sampling and action-selection validation for a SAC policy model.
+///
+/// The default implementation samples uniformly from `action_space` and accepts all valid
+/// observations. Built-in [`MLP`] and [`DuelingMLP`] implement this trait automatically;
+/// [`MaskedLogits`] overrides it for [`Discrete`] action spaces to sample uniformly among legal
+/// actions and reject rows with no legal actions during action selection.
+pub trait SACPolicyModel<O: ObservationBatch, AS: ActionSpace<A>, const A: usize = 2> {
+    /// Samples warmup actions `[batch_size, ...action_shape]` before optimization starts.
+    fn sample_warmup_actions(
+        &self,
+        observations: &O,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        action_space.sample_batch(observations.batch_size(), device)
+    }
+
+    /// Validates that `observations` permit selecting an environment action.
+    fn validate_action_selection(&self, _observations: &O) -> Result<(), AS::Error> {
+        Ok(())
+    }
+}
+
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for MLP {}
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for DuelingMLP {}
+
+/// Validates that every row in Bool legal-action mask `[batch_size, action_count]` has at least one legal action.
+fn validate_non_empty_legal_action_mask(mask: &Tensor<2, Bool>) -> Result<(), SpaceError> {
+    let flags = mask
+        .clone()
+        .any_dim(1)
+        .into_data()
+        .convert::<bool>()
+        .try_to_vec::<bool>()
+        .unwrap_or_default();
+    if let Some((row, _)) = flags.iter().enumerate().find(|(_, legal)| !**legal) {
+        return Err(SpaceError::EmptyLegalActionMask { row });
+    }
+    Ok(())
+}
+
+impl<M, O: ObservationBatch> SACPolicyModel<LegalActionMaskedObservation<O>, Discrete, 2>
+    for MaskedLogits<M>
+{
+    fn sample_warmup_actions(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+        action_space: &Discrete,
+        device: &Device,
+    ) -> Result<Tensor<2, burn::tensor::Int>, SpaceError> {
+        self.validate_action_selection(observations)?;
+        action_space
+            .sample_batch_masked(&observations.legal_action_mask)
+            .map(|actions| actions.to_device(device))
+    }
+
+    fn validate_action_selection(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Result<(), SpaceError> {
+        validate_non_empty_legal_action_mask(&observations.legal_action_mask)
+    }
+}
+
+/// Expectation policy extended with SAC warmup action sampling and action-selection validation.
+pub trait SACPolicy<AS: ActionSpace<A>, const A: usize = 2, const L: usize = 2, const C: usize = 3>:
+    ExpectationPolicy<L, C>
+{
+    /// Samples warmup actions `[batch_size, ...action_shape]` before optimization starts.
+    fn sample_warmup_actions(
+        &self,
+        observations: &Self::Observation,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        action_space.sample_batch(observations.batch_size(), device)
+    }
+
+    /// Validates that `observations` permit selecting an environment action.
+    fn validate_action_selection(
+        &self,
+        _observations: &Self::Observation,
+    ) -> Result<(), AS::Error> {
+        Ok(())
+    }
+}
+
+impl<M, D, O, AS, const P: usize, const A: usize, const L: usize, const C: usize>
+    SACPolicy<AS, A, L, C> for ProbabilisticPolicyModel<(M, D, (O, Tensor<P>, Tensor<L>))>
+where
+    O: ObservationBatch,
+    AS: ActionSpace<A>,
+    M: Module + Forward<O, Output = Tensor<P>> + SACPolicyModel<O, AS, A>,
+    D: DifferentiableExpectation<P, L, C> + Debug,
+{
+    fn sample_warmup_actions(
+        &self,
+        observations: &Self::Observation,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        self.module()
+            .sample_warmup_actions(observations, action_space, device)
+    }
+
+    fn validate_action_selection(&self, observations: &Self::Observation) -> Result<(), AS::Error> {
+        self.module().validate_action_selection(observations)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SACConfigurationError {
@@ -521,7 +635,7 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
         Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
         DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
         P: Module
-            + ExpectationPolicy<L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
+            + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
         N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind, Error = CE>,
         GE: Debug,
         P: SACPolicyModelTypes<
@@ -653,7 +767,7 @@ where
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
     P: Module
-        + ExpectationPolicy<L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
+        + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
     N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind, Error = CE>,
     GE: Debug,
 {
@@ -682,6 +796,9 @@ where
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
+        self.policy
+            .validate_action_selection(observations)
+            .map_err(SACError::SpaceError)?;
 
         let latent = self
             .policy
@@ -787,6 +904,9 @@ where
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
+        self.policy
+            .validate_action_selection(observations)
+            .map_err(SACError::SpaceError)?;
 
         let latent = self
             .policy
@@ -800,25 +920,30 @@ where
         self.decode_actions(latent, observations.batch_size())
     }
 
-    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before
-    /// `training_start` for continuous spaces, otherwise policy samples (so discrete policies
-    /// such as `MaskedLogits` enforce legal-action masks during warmup as well).
+    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random (or masked
+    /// uniform random for policies such as `MaskedLogits`) before `training_start`, otherwise
+    /// policy samples.
     fn training_actions(
         &self,
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
-        if self.schedule_progress.elapsed_steps() < self.training_start
-            && const { matches!(AS::Kind::KIND, burn::tensor::kind::Kind::Float) }
-        {
+        if self.schedule_progress.elapsed_steps() < self.training_start {
             self.validate_observations(observations)?;
             let actions = self
-                .action_space
-                .sample_batch(
-                    observations.batch_size(),
+                .policy
+                .sample_warmup_actions(
+                    observations,
+                    &self.action_space,
                     &self.replay_storage_config.optimization_device(),
                 )
                 .map_err(SACError::SpaceError)?;
-            Ok(<DType as Cast<A, AS::Kind>>::cast(actions, self.dtype).without_autodiff())
+            Ok(
+                if const { matches!(AS::Kind::KIND, burn::tensor::kind::Kind::Float) } {
+                    <DType as Cast<A, AS::Kind>>::cast(actions, self.dtype).without_autodiff()
+                } else {
+                    actions.without_autodiff()
+                },
+            )
         } else {
             self.stochastic_action(observations)
         }
@@ -1425,7 +1550,7 @@ where
     AS::Kind: Autodiff,
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
-    P: Module + ExpectationPolicy<L, C, Observation = OS::Batch, CandidateKind = AS::Kind>,
+    P: Module + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind>,
     N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind>,
     P::Error: Debug,
     N::Error: Debug,

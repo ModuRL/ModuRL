@@ -30,6 +30,8 @@ impl Forward<Tensor<2>> for LinearModel {
     }
 }
 
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for LinearModel {}
+
 #[derive(Module, Debug)]
 struct IntegerModel {
     weight: Param<Tensor<2>>,
@@ -49,6 +51,8 @@ impl Forward<Tensor<2, Int>> for IntegerModel {
     }
 }
 
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2, Int>, AS, A> for IntegerModel {}
+
 #[derive(Module, Debug)]
 struct BooleanModel {
     weight: Param<Tensor<2>>,
@@ -66,6 +70,8 @@ impl Forward<Tensor<2, Bool>> for BooleanModel {
             .matmul(self.weight.val()))
     }
 }
+
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2, Bool>, AS, A> for BooleanModel {}
 
 struct BooleanSpace;
 
@@ -1243,4 +1249,86 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
 
     agent.learn(&mut env, 8).unwrap();
     assert!(agent.optimization_steps > 0);
+}
+
+#[test]
+fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    device.seed(42);
+
+    // Strongly biased policy logits favoring action 1 over action 2 so uniform masked warmup
+    // can be distinguished from policy sampling.
+    let biased_policy = ProbabilisticPolicyModel::new(
+        crate::models::MaskedLogits::new(LinearModel {
+            weight: Param::from_tensor(Tensor::from_data([[0.0f32, 50.0, -50.0]], &device)),
+        }),
+        CategoricalDistribution,
+    );
+    let critic = ActionValueCritic::builder()
+        .online_network(DiscreteVectorHeadCritic::new(
+            crate::models::MaskedLogits::new(linear_model(1, 3, 0.1, &device)),
+        ))
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let obs_space = crate::spaces::LegalActionMaskedObservationSpace::new(
+        BoxSpace::new_unbounded([1, 1], &device),
+        3,
+    );
+    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
+        .policy(biased_policy)
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critics(vec![critic])
+        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+        .action_space(Discrete::new(3).unwrap())
+        .observation_space(obs_space)
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(1_000)
+        .training_horizon(100)
+        .build()
+        .unwrap();
+
+    // Warmup must sample uniformly among legal actions {1, 2} (never 0, and both 1 and 2 appear).
+    let mask_rows = [[false, true, true]; 32];
+    let warmup_obs = crate::observation_batch::LegalActionMaskedObservation::new(
+        Tensor::<2>::ones([32, 1], &device),
+        Tensor::<2, Bool>::from_data(TensorData::new(mask_rows.concat(), [32, 3]), &device),
+    );
+    let warmup_actions = agent
+        .act_for_training(&warmup_obs, &mut ())
+        .unwrap()
+        .into_data()
+        .try_to_vec::<u32>()
+        .unwrap();
+    assert!(warmup_actions.iter().all(|&a| a == 1 || a == 2));
+    assert!(warmup_actions.contains(&1));
+    assert!(warmup_actions.contains(&2));
+
+    // All-masked rows must be rejected during warmup, stochastic `act`, and `act_deterministic`.
+    let empty_mask_obs = crate::observation_batch::LegalActionMaskedObservation::new(
+        Tensor::<2>::ones([2, 1], &device),
+        Tensor::<2, Bool>::from_data([[true, false, false], [false, false, false]], &device),
+    );
+    assert!(matches!(
+        agent.act_for_training(&empty_mask_obs, &mut ()),
+        Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
+            row: 1
+        }))
+    ));
+    assert!(matches!(
+        agent.act(&empty_mask_obs, &mut ()),
+        Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
+            row: 1
+        }))
+    ));
+    assert!(matches!(
+        agent.act_deterministic(&empty_mask_obs),
+        Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
+            row: 1
+        }))
+    ));
 }

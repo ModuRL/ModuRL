@@ -24,6 +24,7 @@ impl Forward<Tensor<2>> for Float64Model {
 }
 
 impl QNetwork<Tensor<2>> for Float64Model {}
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for Float64Model {}
 
 static RNG_LOCK: Mutex<()> = Mutex::new(());
 

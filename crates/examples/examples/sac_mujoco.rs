@@ -53,6 +53,8 @@ impl Forward<Tensor<2>> for GaussianModule {
     }
 }
 
+impl SACPolicyModel<Tensor<2>, BoxSpace<2>> for GaussianModule {}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_timesteps = std::env::var("MODURL_SAC_TIMESTEPS")
         .ok()

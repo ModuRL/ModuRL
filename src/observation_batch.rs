@@ -60,6 +60,9 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         range: &Range<usize>,
         values: &Self,
     ) -> Result<(), ObservationBatchError>;
+    /// Validates that every leaf tensor in `other` has the same dtype as the corresponding leaf
+    /// tensor in `self`, without transferring devices or checking row ranges.
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError>;
     /// Validates internal consistency across composite fields (matching batch sizes and devices).
     ///
     /// Leaf batches are always internally consistent and may rely on this default implementation.
@@ -299,6 +302,19 @@ where
         }
     }
 
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+        let expected_dtype = self.dtype();
+        let actual_dtype = other.dtype();
+        if actual_dtype != expected_dtype {
+            return Err(ObservationBatchError::DTypeMismatch {
+                index: 0,
+                expected: expected_dtype,
+                actual: actual_dtype,
+            });
+        }
+        Ok(())
+    }
+
     fn validate_assign_rows(
         &self,
         range: &Range<usize>,
@@ -505,6 +521,12 @@ macro_rules! impl_tuple_observation_batch {
                 ))
             }
 
+            fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+                self.$head_idx.validate_dtypes_match(&other.$head_idx)?;
+                $(self.$tail_idx.validate_dtypes_match(&other.$tail_idx)?;)+
+                Ok(())
+            }
+
             fn validate_assign_rows(
                 &self,
                 range: &Range<usize>,
@@ -705,6 +727,13 @@ impl<B: ObservationBatch> ObservationBatch for LegalActionMaskedObservation<B> {
             .validate_assign_rows(range, &values.observation)?;
         self.legal_action_mask
             .validate_assign_rows(range, &values.legal_action_mask)?;
+        Ok(())
+    }
+
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+        self.observation.validate_dtypes_match(&other.observation)?;
+        self.legal_action_mask
+            .validate_dtypes_match(&other.legal_action_mask)?;
         Ok(())
     }
 

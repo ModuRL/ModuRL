@@ -39,10 +39,12 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `DiscreteVectorHeadCritic<M>` (dropping its `K` kind parameter), `SACReplay<B, A, L>`, `DeterministicReplay<B, A>`,
   `SACAgent`, `DDPGAgent`, and `TD3Agent` over any `ObservationBatch` (removing `const O: usize` and `ObservationKind`).
   `SACAgent`, `DDPGAgent`, and `TD3Agent` now train directly on tuple and custom `ObservationBatch` observations while
-  preserving each field's native dtype in replay. Discrete SAC now samples warmup actions through the policy so
-  `LegalActionMaskedObservation` + `MaskedLogits` enforces legal-action masks during warmup as well. Made
-  `ObservationBatch::validate_assign_rows` required and added `ObservationBatch::validate` to reject inconsistent tuple
-  field batch sizes and devices.
+  preserving each field's native dtype in replay. Added `SACPolicy` and `SACPolicyModel` (implemented for `MLP`,
+  `DuelingMLP`, and `MaskedLogits`; custom SAC policy models add an empty `impl SACPolicyModel<O, AS, A> for MyModel {}`)
+  so `LegalActionMaskedObservation` + `MaskedLogits` samples warmup actions uniformly among legal actions and rejects
+  all-masked rows during action selection while keeping unmasked warmup uniform. Made
+  `ObservationBatch::{validate_assign_rows, validate_dtypes_match}` required and added `ObservationBatch::validate` to
+  reject inconsistent tuple field batch sizes and devices.
 - Breaking: added `ObservationBatch::{zeros_like, assign_rows}`, generalized aligned observation replay over any
   `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
   support tuple, `LegalActionMaskedObservation`, and custom `ObservationBatch` observations directly while preserving

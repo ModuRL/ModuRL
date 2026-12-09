@@ -83,6 +83,8 @@ impl Forward<Tensor<2>> for GaussianModule {
         Ok(Tensor::cat(vec![mean, log_std], 1))
     }
 }
+
+impl SACPolicyModel<Tensor<2>, BoxSpace<2>> for GaussianModule {}
 ```
 
 Build the distribution with the environment's action shape:
@@ -249,7 +251,8 @@ For F64 critics, configure the environment to emit F64 rewards or map them expli
 The agent owns concrete native policy and critic models; the builder returns `SACConfigurationError` for invalid construction.
 The observation space may be any `ObservationSpace` (tensors, tuples, `LegalActionMaskedObservationSpace`, or custom `ObservationBatch` types).
 The action space must have a `Shape::Leaf` item shape; the builder rejects non-leaf action shapes with `SACConfigurationError::NonLeafShape`.
-For discrete action spaces, SAC samples warmup actions through the policy so `LegalActionMaskedObservation` + `MaskedLogits` enforces legal-action masks during warmup as well.
+Policy models implement `SACPolicyModel` (implemented for `MLP`, `DuelingMLP`, and `MaskedLogits`; custom actor models add an empty `impl SACPolicyModel<O, AS, A> for MyModel {}`).
+With `LegalActionMaskedObservation` + `MaskedLogits`, warmup samples uniformly among legal actions and action selection rejects rows with no legal actions.
 Runtime failures retain policy, critic, environment, space, tensor-read, and replay causes in `SACError`.
 
 A categorical CPU example is also available:
