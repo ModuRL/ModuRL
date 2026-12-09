@@ -3,8 +3,8 @@
 use crate::spaces::Shape;
 use crate::tensor_rank::PrevRank;
 use burn::tensor::{
-    Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Slice, Tensor,
-    TensorData, TensorReadError,
+    Bool, DType, Device, IndexingUpdateOp, Int, IntDType, Slice, Tensor, TensorData,
+    TensorReadError,
     kind::{Autodiff, Kind},
 };
 use std::collections::HashSet;
@@ -57,17 +57,6 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         _values: &Self,
     ) -> Result<(), ObservationBatchError> {
         Ok(())
-    }
-    #[doc(hidden)]
-    fn supports_trailing_legal_action_mask() -> bool {
-        false
-    }
-    #[doc(hidden)]
-    fn trailing_legal_action_mask(
-        &self,
-        _action_count: usize,
-    ) -> Option<Result<Tensor<2>, (usize, usize)>> {
-        None
     }
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
@@ -360,37 +349,6 @@ where
         }
         self.inplace(|tensor| tensor.slice_assign([Slice::from(range)], values));
         Ok(())
-    }
-
-    fn supports_trailing_legal_action_mask() -> bool {
-        R == 2
-    }
-
-    fn trailing_legal_action_mask(
-        &self,
-        action_count: usize,
-    ) -> Option<Result<Tensor<2>, (usize, usize)>> {
-        if const { R != 2 } {
-            return None;
-        }
-        let dims = self.dims();
-        let flat = self.clone().reshape([dims[0], dims[1]]);
-        let (_, mask) = match crate::wrappers::split_legal_action_mask(flat, action_count) {
-            Ok(parts) => parts,
-            Err(error) => return Some(Err((error.columns, error.action_count))),
-        };
-        let float_mask = match K::KIND {
-            Kind::Float => {
-                Tensor::<2, Float>::from_dispatch(mask.into_dispatch()).cast(FloatDType::F32)
-            }
-            Kind::Int => Tensor::<2, Int>::from_dispatch(mask.into_dispatch())
-                .float()
-                .cast(FloatDType::F32),
-            Kind::Bool => Tensor::<2, Bool>::from_dispatch(mask.into_dispatch())
-                .float()
-                .cast(FloatDType::F32),
-        };
-        Some(Ok(float_mask))
     }
 
     fn batch_size(&self) -> usize {

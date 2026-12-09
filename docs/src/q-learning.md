@@ -13,9 +13,8 @@ Both builders return `Result<_, QLearningConfigurationError>`. This error is
 available in `modurl::prelude` and describes invalid configuration and tensor
 reads during construction. Any `ObservationSpace` whose batch implements
 `ObservationBatch` (single tensors, 2- to 12-tuples, or custom batches) is
-supported; only `legal_action_mask(true)` requires flat rank-2 tensor
-observations (producing `QLearningConfigurationError::NonLeafShape` for tuple
-shapes).
+supported; `with_trailing_legal_action_mask()` is available on flat rank-2
+tensor observation spaces (`S::Batch = Tensor<2, K>`).
 Runtime operations continue to return `QAgentError`.
 
 Both agents train an online Q-network and periodically copy its parameters to a

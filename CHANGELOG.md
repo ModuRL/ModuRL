@@ -38,8 +38,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Breaking: added `ObservationBatch::{zeros_like, assign_rows}`, generalized aligned observation replay over any
   `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
   support tuple and custom `ObservationBatch` observations directly while preserving each field's native dtype in
-  replay (`legal_action_mask(true)` remains limited to flat rank-2 tensor observations and returns `NonLeafShape` for
-  tuple observation spaces).
+  replay. Replaced the `legal_action_mask(bool)` builder flag with `with_trailing_legal_action_mask()` on flat rank-2
+  tensor agents (`S::Batch = Tensor<2, K>`), removing `QLearningConfigurationError::{NonLeafShape, LegalActionMaskRequiresRank2}`.
 - Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
   (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
   `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and

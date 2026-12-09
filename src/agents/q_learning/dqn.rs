@@ -2,7 +2,7 @@ use bon::bon;
 use burn::{
     module::Module,
     optim::ModuleOptimizer,
-    tensor::{Bool, Device, Int, Tensor},
+    tensor::{Bool, Device, Int, Tensor, kind::Autodiff},
 };
 use std::sync::Arc;
 
@@ -93,8 +93,8 @@ where
     /// The target model starts as a detached copy of the online model and receives periodic hard updates.
     /// Model parameters and Q outputs must use the optimization device. Q outputs must match the environment reward dtype.
     /// Replay preserves native observations and rewards in their first-batch dtypes.
-    /// Construction returns an error for invalid sizes, schedules, learning rate, or invalid legal-action-mask observation rank.
-    /// `legal_action_mask(true)` requires flat rank-2 observations whose last `action_count` columns are the mask.
+    /// Construction returns an error for invalid sizes, schedules, or learning rate.
+    /// Call `with_trailing_legal_action_mask` for flat rank-2 tensor observations whose last `action_count` columns are the mask.
     /// Random actions use the backend device RNG (seeded with `Device::seed`); `action_rng` only decides which rows explore.
     #[builder]
     pub fn new(
@@ -116,7 +116,6 @@ where
         #[builder(default = 4)] update_frequency: usize,
         #[builder(default = 1000)] training_start: usize,
         training_horizon: Option<usize>,
-        #[builder(default)] legal_action_mask: bool,
         logger: Option<&'a mut dyn DQNLogger<I>>,
         replay_device: Option<Device>,
     ) -> Result<Self, QLearningConfigurationError> {
@@ -134,7 +133,6 @@ where
             .update_frequency(update_frequency)
             .training_start(training_start)
             .maybe_training_horizon(training_horizon)
-            .legal_action_mask(legal_action_mask)
             .maybe_replay_device(replay_device)
             .build()?;
         Ok(Self {
@@ -154,6 +152,20 @@ where
 
     pub fn get_observation_space(&self) -> &S {
         self.inner.get_observation_space()
+    }
+}
+
+impl<'a, M, S, GE, I, K, ME: std::fmt::Debug> DQNAgent<'a, M, S, GE, I>
+where
+    K: Autodiff,
+    S: ObservationSpace<Batch = Tensor<2, K>>,
+    M: Module + Forward<Tensor<2, K>, Output = Tensor<2>, Error = ME>,
+    GE: std::fmt::Debug,
+{
+    /// Enables legal-action masking for flat rank-2 tensor observations whose last `action_count` columns are the mask.
+    pub fn with_trailing_legal_action_mask(mut self) -> Self {
+        self.inner = self.inner.with_trailing_legal_action_mask();
+        self
     }
 }
 
@@ -318,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn legal_action_mask_restricts_random_actions_and_requires_rank_two_observations() {
+    fn legal_action_mask_restricts_random_actions() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
         let mut agent = DQNAgent::<_, _, std::convert::Infallible, ()>::builder()
@@ -328,9 +340,9 @@ mod tests {
             .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(1.0))
-            .legal_action_mask(true)
             .build()
-            .unwrap();
+            .unwrap()
+            .with_trailing_legal_action_mask();
         let observations = Tensor::<2>::from_data([[0.0f32, 0.0, 1.0]], &device).expand([32, 3]);
         let actions = agent.act(&observations, &mut ()).unwrap();
         assert!(
@@ -341,19 +353,6 @@ mod tests {
                 .into_iter()
                 .all(|action| action == 1)
         );
-
-        let result = DQNAgent::<_, _, std::convert::Infallible, ()>::builder()
-            .action_space(Discrete::new(2).unwrap())
-            .observation_space(BoxSpace::new_unbounded([1, 1, 1, 1], &device))
-            .online_q_network(network(&device, DType::F32))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .legal_action_mask(true)
-            .build();
-        assert!(matches!(
-            result,
-            Err(QLearningConfigurationError::LegalActionMaskRequiresRank2 { actual: 4 })
-        ));
     }
 
     #[test]

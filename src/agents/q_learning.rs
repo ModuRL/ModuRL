@@ -3,8 +3,9 @@ use burn::{
     module::Module,
     optim::{GradientsParams, ModuleOptimizer},
     tensor::{
-        Bool, DType, Device, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor, TensorData,
-        TensorReadError,
+        Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor,
+        TensorData, TensorReadError,
+        kind::{Autodiff, Kind},
     },
 };
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
@@ -24,6 +25,7 @@ use crate::{
     },
     spaces::{ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
+    wrappers::split_legal_action_mask,
 };
 
 pub mod ddqn;
@@ -31,8 +33,6 @@ pub mod dqn;
 
 #[derive(Debug, thiserror::Error)]
 pub enum QLearningConfigurationError {
-    #[error("space must have a leaf shape")]
-    NonLeafShape,
     #[error("reading Q-learning configuration failed: {0}")]
     Tensor(#[from] TensorReadError),
     #[error("Q-network parameters must share one device")]
@@ -55,10 +55,6 @@ pub enum QLearningConfigurationError {
     InvalidEpsilon,
     #[error("learning rate must be finite and positive")]
     InvalidLearningRate,
-    #[error("legal-action masking requires rank-2 observations, got rank {actual}")]
-    LegalActionMaskRequiresRank2 { actual: usize },
-    #[error("legal-action masking requires rank-2 tensor observations (`Tensor<2, K>`)")]
-    UnsupportedLegalActionMaskBatch,
 }
 
 /// Q-learning replay storage failures.
@@ -458,6 +454,29 @@ type QLearningReplay<S> = ExperienceReplay<
     QLearningReplayStorage<<S as ObservationSpace>::Batch>,
 >;
 
+type LegalActionMaskExtractor<B> = fn(&B, usize) -> Result<Tensor<2>, (usize, usize)>;
+
+/// Slices the trailing `action_count` mask columns from rank-2 observations `[batch_size, columns]` as F32 `[batch_size, action_count]`.
+fn extract_trailing_legal_action_mask<K: Autodiff>(
+    observations: &Tensor<2, K>,
+    action_count: usize,
+) -> Result<Tensor<2>, (usize, usize)> {
+    let (_, mask) = split_legal_action_mask(observations.clone(), action_count)
+        .map_err(|error| (error.columns, error.action_count))?;
+    let float_mask = match K::KIND {
+        Kind::Float => {
+            Tensor::<2, Float>::from_dispatch(mask.into_dispatch()).cast(FloatDType::F32)
+        }
+        Kind::Int => Tensor::<2, Int>::from_dispatch(mask.into_dispatch())
+            .float()
+            .cast(FloatDType::F32),
+        Kind::Bool => Tensor::<2, Bool>::from_dispatch(mask.into_dispatch())
+            .float()
+            .cast(FloatDType::F32),
+    };
+    Ok(float_mask)
+}
+
 pub(crate) struct QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
@@ -480,7 +499,7 @@ where
     optimization_steps: usize,
     action_rng: StdRng,
     timestep_episodes: Option<QEpisodeTracker>,
-    legal_action_mask: bool,
+    legal_action_mask: Option<LegalActionMaskExtractor<S::Batch>>,
     _phantom: PhantomData<(GE, T)>,
 }
 
@@ -514,27 +533,11 @@ where
         #[builder(default = 1000)] training_start: usize,
         training_horizon: Option<usize>,
         replay_device: Option<Device>,
-        #[builder(default)] legal_action_mask: bool,
     ) -> Result<Self, QLearningConfigurationError> {
         if checked_learning_rate(learning_rate.value(0.0)).is_none() {
             return Err(QLearningConfigurationError::InvalidLearningRate);
         }
         let observation_shape = observation_space.shape();
-        if legal_action_mask {
-            match &observation_shape {
-                Shape::Leaf(dims)
-                    if dims.len() == 1 && S::Batch::supports_trailing_legal_action_mask() => {}
-                Shape::Leaf(dims) if dims.len() == 1 => {
-                    return Err(QLearningConfigurationError::UnsupportedLegalActionMaskBatch);
-                }
-                Shape::Leaf(dims) => {
-                    return Err(QLearningConfigurationError::LegalActionMaskRequiresRank2 {
-                        actual: dims.len() + 1,
-                    });
-                }
-                Shape::Tuple(_) => return Err(QLearningConfigurationError::NonLeafShape),
-            }
-        }
         let initial_epsilon = epsilon_schedule.value(0.0);
         QLearningConfigurationValidator::validate_configuration()
             .replay_capacity(replay_capacity)
@@ -589,7 +592,7 @@ where
             optimization_steps: 0,
             action_rng: StdRng::seed_from_u64(u64::from(action_seed)),
             timestep_episodes: None,
-            legal_action_mask,
+            legal_action_mask: None,
             _phantom: PhantomData,
         })
     }
@@ -614,6 +617,14 @@ where
         &self.observation_space
     }
 
+    pub(crate) fn with_trailing_legal_action_mask<K: Autodiff>(mut self) -> Self
+    where
+        S: ObservationSpace<Batch = Tensor<2, K>>,
+    {
+        self.legal_action_mask = Some(extract_trailing_legal_action_mask::<K>);
+        self
+    }
+
     /// Moves observations `[batch_size, ...item_shape]` to the optimization device.
     /// Preserves every axis, native kind, dtype, and gradient path. The model must accept the observation dtype.
     fn model_observations(&self, observations: S::Batch) -> S::Batch {
@@ -627,19 +638,16 @@ where
         observations: &S::Batch,
     ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>> {
         let observations = self.model_observations(observations.clone());
-        let legal_action_mask = if self.legal_action_mask {
-            let mask = observations
-                .trailing_legal_action_mask(self.action_space.get_possible_values())
-                .ok_or(QAgentError::ConfigurationError(
-                    QLearningConfigurationError::UnsupportedLegalActionMaskBatch,
-                ))?
-                .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
-                    actual,
-                    action_count,
-                })?;
-            Some(mask)
-        } else {
-            None
+        let legal_action_mask = match self.legal_action_mask {
+            Some(extractor) => {
+                let mask = extractor(&observations, self.action_space.get_possible_values())
+                    .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
+                        actual,
+                        action_count,
+                    })?;
+                Some(mask)
+            }
+            None => None,
         };
         epsilon_greedy_actions(
             &observations,
