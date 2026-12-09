@@ -3,7 +3,7 @@
 use super::checked_learning_rate;
 use crate::{
     models::Forward,
-    observation_batch::ObservationBatch,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress},
     spaces::Shape,
 };
@@ -162,6 +162,23 @@ fn validate_critic_inputs<E, O: ObservationBatch, const A: usize, L: Basic>(
 ) -> Result<(), ActionValueCriticError<E>> {
     const {
         assert!(A >= 2, "critic action inputs require batch and event axes");
+    }
+    if let Err(error) = observations.validate() {
+        return Err(match error {
+            ObservationBatchError::BatchSizeMismatch { expected, actual } => {
+                let mismatched = if actual != actions.dims()[0] {
+                    actual
+                } else {
+                    expected
+                };
+                ActionValueCriticError::BatchMismatch {
+                    observations: mismatched,
+                    actions: actions.dims()[0],
+                }
+            }
+            ObservationBatchError::DeviceMismatch => ActionValueCriticError::DeviceMismatch,
+            _ => ActionValueCriticError::EmptyInput,
+        });
     }
     if observations.batch_size() == 0
         || shape_has_zero_axis(&observations.item_shape())
@@ -344,16 +361,17 @@ where
         observations: &O,
         actions: &Tensor<2, Int>,
     ) -> Result<Tensor<2>, Self::Error> {
-        validate_critic_inputs(observations, actions)?;
-        if actions.dims()[1] != 1 {
-            return Err(ActionValueCriticError::ShapeMismatch {
-                expected: vec![actions.dims()[0], 1],
-                actual: actions.dims().to_vec(),
-            });
-        }
-
         self.policy_values(observations, &actions.clone().unsqueeze_dim::<3>(1))
             .map(|values| values.squeeze_dim(1))
+            .map_err(|error| match error {
+                ActionValueCriticError::ShapeMismatch { .. } if actions.dims()[1] != 1 => {
+                    ActionValueCriticError::ShapeMismatch {
+                        expected: vec![actions.dims()[0], 1],
+                        actual: actions.dims().to_vec(),
+                    }
+                }
+                other => other,
+            })
     }
 
     /// Gathers Int candidates `[batch_size, candidate_count, 1]` from Float model values `[batch_size, action_count]`.
@@ -1344,5 +1362,22 @@ mod tests {
                     | ActionValueCriticError::DTypeMismatch { .. })
             ));
         }
+    }
+
+    #[test]
+    fn critic_validation_rejects_mismatched_tuple_field_batch_sizes() {
+        let device = Device::flex();
+        let mismatched = (
+            Tensor::<2>::ones([2, 1], &device),
+            Tensor::<2>::ones([3, 1], &device),
+        );
+        let actions = Tensor::<2>::ones([2, 1], &device);
+        assert!(matches!(
+            validate_critic_inputs::<(), _, 2, Float>(&mismatched, &actions),
+            Err(ActionValueCriticError::BatchMismatch {
+                observations: 3,
+                actions: 2,
+            })
+        ));
     }
 }

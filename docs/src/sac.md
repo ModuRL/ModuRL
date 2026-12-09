@@ -247,8 +247,9 @@ User models or explicit preprocessing perform input conversions. Replay stores r
 environment rewards must match the configured dtype and critic outputs. Policy statistics are still converted to compute dtype.
 For F64 critics, configure the environment to emit F64 rewards or map them explicitly before passing them to the agent.
 The agent owns concrete native policy and critic models; the builder returns `SACConfigurationError` for invalid construction.
-Both the observation and action spaces must have a `Shape::Leaf` item shape.
-The builder rejects tuple shapes with `SACConfigurationError::NonLeafShape`.
+The observation space may be any `ObservationSpace` (tensors, tuples, `LegalActionMaskedObservationSpace`, or custom `ObservationBatch` types).
+The action space must have a `Shape::Leaf` item shape; the builder rejects non-leaf action shapes with `SACConfigurationError::NonLeafShape`.
+When using `LegalActionMaskedObservation` + `MaskedLogits`, set `.training_start(0)` because SAC's warmup phase samples uniformly from `action_space.sample_batch` without running the policy.
 Runtime failures retain policy, critic, environment, space, tensor-read, and replay causes in `SACError`.
 
 A categorical CPU example is also available:

@@ -1,5 +1,5 @@
 use burn::tensor::{
-    Bool, DType, Device, Float, Tensor,
+    Bool, DType, Device, Tensor,
     kind::{Autodiff, Kind},
 };
 
@@ -151,7 +151,7 @@ impl<B: ObservationBatch, const A: usize> DeterministicReplayStorage<B, A> {
         const {
             assert!(A >= 2, "replay needs capacity and item axes");
         }
-        validate_dtype::<Float>("actions and rewards", dtype)?;
+        validate_float_dtype("actions and rewards", dtype)?;
         if shape_has_zero_axis(&expected_observation_shape) {
             return Err(DeterministicReplayError::ZeroItemDimension {
                 field: "observations",
@@ -221,22 +221,12 @@ impl<B: ObservationBatch, const A: usize> DeterministicReplayStorage<B, A> {
     }
 }
 
-fn validate_dtype<K: Autodiff>(
-    field: &'static str,
-    dtype: DType,
-) -> Result<(), DeterministicReplayError> {
-    let matches_kind = if const { matches!(K::KIND, Kind::Float) } {
-        dtype.is_float()
-    } else if const { matches!(K::KIND, Kind::Int) } {
-        dtype.is_int() || dtype.is_uint()
-    } else {
-        dtype.is_bool()
-    };
-    if !matches_kind {
+fn validate_float_dtype(field: &'static str, dtype: DType) -> Result<(), DeterministicReplayError> {
+    if !dtype.is_float() {
         return Err(DeterministicReplayError::InvalidDType {
             field,
             dtype,
-            kind: K::KIND,
+            kind: Kind::Float,
         });
     }
     Ok(())
@@ -464,8 +454,8 @@ mod tests {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
         let storage_device = device.clone().without_autodiff();
-        let sample = Tensor::<2, Float>::zeros([1, 1], (&storage_device, DType::F64));
-        let mut storage = DeterministicReplayStorage::<Tensor<2, Float>, 2>::new(
+        let sample = Tensor::<2>::zeros([1, 1], (&storage_device, DType::F64));
+        let mut storage = DeterministicReplayStorage::<Tensor<2>, 2>::new(
             &sample,
             Shape::Leaf(vec![1]),
             [4, 1],

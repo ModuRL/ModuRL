@@ -1161,3 +1161,71 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
         .unwrap();
     td3.learn(&mut td3_env, 8).unwrap();
 }
+
+#[test]
+fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let critic = ActionValueCritic::builder()
+        .online_network(ScalarStateActionCritic::new(linear_model(
+            &[0.5, 0.5],
+            &device,
+            DType::F32,
+        )))
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, BoxSpace<2>, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(linear_model(&[0.25], &device, DType::F32))
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(BoxSpace::new_unbounded([1, 1], &device))
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let bad_observations = Tensor::<2>::ones([2, 1], (&device, DType::F64));
+    let next_f32 = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let bad_step = MultiGymStepInfo {
+        observations: next_f32.clone(),
+        rewards: rewards.clone(),
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    assert!(
+        ddpg.learn_from_timesteps(&bad_observations, actions.clone(), bad_step)
+            .is_err()
+    );
+
+    let good_observations = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let good_step = MultiGymStepInfo {
+        observations: next_f32,
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&good_observations, actions, good_step)
+        .unwrap();
+}

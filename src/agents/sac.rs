@@ -700,6 +700,12 @@ where
         &self,
         observations: &OS::Batch,
     ) -> Result<(), SACError<PE, GE, SE, CE>> {
+        observations.validate().map_err(|error| match error {
+            ObservationBatchError::DeviceMismatch => SACError::Device {
+                field: "observations",
+            },
+            other => SACError::ObservationBatchError(other),
+        })?;
         let batch_size = observations.batch_size();
         if batch_size == 0 {
             return Err(SACError::EmptyBatch);
@@ -1317,7 +1323,30 @@ where
             None
         };
         let storage_device = self.replay_storage_config.storage_device();
-        if self.replay.is_none() {
+        let action_dtype = actions.dtype();
+        let insert = SACReplayInsert {
+            observations: observations.clone(),
+            next_observations: transition_next_observations,
+            actions,
+            rewards: rewards.clone(),
+            terminated: Tensor::<2, Bool>::from_data(
+                TensorData::new(terminated.clone(), [count, 1]),
+                &storage_device,
+            ),
+            collection_policy_entropies: entropy.values,
+            entropy_change_weights: Tensor::full(
+                [count, 1],
+                entropy.change_weight,
+                (&storage_device, self.dtype),
+            ),
+            truncated: Tensor::from_data(
+                TensorData::new(truncated.clone(), [count, 1]),
+                &storage_device,
+            ),
+        };
+        if let Some(replay) = self.replay.as_mut() {
+            replay.insert(insert)?;
+        } else {
             let storage = SACReplayStorage::builder()
                 .sample_observation(observations)
                 .expected_observation_shape(self.observation_space.shape())
@@ -1326,38 +1355,15 @@ where
                     self.action_space.shape(),
                     self.replay_capacity,
                 )?)
-                .action_dtype(actions.dtype())
+                .action_dtype(action_dtype)
                 .environment_count(count)
                 .dtype(self.dtype)
-                .device(storage_device.clone())
+                .device(storage_device)
                 .build()?;
-            self.replay = Some(SACReplay::new(storage, self.batch_size));
+            let mut replay = SACReplay::new(storage, self.batch_size);
+            replay.insert(insert)?;
+            self.replay = Some(replay);
         }
-
-        self.replay
-            .as_mut()
-            .ok_or(ReplayStorageError::EnvironmentCountNotSet)
-            .map_err(SACReplayError::from)?
-            .insert(SACReplayInsert {
-                observations: observations.clone(),
-                next_observations: transition_next_observations,
-                actions,
-                rewards: rewards.clone(),
-                terminated: Tensor::<2, Bool>::from_data(
-                    TensorData::new(terminated.clone(), [count, 1]),
-                    &storage_device,
-                ),
-                collection_policy_entropies: entropy.values,
-                entropy_change_weights: Tensor::full(
-                    [count, 1],
-                    entropy.change_weight,
-                    (&storage_device, self.dtype),
-                ),
-                truncated: Tensor::from_data(
-                    TensorData::new(truncated.clone(), [count, 1]),
-                    &storage_device,
-                ),
-            })?;
 
         let mut completed_episodes = Vec::new();
         if let Some(reward_values) = reward_values {

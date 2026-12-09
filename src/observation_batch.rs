@@ -50,12 +50,19 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         range: Range<usize>,
         values: Self,
     ) -> Result<(), ObservationBatchError>;
-    #[doc(hidden)]
+    /// Validates that `assign_rows(range.clone(), values)` would succeed without mutating `self`.
+    ///
+    /// Implementations must detect every error that an immediately following `assign_rows` call
+    /// could return so composite batches (such as tuples) can pre-validate every field before
+    /// mutating any of them.
     fn validate_assign_rows(
         &self,
-        _range: &Range<usize>,
-        _values: &Self,
-    ) -> Result<(), ObservationBatchError> {
+        range: &Range<usize>,
+        values: &Self,
+    ) -> Result<(), ObservationBatchError>;
+    /// Validates internal consistency across composite fields (matching batch sizes and devices).
+    /// Leaf batches are always internally consistent.
+    fn validate(&self) -> Result<(), ObservationBatchError> {
         Ok(())
     }
     /// Returns the number of environment rows.
@@ -518,6 +525,13 @@ macro_rules! impl_tuple_observation_batch {
                 Ok(())
             }
 
+            fn validate(&self) -> Result<(), ObservationBatchError> {
+                self.$head_idx.validate()?;
+                $(self.$tail_idx.validate()?;)+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
+                Ok(())
+            }
+
             fn batch_size(&self) -> usize {
                 self.$head_idx.batch_size()
             }
@@ -701,6 +715,12 @@ impl<B: ObservationBatch> ObservationBatch for LegalActionMaskedObservation<B> {
             .assign_rows(range.clone(), values.observation)?;
         self.legal_action_mask
             .assign_rows(range, values.legal_action_mask)?;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ObservationBatchError> {
+        self.observation.validate()?;
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
         Ok(())
     }
 

@@ -631,6 +631,12 @@ where
         &self,
         observations: &OS::Batch,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        observations.validate().map_err(|error| match error {
+            ObservationBatchError::DeviceMismatch => DeterministicActorCriticError::Device {
+                field: "observations",
+            },
+            other => DeterministicActorCriticError::ObservationBatchError(other),
+        })?;
         let count = observations.batch_size();
         if count == 0 {
             return Err(DeterministicActorCriticError::EmptyBatch);
@@ -1027,7 +1033,24 @@ where
             .try_into_data_as::<f32>()?
             .try_to_vec::<f32>()
             .map_err(TensorReadError::from)?;
-        if self.replay.is_none() {
+        let storage_device = self.replay_storage_config.storage_device();
+        let insert = DeterministicReplayInsert {
+            observations: transitions.observations.clone(),
+            next_observations: transitions.next_observations.clone(),
+            actions: transitions.actions.clone(),
+            rewards: transitions.rewards.clone(),
+            terminated: Tensor::from_data(
+                TensorData::new(transitions.terminated.to_vec(), [count, 1]),
+                &storage_device,
+            ),
+            truncated: Tensor::from_data(
+                TensorData::new(transitions.truncated.to_vec(), [count, 1]),
+                &storage_device,
+            ),
+        };
+        if let Some(replay) = self.replay.as_mut() {
+            replay.insert(insert)?;
+        } else {
             let storage = DeterministicReplayStorage::new(
                 transitions.observations,
                 self.observation_space.shape(),
@@ -1038,28 +1061,12 @@ where
                 )?,
                 count,
                 self.dtype,
-                self.replay_storage_config.storage_device(),
+                storage_device,
             )?;
-            self.replay = Some(DeterministicReplay::new(storage, self.batch_size));
+            let mut replay = DeterministicReplay::new(storage, self.batch_size);
+            replay.insert(insert)?;
+            self.replay = Some(replay);
         }
-        let replay = self
-            .replay
-            .as_mut()
-            .ok_or(ReplayStorageError::EnvironmentCountNotSet)?;
-        replay.insert(DeterministicReplayInsert {
-            observations: transitions.observations.clone(),
-            next_observations: transitions.next_observations.clone(),
-            actions: transitions.actions.clone(),
-            rewards: transitions.rewards.clone(),
-            terminated: Tensor::from_data(
-                TensorData::new(transitions.terminated.to_vec(), [count, 1]),
-                &self.replay_storage_config.storage_device(),
-            ),
-            truncated: Tensor::from_data(
-                TensorData::new(transitions.truncated.to_vec(), [count, 1]),
-                &self.replay_storage_config.storage_device(),
-            ),
-        })?;
         let mut completed = Vec::new();
         for (index, reward) in reward_values.into_iter().enumerate() {
             if let Some(entry) = episodes.record(

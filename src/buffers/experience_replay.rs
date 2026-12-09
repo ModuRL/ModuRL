@@ -1007,4 +1007,127 @@ mod tests {
         assert_eq!(states.0.try_to_vec_as::<u8>().unwrap(), vec![10, 20]);
         assert_eq!(next.0.try_to_vec_as::<u8>().unwrap(), vec![30, 40]);
     }
+
+    #[test]
+    fn aligned_replay_custom_field_tuple_insert_error_is_atomic() {
+        use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+        use crate::spaces::Shape;
+        use std::ops::Range;
+
+        #[derive(Clone, Debug)]
+        struct CustomFloatBatch(Tensor<2>);
+
+        impl ObservationBatch for CustomFloatBatch {
+            type Item = Tensor<1>;
+            fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+                <Tensor<2> as ObservationBatch>::stack(items).map(Self)
+            }
+            fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+                <Tensor<2> as ObservationBatch>::cat(batches.into_iter().map(|b| b.0).collect())
+                    .map(Self)
+            }
+            /// Selects rows indexed by rank-1 Int indices `[selection_size]`.
+            fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
+                ObservationBatch::select(self.0, indices).map(Self)
+            }
+            fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+                self.0.slice_rows(range).map(Self)
+            }
+            fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+                self.0.row(index)
+            }
+            fn replace_rows(
+                self,
+                replacements: Vec<(usize, Self::Item)>,
+            ) -> Result<Self, ObservationBatchError> {
+                self.0.replace_rows(replacements).map(Self)
+            }
+            fn zeros_like(
+                &self,
+                batch_size: usize,
+                device: &Device,
+            ) -> Result<Self, ObservationBatchError> {
+                ObservationBatch::zeros_like(&self.0, batch_size, device).map(Self)
+            }
+            fn validate_assign_rows(
+                &self,
+                range: &Range<usize>,
+                values: &Self,
+            ) -> Result<(), ObservationBatchError> {
+                self.0.validate_assign_rows(range, &values.0)
+            }
+            fn assign_rows(
+                &mut self,
+                range: Range<usize>,
+                values: Self,
+            ) -> Result<(), ObservationBatchError> {
+                self.0.assign_rows(range, values.0)
+            }
+            fn batch_size(&self) -> usize {
+                self.0.batch_size()
+            }
+            fn item_shape(&self) -> Shape {
+                self.0.item_shape()
+            }
+            fn device(&self) -> Device {
+                self.0.device()
+            }
+            fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+                Tensor::<2>::item_is_on_device(item, device)
+            }
+            fn to_device(self, device: &Device) -> Self {
+                Self(self.0.to_device(device))
+            }
+            fn without_autodiff(self) -> Self {
+                Self(self.0.without_autodiff())
+            }
+        }
+
+        let device = Device::flex();
+        let initial: (Tensor<2, Int>, CustomFloatBatch) = (
+            Tensor::<2, Int>::from_data([[10u8], [20]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[1.0f64], [2.0]],
+                (&device, DType::F64),
+            )),
+        );
+        let initial_next: (Tensor<2, Int>, CustomFloatBatch) = (
+            Tensor::<2, Int>::from_data([[30u8], [40]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[3.0f64], [4.0]],
+                (&device, DType::F64),
+            )),
+        );
+        let mut replay = AlignedObservationReplay::new_like(&initial, 4, 2, &device).unwrap();
+        let not_truncated = Tensor::<2, Bool>::from_data([[false], [false]], &device);
+        replay
+            .insert(0, initial, initial_next, &not_truncated)
+            .unwrap();
+
+        let bad_states = (
+            Tensor::<2, Int>::from_data([[99u8], [98]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[9.0f32], [8.0]],
+                (&device, DType::F32),
+            )),
+        );
+        let bad_next = (
+            Tensor::<2, Int>::from_data([[97u8], [96]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[7.0f32], [6.0]],
+                (&device, DType::F32),
+            )),
+        );
+        assert!(matches!(
+            replay.insert(0, bad_states, bad_next, &not_truncated),
+            Err(ReplayStorageError::DTypeMismatch {
+                field: "observations",
+                expected: DType::F64,
+                actual: DType::F32,
+            })
+        ));
+        let (states, next) = replay.gather(&[0, 1]).unwrap();
+        assert_eq!(states.0.try_to_vec_as::<u8>().unwrap(), vec![10, 20]);
+        assert_eq!(next.0.try_to_vec_as::<u8>().unwrap(), vec![30, 40]);
+    }
 }
