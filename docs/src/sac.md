@@ -73,9 +73,8 @@ struct GaussianModule {
     log_std: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for GaussianModule {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for GaussianModule {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     fn forward(&self, observations: Tensor<2>) -> Result<Tensor<2>, Self::Error> {
@@ -113,7 +112,7 @@ The constructor clones the online model to initialize the target. Each critic ha
 
 A continuous critic receives observations and actions and returns one Q-value per batch item.
 `ScalarStateActionCritic` concatenates flattened observation/action pairs before calling the model.
-The model implements Burn's `Module` and ModuRL's `Forward<2, 2>`.
+The model implements Burn's `Module` and ModuRL's `Forward<Tensor<2>, Output = Tensor<2>>`.
 It accepts Float `[batch_size, observation_size + action_size]` and returns `[batch_size, 1]`.
 Observations and actions must share dtype and device; the adapter does not cast them.
 

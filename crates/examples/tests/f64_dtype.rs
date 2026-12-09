@@ -13,9 +13,8 @@ struct Float64Model {
     model: MLP,
 }
 
-impl Forward<2, 2> for Float64Model {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for Float64Model {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Explicitly casts native F32 observations [batch_size, features] to F64 and returns F64 predictions [batch_size, outputs].

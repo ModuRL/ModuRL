@@ -2,7 +2,7 @@ use burn::{
     module::Module,
     nn::Initializer,
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Int, Tensor},
+    tensor::{DType, Device, Int, Tensor},
 };
 use modurl::prelude::*;
 use serde_json::{Value, json};
@@ -210,9 +210,8 @@ impl AtariQNetwork {
     }
 }
 
-impl Forward<4, 2> for AtariQNetwork {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<4, Int>> for AtariQNetwork {
+    type Output = Tensor<2>;
     type Error = NatureCnnError;
 
     /// Maps U8 [batch_size, 4, 84, 84] to F32 Q values [batch_size, 4] on the model device.

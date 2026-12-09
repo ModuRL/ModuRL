@@ -3,28 +3,22 @@ use bon::bon;
 use burn::{
     module::{Module, ModuleMapper, Param},
     nn::{Initializer, Linear, LinearConfig, Relu, Tanh, activation::Activation},
-    tensor::{DType, Float, Tensor, TensorCreationOptions, TensorData, kind::Basic},
+    tensor::{DType, Tensor, TensorCreationOptions, TensorData},
 };
 
 pub mod probabilistic_model;
 
-/// Executes a tensor-to-tensor computation with explicit ranks and model-defined input and output kinds.
+/// Executes a model forward pass mapping `Input` to `Self::Output`.
 /// Parameter-owning models also implement Burn's `Module` so optimizers can visit their parameters.
-/// Each implementation defines one kind pair for the given input and output ranks.
-pub trait Forward<const I: usize, const O: usize> {
-    /// The native tensor kind accepted by the model.
-    type InputKind: Basic;
-    /// The native tensor kind produced by the model.
-    type OutputKind: Basic;
+/// Input and output types may be native Burn tensors (`Tensor<R, K>`) or composite values such as tuples.
+pub trait Forward<Input = Tensor<2>> {
+    /// The output value produced by the model for `Input`.
+    type Output;
     type Error;
 
-    /// Maps a rank-`I` tensor of `InputKind` to a rank-`O` tensor of `OutputKind`.
-    /// The input shape has `I` axes; the output shape has `O` axes. These ranks may differ.
-    /// Each implementation specifies axis sizes and meanings, including any batch axis, plus dtype, device, and gradient behavior.
-    fn forward(
-        &self,
-        input: Tensor<I, Self::InputKind>,
-    ) -> Result<Tensor<O, Self::OutputKind>, Self::Error>;
+    /// Maps `input` to `Self::Output`.
+    /// Each implementation specifies shape, dtype, device, and gradient behavior.
+    fn forward(&self, input: Input) -> Result<Self::Output, Self::Error>;
 }
 
 /// Applies a legal-action mask to model scores.
@@ -61,12 +55,11 @@ pub enum MaskedLogitsError<E> {
     UnsupportedDType(DType),
 }
 
-impl<M> Forward<2, 2> for MaskedLogits<M>
+impl<M> Forward<Tensor<2>> for MaskedLogits<M>
 where
-    M: Forward<2, 2, InputKind = Float, OutputKind = Float>,
+    M: Forward<Tensor<2>, Output = Tensor<2>>,
 {
-    type InputKind = Float;
-    type OutputKind = Float;
+    type Output = Tensor<2>;
     type Error = MaskedLogitsError<M::Error>;
 
     /// Maps observations `[batch_size, feature_count + action_count]` to masked logits `[batch_size, action_count]`.
@@ -107,9 +100,8 @@ where
     }
 }
 
-impl<const D: usize> Forward<D, D> for Relu {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl<const D: usize> Forward<Tensor<D>> for Relu {
+    type Output = Tensor<D>;
     type Error = std::convert::Infallible;
 
     /// Applies ReLU to rank-`D` input, preserving its shape, floating-point dtype, device, and gradient paths.
@@ -118,9 +110,8 @@ impl<const D: usize> Forward<D, D> for Relu {
     }
 }
 
-impl<const D: usize> Forward<D, D> for Tanh {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl<const D: usize> Forward<Tensor<D>> for Tanh {
+    type Output = Tensor<D>;
     type Error = std::convert::Infallible;
 
     /// Applies tanh to rank-`D` input, preserving its shape, floating-point dtype, device, and gradient paths.
@@ -232,9 +223,8 @@ fn validate_activation(activation: &Activation, widths: &[usize]) -> Result<(), 
     Ok(())
 }
 
-impl Forward<2, 2> for Activation {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for Activation {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Maps `[batch_size, input_features]` to `[batch_size, output_features]`, preserving batch size, dtype, device, and gradient paths.
@@ -258,9 +248,8 @@ impl Forward<2, 2> for Activation {
     }
 }
 
-impl Forward<2, 2> for Linear {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for Linear {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Maps `[batch_size, input_features]` to `[batch_size, output_features]`, preserving dtype, device, and gradient paths.
@@ -466,9 +455,8 @@ impl MLP {
     }
 }
 
-impl Forward<2, 2> for MLP {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for MLP {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Maps `[batch_size, input_size]` to `[batch_size, output_size]`, preserving the batch axis and gradient paths.
@@ -584,9 +572,8 @@ impl DuelingMLP {
     }
 }
 
-impl Forward<2, 2> for DuelingMLP {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for DuelingMLP {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Maps `[batch_size, input_size]` to Q-values `[batch_size, output_size]`, preserving batch size and gradient paths.
@@ -631,9 +618,8 @@ mod tests {
         values: Param<Tensor<2>>,
     }
 
-    impl Forward<2, 2> for ConstantLogitsModel {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<2>> for ConstantLogitsModel {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Returns constant logits `[batch_size, action_count]` for feature input `[batch_size, features]`.
@@ -782,17 +768,16 @@ mod tests {
     fn forward_uses_model_defined_native_kinds_without_precision_loss() {
         struct Positive;
 
-        impl<const D: usize> Forward<D, D> for Positive {
-            type InputKind = burn::tensor::Int;
-            type OutputKind = burn::tensor::Bool;
+        impl<const D: usize> Forward<Tensor<D, burn::tensor::Int>> for Positive {
+            type Output = Tensor<D, burn::tensor::Bool>;
             type Error = std::convert::Infallible;
 
             /// Returns a Bool tensor with the same rank-D shape and device as the Int input.
             /// Compares integer values directly without converting their dtype.
             fn forward(
                 &self,
-                input: Tensor<D, Self::InputKind>,
-            ) -> Result<Tensor<D, Self::OutputKind>, Self::Error> {
+                input: Tensor<D, burn::tensor::Int>,
+            ) -> Result<Tensor<D, burn::tensor::Bool>, Self::Error> {
                 Ok(input.greater_elem(16_777_216))
             }
         }

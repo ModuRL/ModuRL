@@ -20,9 +20,8 @@ struct LinearModel {
     weight: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for LinearModel {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for LinearModel {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Maps Float observations `[batch_size, features]` through weights `[features, outputs]` to `[batch_size, outputs]`, retaining gradients.
@@ -36,9 +35,8 @@ struct IntegerModel {
     weight: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for IntegerModel {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<2, Int>> for IntegerModel {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Explicitly converts native I64 observations `[batch_size, 1]` to the parameter dtype and returns Float `[batch_size, 2]`.
@@ -56,9 +54,8 @@ struct BooleanModel {
     weight: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for BooleanModel {
-    type InputKind = Bool;
-    type OutputKind = Float;
+impl Forward<Tensor<2, Bool>> for BooleanModel {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Explicitly converts Bool observations `[batch_size, 1]` to the parameter dtype and returns Float `[batch_size, 2]`.

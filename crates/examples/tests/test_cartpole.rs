@@ -116,7 +116,7 @@ fn shared_network(
 ) -> SharedPPONetwork<
     MLP,
     impl burn::module::Module
-    + ProbabilisticPolicy<2, 2, ObservationKind = burn::tensor::Float, Error: std::fmt::Debug>,
+    + ProbabilisticPolicy<2, Observation = burn::tensor::Tensor<2>, Error: std::fmt::Debug>,
     MLP,
 > {
     let trunk = MLP::builder()

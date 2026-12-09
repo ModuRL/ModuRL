@@ -2,10 +2,7 @@ use bon::bon;
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
     optim::{GradientsParams, ModuleOptimizer},
-    tensor::{
-        Device, Float, Tensor, TensorReadError,
-        kind::{Autodiff, Basic},
-    },
+    tensor::{Device, Tensor, TensorReadError},
 };
 use std::{marker::PhantomData, sync::Arc};
 
@@ -232,47 +229,39 @@ fn initial_learning_rate(schedule: &dyn ParameterSchedule) -> Result<f64, PPOCon
     checked_learning_rate(schedule.value(0.0)).ok_or(PPOConfigurationError::InvalidLearningRate)
 }
 
-/// Executes an owned PPO network configuration with native tensor kinds and explicit batch ranks.
-/// Rank O describes environment observations, H describes head inputs, and L describes policy actions.
+/// Executes an owned PPO network configuration with observation batch `O` and policy action rank `L`.
 /// Validation inputs must have autodiff removed explicitly.
-pub trait PPONetwork<const O: usize, const H: usize, const L: usize>: Module {
-    type InputKind: Autodiff;
-    type LatentKind: Basic;
+pub trait PPONetwork<O: ObservationBatch, const L: usize>: Module {
+    type Latent: Clone;
     type Error: std::fmt::Debug;
 
-    /// Supplies the network and native tensor types used to construct an agent.
-    /// Use `PPOModelGroup<Self, Tensor<O, Self::InputKind>, Tensor<H, Self::LatentKind>, Tensor<L>>`
-    /// for the native observation, latent, and policy-action batches. Each tensor includes its leading batch axis.
-    type ModelGroup: PPOModelTypes<Network = Self, Error = Self::Error>;
+    /// Supplies the network and native execution types used to construct an agent.
+    /// Use `PPOModelGroup<Self, O, Self::Latent, Tensor<L>>`
+    /// for the observation batch, latent representation, and policy-action batch.
+    type ModelGroup: PPOModelTypes<Network = Self, Observation = O, Error = Self::Error>;
 
-    /// Maps observations [batch_size, ...observation_shape] to head inputs [batch_size, ...model_input_shape].
+    /// Maps batched observations `O` to head inputs `Self::Latent`.
     /// Preserves the batch axis. Models own kind and dtype conversions; separate configurations return the input unchanged.
-    fn forward_observations(
-        &self,
-        observations: Tensor<O, Self::InputKind>,
-    ) -> Result<Tensor<H, Self::LatentKind>, Self::Error>;
+    fn forward_observations(&self, observations: O) -> Result<Self::Latent, Self::Error>;
 
-    /// Returns Float values [batch_size, 1] from head inputs [batch_size, ...model_input_shape].
+    /// Returns Float values [batch_size, 1] from head inputs `Self::Latent`.
     /// The critic determines dtype. Training retains model gradients; validation views disable autodiff.
     /// Inputs and model parameters must share a device.
-    fn forward_values(
-        &self,
-        observations: Tensor<H, Self::LatentKind>,
-    ) -> Result<Tensor<2>, Self::Error>;
+    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error>;
 
-    /// Samples Float policy actions [batch_size, ...action_shape] from head inputs [batch_size, ...model_input_shape].
+    /// Samples Float policy actions [batch_size, ...action_shape] from head inputs `Self::Latent`.
     /// The policy determines action dtype; the batch axis and model gradient connections remain available.
-    fn sample(&self, observations: Tensor<H, Self::LatentKind>) -> Result<Tensor<L>, Self::Error>;
+    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error>;
 
-    /// Returns modal Float policy actions [batch_size, ...action_shape] from head inputs [batch_size, ...model_input_shape].
+    /// Returns modal Float policy actions [batch_size, ...action_shape] from head inputs `Self::Latent`.
     /// Preserves the batch axis. The policy defines action dtype and device requirements.
-    fn mode(&self, observations: Tensor<H, Self::LatentKind>) -> Result<Tensor<L>, Self::Error>;
+    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error>;
 
-    /// Evaluates Float policy actions [batch_size, ...action_shape] for head inputs [batch_size, ...model_input_shape].
+    /// Evaluates Float policy actions [batch_size, ...action_shape] for head inputs `Self::Latent`.
     /// Returns log probabilities and entropy [batch_size, 1], preserving dtype and training gradients.
     fn log_prob_and_entropy(
         &self,
-        observations: Tensor<H, Self::LatentKind>,
+        observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>;
 
@@ -297,56 +286,49 @@ pub trait PPONetwork<const O: usize, const H: usize, const L: usize>: Module {
     ) -> Result<(), PPOConfigurationError>;
 }
 
-impl<T, P, C, const O: usize, const H: usize, const L: usize> PPONetwork<O, H, L>
-    for SharedPPONetwork<T, P, C>
+impl<T, P, C, O, const L: usize> PPONetwork<O, L> for SharedPPONetwork<T, P, C>
 where
-    T: Module + Forward<O, H, OutputKind = Float, Error: std::fmt::Debug>,
-    T::InputKind: Autodiff,
-    Tensor<O, T::InputKind>: ObservationBatch,
+    O: ObservationBatch,
+    T: Module + Forward<O, Output = P::Observation, Error: std::fmt::Debug>,
     Tensor<L>: NextRank,
-    P: Module + ProbabilisticPolicy<H, L, ObservationKind = Float, Error: std::fmt::Debug>,
-    C: Module + Forward<H, 2, InputKind = Float, OutputKind = Float, Error: std::fmt::Debug>,
+    P: Module + ProbabilisticPolicy<L, Error: std::fmt::Debug>,
+    C: Module + Forward<P::Observation, Output = Tensor<2>, Error: std::fmt::Debug>,
 {
-    type ModelGroup = PPOModelGroup<Self, Tensor<O, Self::InputKind>, Tensor<H>, Tensor<L>>;
+    type ModelGroup = PPOModelGroup<Self, O, P::Observation, Tensor<L>>;
 
-    type InputKind = T::InputKind;
-    type LatentKind = Float;
+    type Latent = P::Observation;
     type Error = PPONetworkError<P::Error, C::Error, T::Error>;
 
-    /// Forwards native rank-O observations through the shared model into Float rank-H head inputs, preserving batch size.
-    /// Both tensors have shape `[batch_size, ...features]`; the shared model defines the remaining axes, dtype, and device.
+    /// Forwards batched observations `O` through the shared model into head inputs `P::Observation`, preserving batch size.
     /// Retains the model gradient graph.
-    fn forward_observations(
-        &self,
-        observations: Tensor<O, Self::InputKind>,
-    ) -> Result<Tensor<H>, Self::Error> {
+    fn forward_observations(&self, observations: O) -> Result<Self::Latent, Self::Error> {
         let model = &self.model.0;
         model.forward(observations).map_err(PPONetworkError::Shared)
     }
 
-    /// Returns Float critic values [batch_size, 1] from Float rank-H head inputs, preserving critic dtype and training gradients.
-    fn forward_values(&self, observations: Tensor<H>) -> Result<Tensor<2>, Self::Error> {
+    /// Returns Float critic values [batch_size, 1] from head inputs, preserving critic dtype and training gradients.
+    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error> {
         let model = &self.model.2;
         model.forward(observations).map_err(PPONetworkError::Critic)
     }
 
-    /// Samples rank-L Float actions from rank-H Float head inputs, each shaped `[batch_size, ...item_shape]`. Preserves policy dtype.
-    fn sample(&self, observations: Tensor<H>) -> Result<Tensor<L>, Self::Error> {
+    /// Samples rank-L Float actions from head inputs, preserving policy dtype.
+    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
         let model = &self.model.1;
         model.sample(observations).map_err(PPONetworkError::Policy)
     }
 
-    /// Returns rank-L modal Float actions from rank-H Float head inputs, each shaped `[batch_size, ...item_shape]`. Preserves policy dtype.
-    fn mode(&self, observations: Tensor<H>) -> Result<Tensor<L>, Self::Error> {
+    /// Returns rank-L modal Float actions from head inputs, preserving policy dtype.
+    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
         let model = &self.model.1;
         model.mode(observations).map_err(PPONetworkError::Policy)
     }
 
-    /// Evaluates rank-L Float actions for rank-H Float head inputs, returning policy statistics [batch_size, 1].
+    /// Evaluates rank-L Float actions for head inputs, returning policy statistics [batch_size, 1].
     /// Retains training gradients and dtype; input and action batch sizes and devices must match.
     fn log_prob_and_entropy(
         &self,
-        observations: Tensor<H>,
+        observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error> {
         let model = &self.model.1;
@@ -387,56 +369,48 @@ where
     }
 }
 
-impl<P, C, const O: usize, const L: usize> PPONetwork<O, O, L> for SeparatePPONetwork<P, C>
+impl<P, C, const L: usize> PPONetwork<P::Observation, L> for SeparatePPONetwork<P, C>
 where
-    P: Module + ProbabilisticPolicy<O, L, Error: std::fmt::Debug>,
-    P::ObservationKind: Autodiff,
-    Tensor<O, P::ObservationKind>: ObservationBatch,
+    P: Module + ProbabilisticPolicy<L, Error: std::fmt::Debug>,
     Tensor<L>: NextRank,
-    C: Module
-        + Forward<O, 2, InputKind = P::ObservationKind, OutputKind = Float, Error: std::fmt::Debug>,
+    C: Module + Forward<P::Observation, Output = Tensor<2>, Error: std::fmt::Debug>,
 {
-    type ModelGroup =
-        PPOModelGroup<Self, Tensor<O, Self::InputKind>, Tensor<O, Self::LatentKind>, Tensor<L>>;
+    type ModelGroup = PPOModelGroup<Self, P::Observation, P::Observation, Tensor<L>>;
 
-    type InputKind = P::ObservationKind;
-    type LatentKind = P::ObservationKind;
+    type Latent = P::Observation;
     type Error = PPONetworkError<P::Error, C::Error>;
 
-    /// Returns native rank-O observations `[batch_size, ...observation_shape]` unchanged, preserving kind, dtype, device, and gradients.
+    /// Returns batched observations unchanged, preserving kind, dtype, device, and gradients.
     fn forward_observations(
         &self,
-        observations: Tensor<O, Self::InputKind>,
-    ) -> Result<Tensor<O, Self::LatentKind>, Self::Error> {
+        observations: P::Observation,
+    ) -> Result<Self::Latent, Self::Error> {
         Ok(observations)
     }
 
-    /// Returns Float critic values [batch_size, 1] from native rank-O observations, preserving critic dtype and training gradients.
-    fn forward_values(
-        &self,
-        observations: Tensor<O, Self::LatentKind>,
-    ) -> Result<Tensor<2>, Self::Error> {
+    /// Returns Float critic values [batch_size, 1] from batched observations, preserving critic dtype and training gradients.
+    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error> {
         let model = &self.model.1;
         model.forward(observations).map_err(PPONetworkError::Critic)
     }
 
-    /// Samples rank-L Float actions from native rank-O observations, each shaped `[batch_size, ...item_shape]`. Preserves policy dtype.
-    fn sample(&self, observations: Tensor<O, Self::LatentKind>) -> Result<Tensor<L>, Self::Error> {
+    /// Samples rank-L Float actions from batched observations. Preserves policy dtype.
+    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
         let model = &self.model.0;
         model.sample(observations).map_err(PPONetworkError::Policy)
     }
 
-    /// Returns rank-L modal Float actions from native rank-O observations, each shaped `[batch_size, ...item_shape]`. Preserves policy dtype.
-    fn mode(&self, observations: Tensor<O, Self::LatentKind>) -> Result<Tensor<L>, Self::Error> {
+    /// Returns rank-L modal Float actions from batched observations. Preserves policy dtype.
+    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
         let model = &self.model.0;
         model.mode(observations).map_err(PPONetworkError::Policy)
     }
 
-    /// Evaluates rank-L Float actions for native rank-O observations, returning policy statistics [batch_size, 1].
+    /// Evaluates rank-L Float actions for batched observations, returning policy statistics [batch_size, 1].
     /// Retains policy gradients and dtype; input and action batch sizes and devices must match.
     fn log_prob_and_entropy(
         &self,
-        observations: Tensor<O, Self::LatentKind>,
+        observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error> {
         let model = &self.model.0;
@@ -553,15 +527,14 @@ pub enum PPONetworkError<
     Shared(#[source] TE),
 }
 
-impl<N, const O: usize, const H: usize, const L: usize> PPOModelTypes
-    for PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>
+impl<N, O, const L: usize> PPOModelTypes for PPOModelGroup<N, O, N::Latent, Tensor<L>>
 where
-    N: PPONetwork<O, H, L>,
-    Tensor<O, N::InputKind>: ObservationBatch,
+    O: ObservationBatch,
+    N: PPONetwork<O, L>,
     Tensor<L>: NextRank,
 {
     type Network = N;
-    type Observation = Tensor<O, N::InputKind>;
+    type Observation = O;
     type Action = Tensor<L>;
     type Error = N::Error;
 }
@@ -602,9 +575,8 @@ mod tests {
         dropout: Dropout,
     }
 
-    impl Forward<2, 2> for DropoutTrunk {
-        type InputKind = burn::tensor::Float;
-        type OutputKind = burn::tensor::Float;
+    impl Forward<Tensor<2>> for DropoutTrunk {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Applies dropout to `[batch_size, features]`, preserving shape, dtype, and device.
@@ -761,17 +733,20 @@ mod tests {
 
         let previous = {
             let validation = Module::valid(&network);
-            let latent = PPONetwork::<2, 2, 2>::forward_observations(
+            let latent = PPONetwork::<Tensor<2>, 2>::forward_observations(
                 &validation,
                 observations.clone().without_autodiff(),
             )
             .unwrap();
             let values =
-                PPONetwork::<2, 2, 2>::forward_values(&validation, latent.clone()).unwrap();
-            let actions = PPONetwork::<2, 2, 2>::mode(&validation, latent.clone()).unwrap();
-            let (log_probs, entropy) =
-                PPONetwork::<2, 2, 2>::log_prob_and_entropy(&validation, latent.clone(), actions)
-                    .unwrap();
+                PPONetwork::<Tensor<2>, 2>::forward_values(&validation, latent.clone()).unwrap();
+            let actions = PPONetwork::<Tensor<2>, 2>::mode(&validation, latent.clone()).unwrap();
+            let (log_probs, entropy) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
+                &validation,
+                latent.clone(),
+                actions,
+            )
+            .unwrap();
             assert!(!latent.device().is_autodiff());
             assert!(!values.is_require_grad());
             assert!(!log_probs.is_require_grad());
@@ -783,14 +758,15 @@ mod tests {
         };
 
         let latent =
-            PPONetwork::<2, 2, 2>::forward_observations(&network, observations.clone()).unwrap();
-        let values = PPONetwork::<2, 2, 2>::forward_values(&network, latent.clone()).unwrap();
-        let actions = PPONetwork::<2, 2, 2>::mode(&network, latent.clone()).unwrap();
+            PPONetwork::<Tensor<2>, 2>::forward_observations(&network, observations.clone())
+                .unwrap();
+        let values = PPONetwork::<Tensor<2>, 2>::forward_values(&network, latent.clone()).unwrap();
+        let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, latent.clone()).unwrap();
         let (log_probs, _) =
-            PPONetwork::<2, 2, 2>::log_prob_and_entropy(&network, latent, actions).unwrap();
+            PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, latent, actions).unwrap();
         assert!(values.device().is_autodiff());
         assert!(log_probs.device().is_autodiff());
-        PPONetwork::<2, 2, 2>::backpropagate_loss(
+        PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
             &mut network,
             -log_probs.mean(),
             values.square().mean(),
@@ -799,12 +775,12 @@ mod tests {
         .unwrap();
 
         let validation = Module::valid(&network);
-        let latent = PPONetwork::<2, 2, 2>::forward_observations(
+        let latent = PPONetwork::<Tensor<2>, 2>::forward_observations(
             &validation,
             observations.without_autodiff(),
         )
         .unwrap();
-        let current = PPONetwork::<2, 2, 2>::forward_values(&validation, latent)
+        let current = PPONetwork::<Tensor<2>, 2>::forward_values(&validation, latent)
             .unwrap()
             .to_data()
             .try_to_vec::<f32>()
@@ -837,15 +813,17 @@ mod tests {
 
         {
             let validation = Module::valid(&network);
-            let values = PPONetwork::<2, 2, 2>::forward_values(
+            let values = PPONetwork::<Tensor<2>, 2>::forward_values(
                 &validation,
                 observations.clone().without_autodiff(),
             )
             .unwrap();
-            let actions =
-                PPONetwork::<2, 2, 2>::mode(&validation, observations.clone().without_autodiff())
-                    .unwrap();
-            let (log_probs, entropy) = PPONetwork::<2, 2, 2>::log_prob_and_entropy(
+            let actions = PPONetwork::<Tensor<2>, 2>::mode(
+                &validation,
+                observations.clone().without_autodiff(),
+            )
+            .unwrap();
+            let (log_probs, entropy) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
                 &validation,
                 observations.clone().without_autodiff(),
                 actions,
@@ -857,10 +835,12 @@ mod tests {
             assert!(network.models().1.weight.is_require_grad());
         }
 
-        let values = PPONetwork::<2, 2, 2>::forward_values(&network, observations.clone()).unwrap();
-        let actions = PPONetwork::<2, 2, 2>::mode(&network, observations.clone()).unwrap();
+        let values =
+            PPONetwork::<Tensor<2>, 2>::forward_values(&network, observations.clone()).unwrap();
+        let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, observations.clone()).unwrap();
         let (log_probs, _) =
-            PPONetwork::<2, 2, 2>::log_prob_and_entropy(&network, observations, actions).unwrap();
+            PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, observations, actions)
+                .unwrap();
         assert!(values.device().is_autodiff());
         assert!(log_probs.device().is_autodiff());
         let before = network
@@ -871,7 +851,7 @@ mod tests {
             .to_data()
             .try_to_vec::<f32>()
             .unwrap();
-        PPONetwork::<2, 2, 2>::backpropagate_loss(
+        PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
             &mut network,
             -log_probs.mean(),
             values.square().mean(),

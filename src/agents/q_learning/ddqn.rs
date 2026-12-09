@@ -82,20 +82,20 @@ impl QLearningTarget for DDQNTarget {
 pub struct DDQNAgent<'a, M, S, GE, I = (), const R: usize = 2>
 where
     S: ObservationSpace,
-    M: Forward<R, 2>,
-    M::InputKind: Autodiff,
+    S::Batch: crate::tensor_rank::TensorBatchTypes,
+    <S::Batch as crate::tensor_rank::TensorBatchTypes>::Kind: Autodiff,
 {
     inner: QLearningAgent<M, S, GE, DDQNTarget, R>,
     logging_info: Option<DDQNLoggingInfo<'a, I>>,
 }
 
 #[bon]
-impl<'a, M, S, GE, I, const R: usize, ME: std::fmt::Debug> DDQNAgent<'a, M, S, GE, I, R>
+impl<'a, M, S, GE, I, const R: usize, K: Autodiff, ME: std::fmt::Debug>
+    DDQNAgent<'a, M, S, GE, I, R>
 where
-    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
-    M: Module + Forward<R, 2, OutputKind = Float, Error = ME>,
-    M::InputKind: Autodiff,
-    Tensor<R, M::InputKind>: ObservationBatch,
+    S: ObservationSpace<Batch = Tensor<R, K>>,
+    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
+    Tensor<R, K>: ObservationBatch + PrevRank,
     GE: std::fmt::Debug,
 {
     /// Creates an agent for native observations [batch_size, ...observation_shape] and Int actions [batch_size, 1].
@@ -166,17 +166,16 @@ where
     }
 }
 
-impl<M, S, GE, I, const R: usize, const U: usize> Agent<I, 2> for DDQNAgent<'_, M, S, GE, I, R>
+impl<M, S, GE, I, const R: usize, const U: usize, K: Autodiff> Agent<I, 2>
+    for DDQNAgent<'_, M, S, GE, I, R>
 where
-    S: ObservationSpace<Batch = Tensor<R, M::InputKind>>,
-    M: Module + Forward<R, 2, OutputKind = Float>,
-    M::InputKind: Autodiff,
+    S: ObservationSpace<Batch = Tensor<R, K>>,
+    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>>,
     M::Error: std::fmt::Debug,
-    FloatDType: Cast<2, M::InputKind, OutputKind = Float>,
+    FloatDType: Cast<2, K, OutputKind = Float>,
     GE: std::fmt::Debug,
-    Tensor<R, M::InputKind>:
-        ObservationBatch<Item = Tensor<U, M::InputKind>> + PrevRank<Prev = Tensor<U, M::InputKind>>,
-    Tensor<U, M::InputKind>: NextRank<Next = Tensor<R, M::InputKind>>,
+    Tensor<R, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
+    Tensor<U, K>: NextRank<Next = Tensor<R, K>>,
 {
     type Error = QAgentError<GE, M::Error>;
     type Env<'e> =
@@ -190,7 +189,7 @@ where
     /// Transfers observations to the optimization device and preserves their kind and dtype.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<R, M::InputKind>,
+        observations: &Tensor<R, K>,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<2, Int>, Self::Error> {
         self.inner.act(observations)
@@ -216,9 +215,9 @@ where
     /// Stores one caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<R, M::InputKind>,
+        observations: &Tensor<R, K>,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<R, M::InputKind>>,
+        step: MultiGymStepInfo<I, Tensor<R, K>>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(observations, actions, step, &mut self.logging_info)

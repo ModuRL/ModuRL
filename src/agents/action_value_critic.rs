@@ -172,7 +172,7 @@ fn validate_critic_inputs<E, const O: usize, const A: usize, K: Basic, L: Basic>
 impl<M, const O: usize, const A: usize, const C: usize> ActionValueCriticNetwork<O, A, C>
     for ScalarStateActionCritic<M>
 where
-    M: Module + Forward<2, 2, InputKind = Float, OutputKind = Float>,
+    M: Module + Forward<Tensor<2>, Output = Tensor<2>>,
 {
     type ObservationKind = Float;
     type ActionKind = Float;
@@ -273,11 +273,12 @@ where
 /// Adapts a model returning Float `[batch_size, action_count]` to scalar Int replay and candidate actions.
 /// Observations preserve the model's native input kind and dtype. The model performs any required preprocessing.
 #[derive(Clone, Debug)]
-pub struct DiscreteVectorHeadCritic<M: Module> {
+pub struct DiscreteVectorHeadCritic<M: Module, K: Basic = Float> {
     module: M,
+    _kind: std::marker::PhantomData<K>,
 }
 
-impl<M: Module> Module for DiscreteVectorHeadCritic<M> {
+impl<M: Module, K: Basic> Module for DiscreteVectorHeadCritic<M, K> {
     fn collect_devices(&self, devices: Vec<Device>) -> Vec<Device> {
         self.module.collect_devices(devices)
     }
@@ -311,18 +312,22 @@ impl<M: Module> Module for DiscreteVectorHeadCritic<M> {
     }
 }
 
-impl<M: Module> DiscreteVectorHeadCritic<M> {
+impl<M: Module, K: Basic> DiscreteVectorHeadCritic<M, K> {
     /// Owns the model used to evaluate one value per discrete action.
     pub fn new(module: M) -> Self {
-        Self { module }
+        Self {
+            module,
+            _kind: std::marker::PhantomData,
+        }
     }
 }
 
-impl<M, const O: usize> ActionValueCriticNetwork<O, 2, 3> for DiscreteVectorHeadCritic<M>
+impl<M, K: Basic, const O: usize> ActionValueCriticNetwork<O, 2, 3>
+    for DiscreteVectorHeadCritic<M, K>
 where
-    M: Module + Forward<O, 2, OutputKind = Float>,
+    M: Module + Forward<Tensor<O, K>, Output = Tensor<2>>,
 {
-    type ObservationKind = M::InputKind;
+    type ObservationKind = K;
     type ActionKind = Int;
     type Error = ActionValueCriticError<M::Error>;
 
@@ -330,7 +335,7 @@ where
     /// Observations `[batch_size, ...observation_shape]` retain their native kind and dtype. Inputs must share a device.
     fn replay_values(
         &self,
-        observations: &Tensor<O, M::InputKind>,
+        observations: &Tensor<O, K>,
         actions: &Tensor<2, Int>,
     ) -> Result<Tensor<2>, Self::Error> {
         validate_critic_inputs(observations, actions)?;
@@ -349,7 +354,7 @@ where
     /// Returns `[batch_size, candidate_count, 1]`. Preserves native observations and model gradients; reads one bounds-check Boolean to the host.
     fn policy_values(
         &self,
-        observations: &Tensor<O, M::InputKind>,
+        observations: &Tensor<O, K>,
         candidate_actions: &Tensor<3, Int>,
     ) -> Result<Tensor<3>, Self::Error> {
         validate_critic_inputs(observations, candidate_actions)?;
@@ -394,7 +399,7 @@ where
     /// Discrete indices have no action gradients. Policy expectation weights retain their separate gradient paths.
     fn actor_values(
         &self,
-        observations: &Tensor<O, M::InputKind>,
+        observations: &Tensor<O, K>,
         candidate_actions: &Tensor<3, Int>,
     ) -> Result<Tensor<3>, Self::Error> {
         self.policy_values(observations, candidate_actions)
@@ -713,9 +718,8 @@ mod tests {
         weight: Param<Tensor<2>>,
     }
 
-    impl Forward<2, 2> for SumModel {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<2>> for SumModel {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Maps Float `[batch_size, features]` through weights `[features, outputs]` to `[batch_size, outputs]`, preserving gradients.
@@ -727,9 +731,8 @@ mod tests {
     #[derive(Module, Debug)]
     struct IntegerModel;
 
-    impl Forward<2, 2> for IntegerModel {
-        type InputKind = Int;
-        type OutputKind = Float;
+    impl Forward<Tensor<2, Int>> for IntegerModel {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Explicitly casts Int observations `[batch_size, action_count]` to Float, preserving shape and device.

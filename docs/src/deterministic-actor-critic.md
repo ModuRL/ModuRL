@@ -59,7 +59,7 @@ the global collection timestep used by training and logging.
 
 ## Match the Actor Contract
 
-DDPG and TD3 use owned models. Each actor implements `Module` and `Forward<O, A>`.
+DDPG and TD3 use owned models. Each actor implements `Module` and `Forward<Tensor<O, K>, Output = Tensor<A>>`.
 Observations use `[batch_size, ...observation_shape]`; actions use `[batch_size, ...action_shape]`.
 Both builders require `Shape::Leaf` item shapes for the observation and action
 spaces, and reject tuple shapes with

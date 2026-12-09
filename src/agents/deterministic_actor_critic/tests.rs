@@ -118,9 +118,8 @@ struct LinearModel {
     weight: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for LinearModel {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for LinearModel {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Maps Float observations [batch_size, features] through weights [features, outputs] to Float [batch_size, outputs].
@@ -593,9 +592,8 @@ struct BooleanActor {
     weight: Param<Tensor<2>>,
 }
 
-impl Forward<3, 2> for BooleanActor {
-    type InputKind = Bool;
-    type OutputKind = Float;
+impl Forward<Tensor<3, Bool>> for BooleanActor {
+    type Output = Tensor<2>;
     type Error = Infallible;
 
     /// Converts native Bool observations [batch_size, 1, 1] explicitly to Float features [batch_size, 1] and returns Float actions [batch_size, 1].

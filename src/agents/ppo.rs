@@ -549,12 +549,11 @@ impl<G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'_, G, OS, AS, GE
 
 #[bon]
 impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS, GE, I, A> {
-    /// Builds PPO for rank-O observation batches and rank-A environment-action batches.
-    /// Preserves observation kind and dtype. Policy inputs have rank H; original policy actions have rank L.
-    /// Shared trunks produce Float features for Float-input heads. Separate models receive observations directly and require H = O.
+    /// Builds PPO for observation batches from `OS` and rank-A environment-action batches.
+    /// Preserves observation kind and dtype. Policy actions have rank L.
     /// Models own input conversions and must share a device. Critic outputs must match reward dtype; tensor kinds must agree at compile time.
     #[builder]
-    pub fn new<N, const O: usize, const H: usize, const L: usize>(
+    pub fn new<N, const L: usize>(
         action_space: AS,
         observation_space: OS,
         network_info: N,
@@ -586,19 +585,18 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
         logger: Option<&'a mut dyn PPOLogger<I>>,
     ) -> Result<Self, PPOConfigurationError>
     where
-        N: PPONetwork<O, H, L, ModelGroup = G>,
+        N: PPONetwork<OS::Batch, L, ModelGroup = G>,
         G: PPOModelTypes<Network = N, Observation = OS::Batch, Action = Tensor<L>>,
-        OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+        OS: ObservationSpace,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, N::InputKind>: ObservationBatch,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
         const {
             assert!(
-                O >= 2 && A >= 2,
-                "observation and environment-action ranks require batch and item axes"
+                A >= 2,
+                "environment-action rank requires batch and item axes"
             );
         }
         if batch_size == 0 {
@@ -658,22 +656,13 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
 }
 
 #[bon]
-impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
-    PPOAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize>
+    PPOAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L>,
-    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -856,22 +845,18 @@ where
         Ok(rollout_explained_variance)
     }
 
-    /// Maps rank-O observations `[batch, ...observation_shape]` to rank-H model inputs, preserving the batch axis.
-    /// Shared models compute latent features; separate models preserve every axis, dtype, and device because O = H.
-    fn latent_observations(
-        &self,
-        observations: OS::Batch,
-    ) -> Result<Tensor<H, N::LatentKind>, N::Error> {
+    /// Maps observation batches `OS::Batch` to `N::Latent` model inputs, preserving the batch axis.
+    /// Shared models compute latent features; separate models pass observations through with `N::Latent = OS::Batch`.
+    fn latent_observations(&self, observations: OS::Batch) -> Result<N::Latent, N::Error> {
         self.network_info.forward_observations(observations)
     }
 
-    /// Forwards latent or raw `observations` shaped `[batch, ...model_input_shape]` of rank H and
-    /// returns critic values shaped `[batch, 1]`.
-    /// Accepts the policy's input kind and rejects outputs that differ from the environment reward dtype; all tensors share a device.
+    /// Forwards `N::Latent` model inputs and returns critic values shaped `[batch, 1]`.
+    /// Rejects outputs that differ from the environment reward dtype; all tensors share a device.
     fn critic_network_forward(
         &self,
         network: &N,
-        observations: &Tensor<H, N::LatentKind>,
+        observations: &N::Latent,
         reward_dtype: DType,
     ) -> Result<Tensor<2>, PPOError<N::Error, GE, AS::Error>> {
         let values = network
@@ -953,7 +938,7 @@ where
     /// Inputs share the model's Float dtype and device; evaluation retains parameter gradients.
     fn actor_network_log_prob_and_entropy(
         &mut self,
-        observations: &Tensor<H, N::LatentKind>,
+        observations: &N::Latent,
         actions: &Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), N::Error> {
         self.network_info
@@ -1134,7 +1119,7 @@ where
     fn collection_action(
         &self,
         validation: &N,
-        latent_observations: &Tensor<H, N::LatentKind>,
+        latent_observations: &N::Latent,
         policy_actions: Tensor<L>,
         environment_actions: AS::Batch,
     ) -> Result<PPOCollectionAction<AS, L>, PPOError<N::Error, GE, AS::Error>> {
@@ -1439,34 +1424,13 @@ where
     }
 }
 
-impl<
-    'a,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    const O: usize,
-    const H: usize,
-    const L: usize,
-    const A: usize,
-    const BL: usize,
-> Agent<I, A>
-    for PPOAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, N::InputKind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize, const BL: usize> Agent<I, A>
+    for PPOAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L>,
-    OS: ObservationSpace<Batch = Tensor<O, N::InputKind>>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A> + Clone,
     <AS as ActionSpace<A>>::Error: std::fmt::Debug,
-    Tensor<O, N::InputKind>: ObservationBatch,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
     GE: std::fmt::Debug,
 {
