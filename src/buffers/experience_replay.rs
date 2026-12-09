@@ -193,6 +193,7 @@ pub(crate) struct AlignedObservationReplay<B: ObservationBatch> {
     inserted: usize,
 }
 
+#[cfg(test)]
 impl<const R: usize, K: Autodiff> AlignedObservationReplay<Tensor<R, K>>
 where
     Tensor<R, K>: ObservationBatch,

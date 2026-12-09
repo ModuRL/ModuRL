@@ -114,7 +114,7 @@ fn numbers<const D: usize>(tensor: Tensor<D>) -> Vec<f64> {
 }
 
 /// Creates a detached optimization batch with observations/actions `[2, 1]`, Float statistics `[2, 1]`, and one terminated item.
-fn categorical_batch(device: &Device, dtype: DType) -> SACOptimizationBatch<2, 2, Float, Int> {
+fn categorical_batch(device: &Device, dtype: DType) -> SACOptimizationBatch<Tensor<2>, 2, Int> {
     SACOptimizationBatch {
         observations: Tensor::ones([2, 1], (device, dtype)),
         next_observations: Tensor::full([2, 1], 2.0, (device, dtype)),
@@ -320,7 +320,7 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.2; 2]
@@ -328,7 +328,7 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .target_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .target_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.0; 2]
@@ -339,7 +339,7 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.2; 2]
@@ -467,7 +467,7 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
     let before = numbers(agent.policy.module().weight.val());
     let q_before = numbers(
         agent.critics[0]
-            .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+            .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
             .unwrap(),
     );
     let update = agent
@@ -478,7 +478,7 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         q_before
@@ -486,7 +486,7 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .target_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .target_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         q_before
@@ -645,7 +645,7 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
     let before = numbers(agent.policy.module().weight.val());
     let critic_before = numbers(
         agent.critics[0]
-            .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+            .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
             .unwrap(),
     );
     let targets = agent.compute_bellman_targets(&batch).unwrap();
@@ -658,7 +658,7 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
     assert_eq!(
         numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         critic_before
@@ -1071,4 +1071,176 @@ fn integer_and_boolean_observations_reach_user_models_without_casting() {
             .dims(),
         [2, 1]
     );
+}
+
+#[test]
+fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    type MixedObs = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
+    type MixedItem = (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>);
+
+    struct IntSpace<const R: usize> {
+        shape: Vec<usize>,
+    }
+
+    impl<const R: usize> ObservationSpace for IntSpace<R>
+    where
+        Tensor<R, Int>: crate::observation_batch::ObservationBatch,
+    {
+        type Batch = Tensor<R, Int>;
+
+        fn contains(&self, values: &Self::Batch) -> bool {
+            values.dims()[1..] == self.shape[..]
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(self.shape.clone())
+        }
+    }
+
+    type MixedSpace = (IntSpace<4>, IntSpace<2>, BoxSpace<2>);
+
+    struct MixedDiscreteGym {
+        device: Device,
+        step_count: usize,
+    }
+
+    impl MixedDiscreteGym {
+        fn obs(&self) -> MixedItem {
+            let value = (self.step_count as i32) + 1;
+            (
+                Tensor::full([1, 2, 2], value, (&self.device, DType::U8)),
+                Tensor::from_data([3i64], (&self.device, DType::I64)),
+                Tensor::from_data([0.5f32, -0.25], (&self.device, DType::F32)),
+            )
+        }
+    }
+
+    impl Gym for MixedDiscreteGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = MixedSpace;
+
+        /// Accepts discrete action `[1]` and returns a mixed-dtype tuple observation.
+        fn step(&mut self, action: Tensor<1, Int>) -> Result<StepInfo<(), MixedItem>, Self::Error> {
+            let chosen = action
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .unwrap()[0];
+            assert_eq!(chosen, 1, "masked SAC must only pick legal action 1");
+            self.step_count += 1;
+            let terminated = self.step_count.is_multiple_of(3);
+            Ok(StepInfo {
+                observation: self.obs(),
+                reward: 1.0,
+                terminated,
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn reset(&mut self) -> Result<ResetInfo<(), MixedItem>, Self::Error> {
+            self.step_count = 0;
+            Ok(ResetInfo {
+                observation: self.obs(),
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Discrete {
+            Discrete::new(3).unwrap()
+        }
+
+        fn observation_space(&self) -> MixedSpace {
+            (
+                IntSpace {
+                    shape: vec![1, 2, 2],
+                },
+                IntSpace { shape: vec![1] },
+                BoxSpace::new_unbounded([1, 2], &self.device),
+            )
+        }
+    }
+
+    impl crate::gym::LegalActionsGym for MixedDiscreteGym {
+        fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
+            Ok(vec![1])
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct MixedTupleHead {
+        weight: Param<Tensor<2>>,
+    }
+
+    impl Forward<MixedObs> for MixedTupleHead {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        fn forward(&self, input: MixedObs) -> Result<Tensor<2>, Self::Error> {
+            let (image, lives, velocity) = input;
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch = velocity.dims()[0];
+            let features = Tensor::cat(
+                vec![
+                    image.float().reshape([batch, 4]),
+                    lives.float().reshape([batch, 1]),
+                    velocity,
+                ],
+                1,
+            );
+            Ok(features.matmul(self.weight.val()))
+        }
+    }
+
+    let mut env = VectorizedGymWrapper::new(vec![
+        crate::wrappers::LegalActionMaskGym::new(MixedDiscreteGym {
+            device: device.clone(),
+            step_count: 0,
+        }),
+        crate::wrappers::LegalActionMaskGym::new(MixedDiscreteGym {
+            device: device.clone(),
+            step_count: 0,
+        }),
+    ])
+    .unwrap();
+
+    let policy = ProbabilisticPolicyModel::new(
+        crate::models::MaskedLogits::new(MixedTupleHead {
+            weight: Param::from_tensor(Tensor::zeros([7, 3], &device)),
+        }),
+        CategoricalDistribution,
+    );
+    let critic = ActionValueCritic::builder()
+        .online_network(DiscreteVectorHeadCritic::new(
+            crate::models::MaskedLogits::new(MixedTupleHead {
+                weight: Param::from_tensor(Tensor::ones([7, 3], &device)),
+            }),
+        ))
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+
+    let mut agent = SACAgent::builder()
+        .policy(policy)
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critics(vec![critic])
+        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+        .action_space(env.action_space())
+        .observation_space(env.observation_space())
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(0)
+        .training_horizon(8)
+        .build()
+        .unwrap();
+
+    agent.learn(&mut env, 8).unwrap();
+    assert!(agent.optimization_steps > 0);
 }

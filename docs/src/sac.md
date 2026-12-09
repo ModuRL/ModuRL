@@ -131,11 +131,11 @@ at the current schedule progress and leaves its target unchanged.
 `polyak_update(tau)` blends each floating-point target parameter with its matching online parameter.
 Both target-evaluation methods detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
 
-`ActionValueCriticNetwork<O, A, C>` describes native observation and action kinds.
-Ranks O and A include batch and event axes; rank C adds a candidate axis to rank A.
-The methods retain borrowed tensor inputs. For a scalar critic, use `online_replay_values::<2, 2, 3>(&observations, &actions)` for rank-2 batches.
+`ActionValueCriticNetwork<O, A, C>` describes native `O: ObservationBatch` inputs and rank-`A` action kinds.
+Rank `A` includes batch and event axes; rank `C` adds a candidate axis to rank `A`.
+The methods retain borrowed observation and tensor inputs. For a scalar critic, use `online_replay_values::<Tensor<2>, 2, 3>(&observations, &actions)` for rank-2 batches.
 
-`DiscreteVectorHeadCritic` accepts native observation kinds and a Float model output `[batch_size, action_count]`.
+`DiscreteVectorHeadCritic` accepts any `ObservationBatch` (tensors of any kind/rank, tuples, or `LegalActionMaskedObservation`) and a Float model output `[batch_size, action_count]`.
 It requires Int replay actions `[batch_size, 1]` or Int candidates `[batch_size, candidate_count, 1]`.
 The adapter checks index bounds before gathering values, reading one Boolean result to the host.
 The model must perform any required observation conversion explicitly.

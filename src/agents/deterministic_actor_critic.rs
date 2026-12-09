@@ -19,15 +19,13 @@ use crate::{
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
     spaces::{ActionMap, ObservationSpace, Shape},
     tensor_operations::transfer_bool_tensor,
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
 use bon::bon;
 use burn::{
     module::Module,
     optim::{GradientsParams, ModuleOptimizer},
-    tensor::{
-        DType, Device, Distribution, Float, Tensor, TensorData, TensorReadError, kind::Autodiff,
-    },
+    tensor::{DType, Device, Distribution, Float, Tensor, TensorData, TensorReadError},
 };
 use std::{fmt::Debug, marker::PhantomData, sync::Arc};
 
@@ -391,9 +389,9 @@ impl DeterministicActorCriticConfigurationValidator {
     }
 }
 
-struct CollectedTransitions<'a, const O: usize, const A: usize, K: Autodiff> {
-    observations: &'a Tensor<O, K>,
-    next_observations: &'a Tensor<O, K>,
+struct CollectedTransitions<'a, O: ObservationBatch, const A: usize> {
+    observations: &'a O,
+    next_observations: &'a O,
     actions: &'a Tensor<A>,
     rewards: &'a Tensor<2>,
     terminated: &'a [bool],
@@ -413,10 +411,10 @@ struct ActorUpdate<const A: usize> {
     learning_rate: f64,
 }
 
-/// Owns deterministic actor and critic models for native rank-O observation batches and Float rank-A action batches.
-/// Scalar observations/actions use [batch_size, 1]. Critic candidates add one axis after batch, with C = A + 1.
-/// Models own observation preprocessing. Replay preserves observation dtype and transfers detached samples to the optimization device.
-/// Groups owned models and native execution tensors without adding runtime storage or execution methods.
+/// Owns deterministic actor and critic models for native observation batches and Float rank-A action batches.
+/// Scalar actions use [batch_size, 1]. Critic candidates add one axis after batch, with C = A + 1.
+/// Models own observation preprocessing. Replay preserves observation structure and dtypes and transfers detached samples to the optimization device.
+/// Groups owned models and native execution types without adding runtime storage or execution methods.
 pub trait DeterministicActorCriticModelTypes {
     type Actor: Module;
     type Critic: Module;
@@ -432,31 +430,27 @@ pub struct DeterministicActorCriticModelGroup<M, N, O = Tensor<2>, A = Tensor<2>
     tensors: PhantomData<(O, A, C)>,
 }
 
-impl<M: Module, N: Module, K: Autodiff, const O: usize, const A: usize, const C: usize>
+impl<M: Module, N: Module, O: ObservationBatch, const A: usize, const C: usize>
     DeterministicActorCriticModelTypes
-    for DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>
-where
-    Tensor<O, K>: ObservationBatch,
+    for DeterministicActorCriticModelGroup<M, N, O, Tensor<A>, Tensor<C>>
 {
     type Actor = M;
     type Critic = N;
-    type Observation = Tensor<O, K>;
+    type Observation = O;
     type Action = Tensor<A>;
     type Candidates = Tensor<C>;
-    type Replay = DeterministicReplay<O, A, K>;
+    type Replay = DeterministicReplay<O, A>;
 }
 
-/// Infers the model group from the concrete actor, critic, and native tensor types supplied to the builder.
+/// Infers the model group from the concrete actor, critic, and native execution types supplied to the builder.
 pub trait DeterministicActorCriticModelFor<N: Module, O, A, C>: Module {
     type ModelGroup: DeterministicActorCriticModelTypes<Actor = Self, Critic = N>;
 }
 
-impl<M: Module, N: Module, K: Autodiff, const O: usize, const A: usize, const C: usize>
-    DeterministicActorCriticModelFor<N, Tensor<O, K>, Tensor<A>, Tensor<C>> for M
-where
-    Tensor<O, K>: ObservationBatch,
+impl<M: Module, N: Module, O: ObservationBatch, const A: usize, const C: usize>
+    DeterministicActorCriticModelFor<N, O, Tensor<A>, Tensor<C>> for M
 {
-    type ModelGroup = DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>;
+    type ModelGroup = DeterministicActorCriticModelGroup<M, N, O, Tensor<A>, Tensor<C>>;
 }
 
 /// Stores owned models and replay through their associated types; spaces and action rank remain explicit.
@@ -480,7 +474,6 @@ pub(crate) struct DeterministicActorCriticAgent<
     replay_capacity: usize,
     batch_size: usize,
     environment_count: Option<usize>,
-    observation_dtype: Option<DType>,
     gamma: f64,
     tau: f64,
     exploration_noise: f64,
@@ -498,13 +491,13 @@ pub(crate) struct DeterministicActorCriticAgent<
 impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
     DeterministicActorCriticAgent<G, OS, AS, S, GE, A>
 {
-    /// Builds native observations [batch_size, ...observation_shape] into Float policy and environment actions of rank A.
+    /// Builds native observations into Float policy and environment actions of rank A.
     /// Policy outputs must match action_space.policy_shape(); environment actions match action_space.shape().
-    /// Parameters must use the optimization device. Actions, rewards, and Q values use dtype; observations retain their native dtype.
-    /// Clones a detached target actor and allocates replay from the first collected batch's observation dtype.
+    /// Parameters must use the optimization device. Actions, rewards, and Q values use dtype; observations retain their native structure and dtypes.
+    /// Clones a detached target actor and allocates replay from the first collected batch's observation structure and dtypes.
     /// Returns typed errors for invalid configuration, space shapes, or parameter devices.
     #[builder]
-    pub(crate) fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const O: usize, const C: usize>(
+    pub(crate) fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const C: usize>(
         online_actor: M,
         #[builder(into)] actor_optimizer: ModuleOptimizer,
         actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
@@ -524,28 +517,20 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
         #[builder(default = DType::F32)] dtype: DType,
     ) -> Result<Self, DeterministicActorCriticConfigurationError>
     where
-        OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
-        N::ObservationKind: Autodiff,
-        Tensor<O, N::ObservationKind>: ObservationBatch,
+        OS: ObservationSpace,
         AS: ActionMap<A, A, Kind = Float, Error = SE>,
         Tensor<A>: NextRank<Next = Tensor<C>>,
-        M: Module + Forward<Tensor<O, N::ObservationKind>, Output = Tensor<A>, Error = AE>,
-        N: ActionValueCriticNetwork<O, A, C, ActionKind = Float, Error = CE>,
+        M: Module + Forward<OS::Batch, Output = Tensor<A>, Error = AE>,
+        N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = Float, Error = CE>,
         S: DeterministicActorCriticStrategy,
         GE: Debug,
-        M: DeterministicActorCriticModelFor<
-                N,
-                Tensor<O, N::ObservationKind>,
-                Tensor<A>,
-                Tensor<C>,
-                ModelGroup = G,
-            >,
+        M: DeterministicActorCriticModelFor<N, OS::Batch, Tensor<A>, Tensor<C>, ModelGroup = G>,
         G: DeterministicActorCriticModelTypes<Actor = M, Critic = N>,
     {
         const {
             assert!(
-                O >= 2 && A >= 2 && C == A + 1,
-                "observations and actions require batch and item axes; candidates add one action axis"
+                A >= 2 && C == A + 1,
+                "actions require batch and item axes; candidates add one action axis"
             );
         }
         DeterministicActorCriticConfigurationValidator::validate_configuration()
@@ -564,7 +549,7 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
             .update_frequency(update_frequency)
             .maybe_training_horizon(training_horizon)
             .call()?;
-        space_storage_shape::<O>("observation", observation_space.shape(), replay_capacity)?;
+        validate_observation_shape(&observation_space.shape())?;
         space_storage_shape::<A>("action", action_space.shape(), replay_capacity)?;
         space_storage_shape::<A>(
             "policy action",
@@ -595,7 +580,6 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
             replay_capacity,
             batch_size,
             environment_count: None,
-            observation_dtype: None,
             gamma,
             tau,
             exploration_noise,
@@ -615,28 +599,9 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
     }
 }
 
-impl<
-    M,
-    N,
-    OS,
-    AS,
-    S,
-    GE,
-    AE: Debug,
-    CE: Debug,
-    SE: Debug,
-    const O: usize,
-    const A: usize,
-    const C: usize,
->
+impl<M, N, OS, AS, S, GE, AE: Debug, CE: Debug, SE: Debug, const A: usize, const C: usize>
     DeterministicActorCriticAgent<
-        DeterministicActorCriticModelGroup<
-            M,
-            N,
-            Tensor<O, N::ObservationKind>,
-            Tensor<A>,
-            Tensor<C>,
-        >,
+        DeterministicActorCriticModelGroup<M, N, OS::Batch, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         S,
@@ -644,13 +609,11 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
-    Tensor<O, N::ObservationKind>: ObservationBatch,
+    OS: ObservationSpace,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    M: Module + Forward<Tensor<O, N::ObservationKind>, Output = Tensor<A>, Error = AE>,
-    N::ObservationKind: Autodiff,
-    N: ActionValueCriticNetwork<O, A, C, ActionKind = Float, Error = CE>,
+    M: Module + Forward<OS::Batch, Output = Tensor<A>, Error = AE>,
+    N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = Float, Error = CE>,
     S: DeterministicActorCriticStrategy,
     GE: Debug,
 {
@@ -662,33 +625,38 @@ where
         &self.observation_space
     }
 
-    /// Checks native observations [batch_size, ...observation_shape] without casting or repairing axes.
-    /// Requires a nonempty batch and the established replay dtype once replay storage exists.
+    /// Checks native observations without casting or repairing axes.
+    /// Requires a nonempty batch matching the observation space shape tree.
     fn validate_observations(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
-        let count = observations.dims()[0];
+        let count = observations.batch_size();
         if count == 0 {
             return Err(DeterministicActorCriticError::EmptyBatch);
         }
-        let expected =
-            space_storage_shape::<O>("observation", self.observation_space.shape(), count)?;
-        if observations.dims() != expected {
-            return Err(DeterministicActorCriticError::Shape {
+        let expected_shape = self.observation_space.shape();
+        let actual_shape = observations.item_shape();
+        if actual_shape != expected_shape {
+            if let (Some(expected_leaf), Some(actual_leaf)) =
+                (expected_shape.as_leaf(), actual_shape.as_leaf())
+            {
+                let mut expected = vec![count];
+                expected.extend(expected_leaf);
+                let mut actual = vec![count];
+                actual.extend(actual_leaf);
+                return Err(DeterministicActorCriticError::Shape {
+                    field: "observations",
+                    expected,
+                    actual,
+                });
+            }
+            return Err(ReplayStorageError::ShapeTreeMismatch {
                 field: "observations",
-                expected: expected.to_vec(),
-                actual: observations.dims().to_vec(),
-            });
-        }
-        if let Some(expected) = self.observation_dtype
-            && observations.dtype() != expected
-        {
-            return Err(DeterministicActorCriticError::DType {
-                field: "observations",
-                expected,
-                actual: observations.dtype(),
-            });
+                expected: expected_shape,
+                actual: actual_shape,
+            }
+            .into());
         }
         Ok(())
     }
@@ -742,11 +710,11 @@ where
         Ok(actions)
     }
 
-    /// Maps native observations [batch_size, ...observation_shape] to deterministic Float actions [batch_size, ...action_shape].
+    /// Maps native observations to deterministic Float actions [batch_size, ...action_shape].
     /// Transfers observations to the optimization device without casting; preserves actor gradients through the action map.
     pub(crate) fn act_deterministic(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.validate_observations(observations)?;
         let latent = self
@@ -757,14 +725,14 @@ where
                     .to_device(&self.replay_storage_config.optimization_device()),
             )
             .map_err(DeterministicActorCriticError::ActorError)?;
-        self.decode_actions(latent, observations.dims()[0])
+        self.decode_actions(latent, observations.batch_size())
     }
 
-    /// Maps native observations [batch_size, ...observation_shape] to exploration-noised Float actions [batch_size, ...action_shape].
+    /// Maps native observations to exploration-noised Float actions [batch_size, ...action_shape].
     /// Adds Gaussian noise to policy outputs before action-space clipping; preserves dtype, device, and actor gradients.
     pub(crate) fn act(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.validate_observations(observations)?;
         let latent = self
@@ -777,18 +745,18 @@ where
             .map_err(DeterministicActorCriticError::ActorError)?;
         self.decode_actions(
             add_gaussian_noise(&latent, self.exploration_noise, None),
-            observations.dims()[0],
+            observations.batch_size(),
         )
     }
 
     /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise noisy policy actions.
     pub(crate) fn training_actions(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let actions = if self.schedule_progress.elapsed_steps() < self.training_start {
             self.validate_observations(observations)?;
-            self.random_actions(observations.dims()[0])?
+            self.random_actions(observations.batch_size())?
         } else {
             self.act(observations)?
         };
@@ -810,14 +778,12 @@ where
         Ok(actions)
     }
 
-    /// Samples detached observations [batch_size, ...observation_shape], actions [batch_size, ...action_shape], and scalars [batch_size, 1].
-    /// Preserves native observation dtype and transfers every field to the optimization device.
+    /// Samples detached observations, actions [batch_size, ...action_shape], and scalars [batch_size, 1].
+    /// Preserves native observation structure and dtypes and transfers every field to the optimization device.
     fn sample_batch(
         &self,
-    ) -> Result<
-        DeterministicBatch<O, A, N::ObservationKind>,
-        DeterministicActorCriticError<AE, GE, SE, CE>,
-    > {
+    ) -> Result<DeterministicBatch<OS::Batch, A>, DeterministicActorCriticError<AE, GE, SE, CE>>
+    {
         let replay = self
             .replay
             .as_ref()
@@ -837,7 +803,7 @@ where
     /// Smooths target policy actions before clipping. Truncation alone retains bootstrapping; all Float statistics use compute dtype.
     fn bellman_targets(
         &self,
-        batch: &DeterministicBatch<O, A, N::ObservationKind>,
+        batch: &DeterministicBatch<OS::Batch, A>,
     ) -> Result<Tensor<2>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = batch.rewards.dims()[0];
         let latent = self
@@ -860,7 +826,7 @@ where
             .iter()
             .map(|critic| {
                 critic
-                    .target_replay_values::<O, A, C>(&batch.next_observations, &actions)
+                    .target_replay_values::<OS::Batch, A, C>(&batch.next_observations, &actions)
                     .map_err(DeterministicActorCriticError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -891,14 +857,14 @@ where
     /// Uses full mean squared error and returns detached losses [1] and predictions [batch_size, 1].
     fn optimize_critics(
         &mut self,
-        batch: &DeterministicBatch<O, A, N::ObservationKind>,
+        batch: &DeterministicBatch<OS::Batch, A>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<CriticUpdate, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let mut predictions = Vec::with_capacity(self.critics.len());
         for critic in &self.critics {
             let predicted = critic
-                .online_replay_values::<O, A, C>(&batch.observations, &batch.actions)
+                .online_replay_values::<OS::Batch, A, C>(&batch.observations, &batch.actions)
                 .map_err(DeterministicActorCriticError::CriticError)?;
             self.validate_float_tensor("critic values", &predicted, targets.dims())?;
             predictions.push(predicted);
@@ -925,18 +891,18 @@ where
             skip_all
         )
     )]
-    /// Optimizes the actor from native observations [batch_size, ...observation_shape].
+    /// Optimizes the actor from native observations.
     /// Adds one candidate axis to Float actions, then removes it from critic values [batch_size, 1, 1].
     /// Keeps action gradients and excludes critic-parameter gradients. Returns detached loss [1], values [batch_size, 1], and actions of rank A.
     fn optimize_actor(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         progress: &ScheduleProgress,
     ) -> Result<ActorUpdate<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let learning_rate =
             checked_learning_rate(progress.parameter(self.actor_learning_rate_schedule.as_ref()))
                 .ok_or(DeterministicActorCriticConfigurationError::InvalidActorLearningRate)?;
-        let count = observations.dims()[0];
+        let count = observations.batch_size();
         let latent = self
             .online_actor
             .forward(observations.clone())
@@ -946,7 +912,7 @@ where
         let mut values = Vec::with_capacity(self.critics.len());
         for critic in &self.critics {
             let value = critic
-                .online_actor_values::<O, A, C>(observations, &candidates)
+                .online_actor_values::<OS::Batch, A, C>(observations, &candidates)
                 .map_err(DeterministicActorCriticError::CriticError)?;
             self.validate_float_tensor("actor critic values", &value, [count, 1, 1])?;
             values.push(value.squeeze_dim::<2>(1));
@@ -1043,12 +1009,12 @@ where
         Ok(())
     }
 
-    /// Stores native observations [num_envs, ...observation_shape], Float actions [num_envs, ...action_shape], and rewards [num_envs, 1].
-    /// Preserves the first observation dtype, requires rewards to match the compute dtype, and detaches experience.
+    /// Stores native observations, Float actions [num_envs, ...action_shape], and rewards [num_envs, 1].
+    /// Preserves observation structure and dtypes, requires rewards to match the compute dtype, and detaches experience.
     /// Keeps termination distinct from truncation and reads rewards to the host for episode summaries.
     fn store_transitions(
         &mut self,
-        transitions: CollectedTransitions<'_, O, A, N::ObservationKind>,
+        transitions: CollectedTransitions<'_, OS::Batch, A>,
         episodes: &mut EpisodeTracker,
     ) -> Result<
         Vec<DeterministicActorCriticEpisodeLogEntry>,
@@ -1062,22 +1028,18 @@ where
             .try_to_vec::<f32>()
             .map_err(TensorReadError::from)?;
         if self.replay.is_none() {
-            let storage = DeterministicReplayStorage::builder()
-                .observation_shape(space_storage_shape::<O>(
-                    "observation",
-                    self.observation_space.shape(),
-                    self.replay_capacity,
-                )?)
-                .action_shape(space_storage_shape::<A>(
+            let storage = DeterministicReplayStorage::new(
+                transitions.observations,
+                self.observation_space.shape(),
+                space_storage_shape::<A>(
                     "action",
                     self.action_space.shape(),
                     self.replay_capacity,
-                )?)
-                .observation_dtype(transitions.observations.dtype())
-                .environment_count(count)
-                .dtype(self.dtype)
-                .device(self.replay_storage_config.storage_device())
-                .build()?;
+                )?,
+                count,
+                self.dtype,
+                self.replay_storage_config.storage_device(),
+            )?;
             self.replay = Some(DeterministicReplay::new(storage, self.batch_size));
         }
         let replay = self
@@ -1098,7 +1060,6 @@ where
                 &self.replay_storage_config.storage_device(),
             ),
         })?;
-        self.observation_dtype = Some(transitions.observations.dtype());
         let mut completed = Vec::new();
         for (index, reward) in reward_values.into_iter().enumerate() {
             if let Some(entry) = episodes.record(
@@ -1115,24 +1076,20 @@ where
     }
 
     /// Checks observation, action, and step shapes before collection.
-    fn validate_timestep<I, const U: usize>(
+    fn validate_timestep<I>(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: &Tensor<A>,
-        step: &MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
-    ) -> Result<usize, DeterministicActorCriticError<AE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
+        step: &MultiGymStepInfo<I, OS::Batch>,
+    ) -> Result<usize, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = step.terminated.len();
         for (field, actual) in [
-            ("observations", observations.dims()[0]),
+            ("observations", observations.batch_size()),
             ("actions", actions.dims()[0]),
             ("truncation flags", step.truncated.len()),
             ("terminal observations", step.terminal_observations.len()),
             ("environment infos", step.infos.len()),
-            ("environment observations", step.observations.dims()[0]),
+            ("environment observations", step.observations.batch_size()),
             ("environment rewards", step.rewards.dims()[0]),
         ] {
             if actual != count {
@@ -1153,39 +1110,6 @@ where
                 expected: expected_rewards.to_vec(),
                 actual: step.rewards.dims().to_vec(),
             });
-        }
-        if step.observations.dtype() != observations.dtype() {
-            return Err(DeterministicActorCriticError::DType {
-                field: "environment observations",
-                expected: observations.dtype(),
-                actual: step.observations.dtype(),
-            });
-        }
-        for terminal in step.terminal_observations.iter().flatten() {
-            let expected_tree = self.observation_space.shape();
-            let expected = expected_tree
-                .as_leaf()
-                .ok_or(DeterministicActorCriticConfigurationError::NonLeafShape)?
-                .to_vec();
-            if terminal.dims().to_vec() != expected {
-                return Err(DeterministicActorCriticError::Shape {
-                    field: "terminal observations",
-                    expected,
-                    actual: terminal.dims().to_vec(),
-                });
-            }
-            if terminal.dtype() != step.observations.dtype() {
-                return Err(DeterministicActorCriticError::DType {
-                    field: "terminal observations",
-                    expected: step.observations.dtype(),
-                    actual: terminal.dtype(),
-                });
-            }
-            if terminal.device() != step.observations.device() {
-                return Err(DeterministicActorCriticError::Device {
-                    field: "terminal observations",
-                });
-            }
         }
         Ok(count)
     }
@@ -1211,23 +1135,41 @@ where
         Ok(())
     }
 
-    /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
-    fn collect_timestep<I, const U: usize>(
+    /// Stores one already-validated transition with action shape `[num_envs, ...action_shape]`.
+    fn collect_timestep<I>(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
         episodes: &mut EpisodeTracker,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
-    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-            + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
+    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
-        let next_observations = step.transition_next_observations()?;
+        let next_observations =
+            step.transition_next_observations()
+                .map_err(|error| match error {
+                    ObservationBatchError::ShapeMismatch {
+                        expected, actual, ..
+                    } => DeterministicActorCriticError::Shape {
+                        field: "terminal observations",
+                        expected,
+                        actual,
+                    },
+                    ObservationBatchError::DTypeMismatch {
+                        expected, actual, ..
+                    } => DeterministicActorCriticError::DType {
+                        field: "terminal observations",
+                        expected,
+                        actual,
+                    },
+                    ObservationBatchError::DeviceMismatch => {
+                        DeterministicActorCriticError::Device {
+                            field: "terminal observations",
+                        }
+                    }
+                    other => DeterministicActorCriticError::ObservationBatchError(other),
+                })?;
         let completed_episodes = self.store_transitions(
             CollectedTransitions {
                 observations,
@@ -1257,8 +1199,8 @@ where
         Ok(())
     }
 
-    /// Trains with native observations [num_envs, ...observation_shape] and Float actions [num_envs, ...action_shape].
-    /// Terminal observations have rank U = O - 1. Preserves terminal targets, update cadence, and schedule progress across calls.
+    /// Trains with native observations and Float actions [num_envs, ...action_shape].
+    /// Preserves terminal targets, update cadence, and schedule progress across calls.
     /// Resets collection on each call; validates replay alignment and metadata before writing experience.
     #[cfg_attr(
         feature = "tracing",
@@ -1269,23 +1211,12 @@ where
             fields(num_timesteps)
         )
     )]
-    pub(crate) fn learn<I, const U: usize>(
+    pub(crate) fn learn<I>(
         &mut self,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         num_timesteps: usize,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
-    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-            + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
-        const {
-            assert!(
-                O == U + 1,
-                "terminal observation rank must omit the batch axis"
-            );
-        }
+    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = env.num_envs();
         self.timestep_episodes = None;
         self.validate_environment_count(count)?;
@@ -1293,11 +1224,11 @@ where
             .reset()
             .map_err(DeterministicActorCriticError::GymError)?;
         self.validate_observations(&observations)?;
-        if observations.dims()[0] != count {
+        if observations.batch_size() != count {
             return Err(DeterministicActorCriticError::Shape {
                 field: "environment observations",
                 expected: vec![count],
-                actual: vec![observations.dims()[0]],
+                actual: vec![observations.batch_size()],
             });
         }
         self.schedule_progress.default_horizon(num_timesteps);
@@ -1319,18 +1250,13 @@ where
     }
 
     /// Processes a caller-collected transition with matching environment batch shapes.
-    pub(crate) fn learn_from_timesteps<I, const U: usize>(
+    pub(crate) fn learn_from_timesteps<I>(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
-    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-            + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
+    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = step.terminated.len();
         self.validate_environment_count(count)?;
         let validated_count = self.validate_timestep(observations, &actions, &step)?;
@@ -1342,6 +1268,38 @@ where
         let result = self.collect_timestep(observations, actions, step, &mut episodes, logger);
         self.timestep_episodes = Some(episodes);
         result
+    }
+}
+
+/// Validates that every leaf in an observation shape tree has nonzero dimensions.
+fn validate_observation_shape(
+    shape: &Shape,
+) -> Result<(), DeterministicActorCriticConfigurationError> {
+    match shape {
+        Shape::Leaf(dims) => {
+            if dims.contains(&0) {
+                Err(
+                    DeterministicActorCriticConfigurationError::ZeroItemDimension {
+                        field: "observation",
+                    },
+                )
+            } else {
+                Ok(())
+            }
+        }
+        Shape::Tuple(children) => {
+            if children.is_empty() {
+                return Err(
+                    DeterministicActorCriticConfigurationError::ZeroItemDimension {
+                        field: "observation",
+                    },
+                );
+            }
+            for child in children {
+                validate_observation_shape(child)?;
+            }
+            Ok(())
+        }
     }
 }
 

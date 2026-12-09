@@ -218,7 +218,6 @@ struct Float64ContinuousCritic {
 }
 
 impl ActionValueCriticNetwork for Float64ContinuousCritic {
-    type ObservationKind = Float;
     type ActionKind = Float;
     type Error = ActionValueCriticError<ModelError>;
 
@@ -228,7 +227,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<2>,
     ) -> Result<Tensor<2>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::replay_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::replay_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 
@@ -238,7 +237,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<3>,
     ) -> Result<Tensor<3>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 
@@ -248,7 +247,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<3>,
     ) -> Result<Tensor<3>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::actor_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::actor_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 }

@@ -8,6 +8,7 @@ use crate::buffers::experience_replay::{
     ReplayStorageError, TensorReplayColumn, replay_index_tensor,
 };
 use crate::observation_batch::ObservationBatch;
+use crate::spaces::Shape;
 use crate::tensor_operations::transfer_bool_tensor;
 
 /// Invalid replay configuration or transition data.
@@ -39,41 +40,34 @@ pub enum DeterministicReplayError {
     },
 }
 
-/// Detached observations [batch_size, ...observation_shape] and Float actions [batch_size, ...action_shape].
+/// Detached observations and Float actions [batch_size, ...action_shape].
 /// Rewards and Bool termination flags have shape [batch_size, 1] on the storage device.
-pub(super) struct DeterministicBatch<const O: usize, const A: usize, K: Autodiff> {
-    pub(super) observations: Tensor<O, K>,
-    pub(super) next_observations: Tensor<O, K>,
+pub(super) struct DeterministicBatch<B: ObservationBatch, const A: usize> {
+    pub(super) observations: B,
+    pub(super) next_observations: B,
     pub(super) actions: Tensor<A>,
     pub(super) rewards: Tensor<2>,
     pub(super) terminated: Tensor<2, Bool>,
 }
 
-/// Native observations [num_envs, ...observation_shape] and Float actions [num_envs, ...action_shape].
+/// Native observations and Float actions [num_envs, ...action_shape].
 /// Rewards and Bool termination flags have shape [num_envs, 1]; truncations have one flag per environment.
-pub(super) struct DeterministicReplayInsert<const O: usize, const A: usize, K: Autodiff> {
-    pub(super) observations: Tensor<O, K>,
-    pub(super) next_observations: Tensor<O, K>,
+pub(super) struct DeterministicReplayInsert<B: ObservationBatch, const A: usize> {
+    pub(super) observations: B,
+    pub(super) next_observations: B,
     pub(super) actions: Tensor<A>,
     pub(super) rewards: Tensor<2>,
     pub(super) terminated: Tensor<2, Bool>,
     pub(super) truncated: Tensor<2, Bool>,
 }
 
-/// Owns aligned replay for native rank-O observations, Float rank-A actions, and scalar rewards and Bool flags.
-pub struct DeterministicReplay<const O: usize, const A: usize, K: Autodiff>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    buffer:
-        ExperienceReplay<DeterministicReplayInsert<O, A, K>, DeterministicReplayStorage<O, A, K>>,
+/// Owns aligned replay for native observations, Float rank-A actions, and scalar rewards and Bool flags.
+pub struct DeterministicReplay<B: ObservationBatch, const A: usize> {
+    buffer: ExperienceReplay<DeterministicReplayInsert<B, A>, DeterministicReplayStorage<B, A>>,
 }
 
-impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplay<O, A, K>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    pub(super) fn new(storage: DeterministicReplayStorage<O, A, K>, batch_size: usize) -> Self {
+impl<B: ObservationBatch, const A: usize> DeterministicReplay<B, A> {
+    pub(super) fn new(storage: DeterministicReplayStorage<B, A>, batch_size: usize) -> Self {
         Self {
             buffer: ExperienceReplay::with_storage(storage, batch_size),
         }
@@ -94,23 +88,23 @@ where
         self.buffer.storage_mut().validate_environment_count(count)
     }
 
-    /// Inserts native observations [num_envs, ...observation_shape], Float actions [num_envs, ...action_shape], and scalars [num_envs, 1].
+    /// Inserts native observations, Float actions [num_envs, ...action_shape], and scalars [num_envs, 1].
     /// The storage implementation validates fields, transfers them to the storage device, and removes gradients.
     pub(super) fn insert(
         &mut self,
-        transitions: DeterministicReplayInsert<O, A, K>,
+        transitions: DeterministicReplayInsert<B, A>,
     ) -> Result<(), DeterministicReplayError> {
         self.buffer.add(transitions).map_err(replay_error)
     }
 
-    /// Samples detached native observations [batch_size, ...observation_shape], Float actions [batch_size, ...action_shape], and scalars [batch_size, 1].
+    /// Samples detached native observations, Float actions [batch_size, ...action_shape], and scalars [batch_size, 1].
     /// Uses the shared replay sampler and preserves the configured storage dtypes and device.
-    pub(super) fn sample(&self) -> Result<DeterministicBatch<O, A, K>, DeterministicReplayError> {
+    pub(super) fn sample(&self) -> Result<DeterministicBatch<B, A>, DeterministicReplayError> {
         self.buffer.sample().map_err(replay_error)
     }
 
     #[cfg(test)]
-    pub(super) fn storage_mut(&mut self) -> &mut DeterministicReplayStorage<O, A, K> {
+    pub(super) fn storage_mut(&mut self) -> &mut DeterministicReplayStorage<B, A> {
         self.buffer.storage_mut()
     }
 }
@@ -126,60 +120,61 @@ fn replay_error(
     }
 }
 
-pub(super) struct DeterministicReplayStorage<const O: usize, const A: usize, K: Autodiff>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    observations: AlignedObservationReplay<Tensor<O, K>>,
+fn shape_has_zero_axis(shape: &Shape) -> bool {
+    match shape {
+        Shape::Leaf(dims) => dims.contains(&0),
+        Shape::Tuple(children) => children.is_empty() || children.iter().any(shape_has_zero_axis),
+    }
+}
+
+pub(super) struct DeterministicReplayStorage<B: ObservationBatch, const A: usize> {
+    observations: AlignedObservationReplay<B>,
     actions: TensorReplayColumn<A>,
     rewards: TensorReplayColumn<2>,
     terminated: TensorReplayColumn<2, Bool>,
     environment_count: usize,
 }
 
-#[bon::bon]
-impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplayStorage<O, A, K>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    /// Allocates observations [capacity, ...observation_shape], Float actions [capacity, ...action_shape], and scalars [capacity, 1].
-    /// Ranks O and A include capacity and require at least one item axis.
-    /// Preserves observation dtype; actions use dtype and rewards must match it. All storage is detached on device.
-    /// Returns an error for invalid dtypes, zero item dimensions, mismatched capacities, or invalid environment alignment.
-    #[builder]
+impl<B: ObservationBatch, const A: usize> DeterministicReplayStorage<B, A> {
+    /// Allocates observations matching `sample_observation`, Float actions [capacity, ...action_shape], and scalars [capacity, 1].
+    /// Rank A includes capacity and requires at least one item axis.
+    /// Preserves observation structure and dtypes; actions use dtype and rewards must match it. All storage is detached on device.
+    /// Returns an error for invalid dtypes, zero item dimensions, mismatched observation shape, or invalid environment alignment.
     pub(super) fn new(
-        observation_shape: [usize; O],
+        sample_observation: &B,
+        expected_observation_shape: Shape,
         action_shape: [usize; A],
-        observation_dtype: DType,
         environment_count: usize,
         dtype: DType,
         device: Device,
     ) -> Result<Self, DeterministicReplayError> {
         const {
-            assert!(O >= 2 && A >= 2, "replay needs capacity and item axes");
+            assert!(A >= 2, "replay needs capacity and item axes");
         }
-        validate_dtype::<K>("observations", observation_dtype)?;
         validate_dtype::<Float>("actions and rewards", dtype)?;
-        for (field, shape) in [
-            ("observations", observation_shape.as_slice()),
-            ("actions", action_shape.as_slice()),
-        ] {
-            if shape[1..].contains(&0) {
-                return Err(DeterministicReplayError::ZeroItemDimension { field });
-            }
-        }
-        let capacity = observation_shape[0];
-        if action_shape[0] != capacity {
-            return Err(DeterministicReplayError::Shape {
-                field: "action storage",
-                expected: vec![capacity],
-                actual: vec![action_shape[0]],
+        if shape_has_zero_axis(&expected_observation_shape) {
+            return Err(DeterministicReplayError::ZeroItemDimension {
+                field: "observations",
             });
         }
-        let observations = AlignedObservationReplay::new(
-            observation_shape,
+        if action_shape[1..].contains(&0) {
+            return Err(DeterministicReplayError::ZeroItemDimension { field: "actions" });
+        }
+        let actual_observation_shape = sample_observation.item_shape();
+        if actual_observation_shape != expected_observation_shape {
+            return Err(ReplayStorageError::ShapeTreeMismatch {
+                field: "observations",
+                expected: expected_observation_shape,
+                actual: actual_observation_shape,
+            }
+            .into());
+        }
+        let capacity = action_shape[0];
+        let observations = AlignedObservationReplay::new_like(
+            sample_observation,
+            capacity,
             environment_count,
-            (&device, observation_dtype),
+            &device,
         )?;
         Ok(Self {
             observations,
@@ -204,9 +199,9 @@ where
     fn validate_insert(
         &self,
         start: usize,
-        transitions: &DeterministicReplayInsert<O, A, K>,
+        transitions: &DeterministicReplayInsert<B, A>,
     ) -> Result<usize, DeterministicReplayError> {
-        let count = transitions.observations.dims()[0];
+        let count = transitions.observations.batch_size();
         if start >= self.capacity() || !start.is_multiple_of(self.environment_count) {
             return Err(DeterministicReplayError::InvalidStart {
                 start,
@@ -263,21 +258,17 @@ fn validate_shape<const D: usize, K: Autodiff>(
     Ok(())
 }
 
-impl<const O: usize, const A: usize, K: Autodiff> ReplayStorage
-    for DeterministicReplayStorage<O, A, K>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    type Insert = DeterministicReplayInsert<O, A, K>;
-    type Batch = DeterministicBatch<O, A, K>;
+impl<B: ObservationBatch, const A: usize> ReplayStorage for DeterministicReplayStorage<B, A> {
+    type Insert = DeterministicReplayInsert<B, A>;
+    type Batch = DeterministicBatch<B, A>;
     type Error = DeterministicReplayError;
 
     fn capacity(&self) -> usize {
         self.rewards.tensor().dims()[0]
     }
 
-    /// Stores native observations [num_envs, ...observation_shape], Float actions [num_envs, ...action_shape], and scalars [num_envs, 1].
-    /// Preserves observation dtype and requires rewards to match the configured floating dtype before writing.
+    /// Stores native observations, Float actions [num_envs, ...action_shape], and scalars [num_envs, 1].
+    /// Preserves observation structure and dtypes and requires rewards to match the configured floating dtype before writing.
     /// Aligned storage validates and transfers observations; truncations preserve terminal next observations.
     fn insert(&mut self, start: usize, transitions: Self::Insert) -> Result<usize, Self::Error> {
         let count = self.validate_insert(start, &transitions)?;
@@ -299,7 +290,7 @@ where
     }
 
     /// Gathers host indices [sample_count] into native observations, Float actions, and scalars with a leading sample axis.
-    /// Preserves item axes and storage dtypes on the storage device. Returned tensors are detached and unaffected by later writes.
+    /// Preserves item axes and storage dtypes on the storage device. Returned values are detached and unaffected by later writes.
     /// Terminal observations replace next observations for truncated transitions.
     fn gather(&self, indices: &[usize]) -> Result<Self::Batch, Self::Error> {
         let (observations, next_observations) = self.observations.gather(indices)?;
@@ -325,10 +316,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::{Int, TensorData};
+    use burn::tensor::Int;
 
     /// Creates U64 observations [2, 1] and Float actions, rewards, and Bool flags [2, 1].
-    fn integer_transitions(device: &Device) -> DeterministicReplayInsert<2, 2, Int> {
+    fn integer_transitions(device: &Device) -> DeterministicReplayInsert<Tensor<2, Int>, 2> {
         DeterministicReplayInsert {
             observations: Tensor::from_data([[u64::MAX - 1], [u64::MAX - 2]], (device, DType::U64)),
             next_observations: Tensor::from_data([[7u64], [8]], (device, DType::U64)),
@@ -339,16 +330,17 @@ mod tests {
         }
     }
 
-    fn integer_storage(device: &Device) -> DeterministicReplayStorage<2, 2, Int> {
-        DeterministicReplayStorage::builder()
-            .observation_shape([4, 1])
-            .action_shape([4, 1])
-            .observation_dtype(DType::U64)
-            .environment_count(2)
-            .dtype(DType::F64)
-            .device(device.clone())
-            .build()
-            .unwrap()
+    fn integer_storage(device: &Device) -> DeterministicReplayStorage<Tensor<2, Int>, 2> {
+        let sample = Tensor::<2, Int>::zeros([1, 1], (device, DType::U64));
+        DeterministicReplayStorage::new(
+            &sample,
+            Shape::Leaf(vec![1]),
+            [4, 1],
+            2,
+            DType::F64,
+            device.clone(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -418,15 +410,16 @@ mod tests {
     fn boolean_observations_keep_high_rank_item_axes_and_terminal_overrides() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let mut storage = DeterministicReplayStorage::<3, 3, Bool>::builder()
-            .observation_shape([4, 1, 2])
-            .action_shape([4, 1, 1])
-            .observation_dtype(Tensor::<3, Bool>::zeros([1, 1, 2], &device).dtype())
-            .environment_count(2)
-            .dtype(DType::F32)
-            .device(device.clone())
-            .build()
-            .unwrap();
+        let sample = Tensor::<3, Bool>::zeros([1, 1, 2], &device);
+        let mut storage = DeterministicReplayStorage::<Tensor<3, Bool>, 3>::new(
+            &sample,
+            Shape::Leaf(vec![1, 2]),
+            [4, 1, 1],
+            2,
+            DType::F32,
+            device.clone(),
+        )
+        .unwrap();
         for start in [0, 2] {
             storage
                 .insert(
@@ -471,15 +464,16 @@ mod tests {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
         let storage_device = device.clone().without_autodiff();
-        let mut storage = DeterministicReplayStorage::<2, 2, Float>::builder()
-            .observation_shape([4, 1])
-            .action_shape([4, 1])
-            .observation_dtype(DType::F64)
-            .environment_count(2)
-            .dtype(DType::F64)
-            .device(storage_device.clone())
-            .build()
-            .unwrap();
+        let sample = Tensor::<2, Float>::zeros([1, 1], (&storage_device, DType::F64));
+        let mut storage = DeterministicReplayStorage::<Tensor<2, Float>, 2>::new(
+            &sample,
+            Shape::Leaf(vec![1]),
+            [4, 1],
+            2,
+            DType::F64,
+            storage_device.clone(),
+        )
+        .unwrap();
         storage
             .insert(
                 0,
@@ -640,39 +634,38 @@ mod tests {
     fn builder_rejects_invalid_shapes_dtypes_and_environment_alignment() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let build =
-            |observation_shape, action_shape, observation_dtype, dtype, environment_count| {
-                DeterministicReplayStorage::<2, 2, Int>::builder()
-                    .observation_shape(observation_shape)
-                    .action_shape(action_shape)
-                    .observation_dtype(observation_dtype)
-                    .environment_count(environment_count)
-                    .dtype(dtype)
-                    .device(device.clone())
-                    .build()
-            };
+        let sample = Tensor::<2, Int>::zeros([1, 1], (&device, DType::U64));
+        let build = |expected_obs_shape, action_shape, dtype, environment_count| {
+            DeterministicReplayStorage::<Tensor<2, Int>, 2>::new(
+                &sample,
+                expected_obs_shape,
+                action_shape,
+                environment_count,
+                dtype,
+                device.clone(),
+            )
+        };
         assert!(matches!(
-            build([4, 1], [6, 1], DType::U64, DType::F32, 2),
-            Err(DeterministicReplayError::Shape {
-                field: "action storage",
-                ..
-            })
-        ));
-        for (observations, actions) in [([4, 0], [4, 1]), ([4, 1], [4, 0])] {
-            assert!(matches!(
-                build(observations, actions, DType::U64, DType::F32, 2),
-                Err(DeterministicReplayError::ZeroItemDimension { .. })
-            ));
-        }
-        assert!(matches!(
-            build([4, 1], [4, 1], DType::F32, DType::F32, 2),
-            Err(DeterministicReplayError::InvalidDType {
-                field: "observations",
-                ..
+            build(Shape::Leaf(vec![0]), [4, 1], DType::F32, 2),
+            Err(DeterministicReplayError::ZeroItemDimension {
+                field: "observations"
             })
         ));
         assert!(matches!(
-            build([4, 1], [4, 1], DType::U64, DType::I64, 2),
+            build(Shape::Leaf(vec![1]), [4, 0], DType::F32, 2),
+            Err(DeterministicReplayError::ZeroItemDimension { field: "actions" })
+        ));
+        assert!(matches!(
+            build(Shape::Leaf(vec![2]), [4, 1], DType::F32, 2),
+            Err(DeterministicReplayError::Storage(
+                ReplayStorageError::ShapeTreeMismatch {
+                    field: "observations",
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            build(Shape::Leaf(vec![1]), [4, 1], DType::I64, 2),
             Err(DeterministicReplayError::InvalidDType {
                 field: "actions and rewards",
                 ..
@@ -680,23 +673,17 @@ mod tests {
         ));
         for (capacity, count) in [(0, 2), (2, 2), (3, 2), (4, 0)] {
             assert!(matches!(
-                build([capacity, 1], [capacity, 1], DType::U64, DType::F32, count),
+                build(Shape::Leaf(vec![1]), [capacity, 1], DType::F32, count),
                 Err(DeterministicReplayError::Storage(
                     ReplayStorageError::InvalidReplayAlignment { .. }
                 ))
             ));
         }
         assert!(matches!(
-            build([usize::MAX, 1], [usize::MAX, 1], DType::U64, DType::F32, 1),
+            build(Shape::Leaf(vec![1]), [usize::MAX, 1], DType::F32, 1),
             Err(DeterministicReplayError::Storage(
                 ReplayStorageError::CapacityOverflow { .. }
             ))
-        ));
-        let bool_dtype =
-            Tensor::<2, Bool>::from_data(TensorData::new(vec![true], [1, 1]), &device).dtype();
-        assert!(matches!(
-            build([4, 1], [4, 1], bool_dtype, DType::F32, 2),
-            Err(DeterministicReplayError::InvalidDType { .. })
         ));
     }
 }

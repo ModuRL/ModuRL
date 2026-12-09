@@ -368,7 +368,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         let actor_before = agent.online_actor.weight.val().into_data();
         let critic_before = numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap(),
         );
         let progress = ScheduleProgress::new(None).unwrap();
@@ -379,7 +379,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         assert_eq!(agent.online_actor.weight.val().into_data(), actor_before);
         let before = numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap(),
         );
         let actor_update = agent
@@ -390,7 +390,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         assert_eq!(
             numbers(
                 agent.critics[0]
-                    .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                    .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                     .unwrap()
             ),
             before
@@ -612,8 +612,7 @@ struct BooleanCritic {
     weight: Param<Tensor<2>>,
 }
 
-impl ActionValueCriticNetwork<3, 2, 3> for BooleanCritic {
-    type ObservationKind = Bool;
+impl ActionValueCriticNetwork<Tensor<3, Bool>, 2, 3> for BooleanCritic {
     type ActionKind = Float;
     type Error = Infallible;
 
@@ -900,4 +899,265 @@ fn builder_and_actions_reject_invalid_contracts() {
             ..
         })
     ));
+}
+
+#[test]
+fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
+    use super::{ddpg::DDPGAgent, td3::TD3Agent};
+    use crate::agents::Agent;
+    use crate::gym::{Gym, ResetInfo, StepInfo, VectorizedGymWrapper};
+    use burn::tensor::Int;
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    type MixedObs = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
+    type MixedItem = (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>);
+
+    struct IntSpace<const R: usize> {
+        shape: Vec<usize>,
+    }
+
+    impl<const R: usize> ObservationSpace for IntSpace<R>
+    where
+        Tensor<R, Int>: ObservationBatch,
+    {
+        type Batch = Tensor<R, Int>;
+
+        fn contains(&self, values: &Self::Batch) -> bool {
+            values.dims()[1..] == self.shape[..]
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(self.shape.clone())
+        }
+    }
+
+    type MixedSpace = (IntSpace<4>, IntSpace<2>, BoxSpace<2>);
+
+    struct MixedContinuousGym {
+        device: Device,
+        step_count: usize,
+    }
+
+    impl MixedContinuousGym {
+        fn obs(&self) -> MixedItem {
+            let value = (self.step_count as i32) + 1;
+            (
+                Tensor::full([1, 2, 2], value, (&self.device, DType::U8)),
+                Tensor::from_data([2i64], (&self.device, DType::I64)),
+                Tensor::from_data([0.5f32, -0.25], (&self.device, DType::F32)),
+            )
+        }
+    }
+
+    impl Gym for MixedContinuousGym {
+        type Error = Infallible;
+        type ActionSpace = BoxSpace<2>;
+        type ObservationSpace = MixedSpace;
+
+        /// Accepts continuous action `[1]` and returns a mixed-dtype tuple observation.
+        fn step(&mut self, _action: Tensor<1>) -> Result<StepInfo<(), MixedItem>, Self::Error> {
+            self.step_count += 1;
+            Ok(StepInfo {
+                observation: self.obs(),
+                reward: 1.0,
+                terminated: self.step_count.is_multiple_of(3),
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn reset(&mut self) -> Result<ResetInfo<(), MixedItem>, Self::Error> {
+            self.step_count = 0;
+            Ok(ResetInfo {
+                observation: self.obs(),
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> BoxSpace<2> {
+            BoxSpace::new_with_universal_bounds([1, 1], -1.0, 1.0, &self.device)
+        }
+
+        fn observation_space(&self) -> MixedSpace {
+            (
+                IntSpace {
+                    shape: vec![1, 2, 2],
+                },
+                IntSpace { shape: vec![1] },
+                BoxSpace::new_unbounded([1, 2], &self.device),
+            )
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct MixedTupleActor {
+        weight: Param<Tensor<2>>,
+    }
+
+    impl Forward<MixedObs> for MixedTupleActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        fn forward(&self, input: MixedObs) -> Result<Tensor<2>, Self::Error> {
+            let (image, lives, velocity) = input;
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch = velocity.dims()[0];
+            let features = Tensor::cat(
+                vec![
+                    image.float().reshape([batch, 4]),
+                    lives.float().reshape([batch, 1]),
+                    velocity,
+                ],
+                1,
+            );
+            Ok(features.matmul(self.weight.val()))
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct MixedTupleCritic {
+        weight: Param<Tensor<2>>,
+    }
+
+    impl ActionValueCriticNetwork<MixedObs, 2, 3> for MixedTupleCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+
+        /// Joins mixed-dtype tuple observations with Float actions `[batch_size, 1]`, returning Q values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch = velocity.dims()[0];
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                    actions.clone(),
+                ],
+                1,
+            );
+            Ok(features.matmul(self.weight.val()))
+        }
+
+        /// Broadcasts mixed-dtype tuple observations over Float candidates `[batch_size, candidates, 1]`, returning `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            let [batch, candidates, _] = actions.dims();
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                ],
+                1,
+            )
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, candidates);
+            Ok(Tensor::cat(vec![features, actions.clone()], 2)
+                .reshape([batch * candidates, 8])
+                .matmul(self.weight.val())
+                .reshape([batch, candidates, 1]))
+        }
+
+        /// Evaluates mixed-dtype tuple observations with Float candidates `[batch_size, candidates, 1]` without critic gradients.
+        fn actor_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            let [batch, candidates, _] = actions.dims();
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                ],
+                1,
+            )
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, candidates);
+            Ok(Tensor::cat(vec![features, actions.clone()], 2)
+                .reshape([batch * candidates, 8])
+                .matmul(self.weight.val().detach())
+                .reshape([batch, candidates, 1]))
+        }
+    }
+
+    let make_env = || {
+        VectorizedGymWrapper::new(vec![
+            MixedContinuousGym {
+                device: device.clone(),
+                step_count: 0,
+            },
+            MixedContinuousGym {
+                device: device.clone(),
+                step_count: 0,
+            },
+        ])
+        .unwrap()
+    };
+    let make_actor = || MixedTupleActor {
+        weight: Param::from_tensor(Tensor::full([7, 1], 0.1, &device)),
+    };
+    let make_critic = || {
+        ActionValueCritic::builder()
+            .online_network(MixedTupleCritic {
+                weight: Param::from_tensor(Tensor::full([8, 1], 0.2, &device)),
+            })
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(0.05)
+            .build()
+            .unwrap()
+    };
+
+    let mut ddpg_env = make_env();
+    let mut ddpg = DDPGAgent::builder()
+        .online_actor(make_actor())
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(make_critic())
+        .action_space(ddpg_env.action_space())
+        .observation_space(ddpg_env.observation_space())
+        .exploration_noise(0.0)
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(0)
+        .update_frequency(2)
+        .training_horizon(8)
+        .build()
+        .unwrap();
+    ddpg.learn(&mut ddpg_env, 8).unwrap();
+
+    let mut td3_env = make_env();
+    let mut td3 = TD3Agent::builder()
+        .online_actor(make_actor())
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critics(vec![make_critic(), make_critic()])
+        .action_space(td3_env.action_space())
+        .observation_space(td3_env.observation_space())
+        .exploration_noise(0.0)
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(0)
+        .update_frequency(2)
+        .training_horizon(8)
+        .build()
+        .unwrap();
+    td3.learn(&mut td3_env, 8).unwrap();
 }
