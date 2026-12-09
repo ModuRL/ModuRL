@@ -37,9 +37,14 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 - Breaking: added `ObservationBatch::{zeros_like, assign_rows}`, generalized aligned observation replay over any
   `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
-  support tuple and custom `ObservationBatch` observations directly while preserving each field's native dtype in
-  replay. Replaced the `legal_action_mask(bool)` builder flag with `with_trailing_legal_action_mask()` on flat rank-2
-  tensor agents (`S::Batch = Tensor<2, K>`), removing `QLearningConfigurationError::{NonLeafShape, LegalActionMaskRequiresRank2}`.
+  support tuple, `LegalActionMaskedObservation`, and custom `ObservationBatch` observations directly while preserving
+  each field's native dtype in replay. Added `QNetwork<O: ObservationBatch>` (implemented for `MLP`, `DuelingMLP`, and
+  `MaskedLogits`; custom Q-networks add an empty `impl QNetwork<O> for MyModel {}`) to own epsilon-random action
+  sampling, removing the `legal_action_mask(bool)` builder flag and
+  `QLearningConfigurationError::LegalActionMaskRequiresRank2`. Redesigned `LegalActionMaskGym` and `MaskedLogits` around
+  `LegalActionMaskedObservation<O>` and `LegalActionMaskedObservationSpace<S>` (with `Tensor<2, Bool>` masks), so
+  legal-action masking works for any observation type without flat tensor concatenation or agent flags; `Discrete::sample_batch_masked`
+  now takes `&Tensor<2, Bool>`.
 - Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
   (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
   `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and
@@ -205,7 +210,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - `TimeLimitGym::new` takes a `usize` step limit, and its saved state stores the elapsed step count as `usize`.
 - Added `PerfectStateMultiGym` with per-slot `save_state` and `set_state`; `VectorizedGymWrapper`, `StackedMultiGym`, and the input, output, and device wrappers implement it when their inner gyms do.
 - Added `LegalActionsGym` and `LegalActionsMultiGym`, which report legal discrete action indices per gym or slot; vectorized, stacked, map, device, and single-gym wrappers forward them.
-- Added `LegalActionMaskGym`, which appends a legal-action mask to flat observations, and `MaskedLogits`, which applies it to policy or Q-network outputs; DQN and DDQN gain `with_trailing_legal_action_mask` so epsilon-random actions stay legal. `Discrete::sample_batch_masked` samples masked random actions using the backend device RNG. DQN and DDQN epsilon-random actions now sample through the action space on-device, so seeded exploration sequences differ from earlier releases.
+- Added `LegalActionMaskGym`, which pairs any gym observation with a `Bool` legal-action mask (`LegalActionMaskedObservation`), and `MaskedLogits`, which applies it to policy or Q-network outputs and overrides `QNetwork::sample_random_actions` so DQN/DDQN epsilon-random actions stay legal without any agent flag. `Discrete::sample_batch_masked` samples masked random actions using the backend device RNG. DQN and DDQN epsilon-random actions now sample through the action space on-device, so seeded exploration sequences differ from earlier releases.
 - Classic-control environments implement `PerfectStateGym` with saveable runtime and RNG state.
 - Replaced `TensorMapMultiGymWrapper` with `InputMapMultiGymWrapper` and `OutputMapMultiGymWrapper`.
   Compose the two wrappers when both directions need mapping.

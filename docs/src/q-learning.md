@@ -11,10 +11,14 @@ when you want DDQN's target calculation instead.
 
 Both builders return `Result<_, QLearningConfigurationError>`. This error is
 available in `modurl::prelude` and describes invalid configuration and tensor
-reads during construction. Any `ObservationSpace` whose batch implements
-`ObservationBatch` (single tensors, 2- to 12-tuples, or custom batches) is
-supported; `with_trailing_legal_action_mask()` is available on flat rank-2
-tensor observation spaces (`S::Batch = Tensor<2, K>`).
+reads during construction. Any `ObservationSpace` whose batch implements `ObservationBatch` (single
+tensors, 2- to 12-tuples, `LegalActionMaskedObservation`, or custom batches) is
+supported. Q-networks implement `QNetwork<O>` (built-in `MLP`, `DuelingMLP`,
+and `MaskedLogits` implement it automatically; custom models add an empty
+`impl QNetwork<MyObs> for MyModel {}` unless they need custom random-action
+sampling). Pair `LegalActionMaskGym` with `MaskedLogits::new(model)` to enforce
+legal discrete actions for both greedy and epsilon-random selection without any
+extra agent flags.
 Runtime operations continue to return `QAgentError`.
 
 Both agents train an online Q-network and periodically copy its parameters to a

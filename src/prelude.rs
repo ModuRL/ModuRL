@@ -32,7 +32,7 @@ pub use crate::agents::{
     },
     q_learning::{
         QAgentError, QCollectionLogEntry, QEpisodeLogEntry, QLearningConfigurationError,
-        QLearningReplayError, QLogEntry,
+        QLearningReplayError, QLogEntry, QNetwork,
         ddqn::{DDQNAgent, DDQNLogger},
         dqn::{DQNAgent, DQNLogger},
     },
@@ -63,13 +63,16 @@ pub use crate::models::{
 };
 pub use crate::multi_agent::MultiAgentGym;
 pub use crate::objectives::{bellman_targets, clipped_value_loss};
-pub use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+pub use crate::observation_batch::{
+    LegalActionMaskedObservation, ObservationBatch, ObservationBatchError,
+};
 pub use crate::parameter_schedule::{
     ConstantSchedule, ExponentialSchedule, LinearSchedule, ParameterSchedule, ScheduleProgress,
     ScheduleProgressError,
 };
 pub use crate::spaces::{
-    ActionMap, ActionSpace, BoxSpace, Discrete, ObservationSpace, Shape, SpaceError,
+    ActionMap, ActionSpace, BoxSpace, Discrete, LegalActionMaskedObservationSpace,
+    ObservationSpace, Shape, SpaceError,
 };
 pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{

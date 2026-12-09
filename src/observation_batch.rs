@@ -571,6 +571,178 @@ impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4:
 impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8, T9: 9: f9, T10: 10: f10);
 impl_tuple_observation_batch!(T0: 0: f0, T1: 1: f1, T2: 2: f2, T3: 3: f3, T4: 4: f4, T5: 5: f5, T6: 6: f6, T7: 7: f7, T8: 8: f8, T9: 9: f9, T10: 10: f10, T11: 11: f11);
 
+/// Observation paired with a discrete legal-action mask (`true` = legal, `false` = illegal).
+///
+/// Batched observations use the default `M = Tensor<2, Bool>` shaped `[batch_size, action_count]`;
+/// unbatched single-environment items use `M = Tensor<1, Bool>` shaped `[action_count]`.
+#[derive(Clone, Debug)]
+pub struct LegalActionMaskedObservation<O, M = Tensor<2, Bool>> {
+    pub observation: O,
+    pub legal_action_mask: M,
+}
+
+impl<O, M> LegalActionMaskedObservation<O, M> {
+    pub fn new(observation: O, legal_action_mask: M) -> Self {
+        Self {
+            observation,
+            legal_action_mask,
+        }
+    }
+}
+
+impl<B: ObservationBatch> ObservationBatch for LegalActionMaskedObservation<B> {
+    type Item = LegalActionMaskedObservation<B::Item, Tensor<1, Bool>>;
+
+    fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+        let pairs = items
+            .into_iter()
+            .map(|item| (item.observation, item.legal_action_mask))
+            .collect();
+        let (observation, legal_action_mask) = <(B, Tensor<2, Bool>)>::stack(pairs)?;
+        Ok(Self {
+            observation,
+            legal_action_mask,
+        })
+    }
+
+    fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+        let pairs = batches
+            .into_iter()
+            .map(|batch| (batch.observation, batch.legal_action_mask))
+            .collect();
+        let (observation, legal_action_mask) = <(B, Tensor<2, Bool>)>::cat(pairs)?;
+        Ok(Self {
+            observation,
+            legal_action_mask,
+        })
+    }
+
+    /// Selects rows indexed by rank-1 Int `indices` `[selected_batch]` from both `observation` and `legal_action_mask`.
+    fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
+        let (observation, legal_action_mask) =
+            <(B, Tensor<2, Bool>)>::select((self.observation, self.legal_action_mask), indices)?;
+        Ok(Self {
+            observation,
+            legal_action_mask,
+        })
+    }
+
+    fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
+        Ok(Self {
+            observation: self.observation.slice_rows(range.clone())?,
+            legal_action_mask: self.legal_action_mask.slice_rows(range)?,
+        })
+    }
+
+    fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
+        Ok(LegalActionMaskedObservation {
+            observation: self.observation.row(index)?,
+            legal_action_mask: self.legal_action_mask.row(index)?,
+        })
+    }
+
+    fn replace_rows(
+        self,
+        replacements: Vec<(usize, Self::Item)>,
+    ) -> Result<Self, ObservationBatchError> {
+        let pairs = replacements
+            .into_iter()
+            .map(|(index, item)| (index, (item.observation, item.legal_action_mask)))
+            .collect();
+        let (observation, legal_action_mask) = <(B, Tensor<2, Bool>)>::replace_rows(
+            (self.observation, self.legal_action_mask),
+            pairs,
+        )?;
+        Ok(Self {
+            observation,
+            legal_action_mask,
+        })
+    }
+
+    fn zeros_like(
+        &self,
+        batch_size: usize,
+        device: &Device,
+    ) -> Result<Self, ObservationBatchError> {
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
+        Ok(Self {
+            observation: self.observation.zeros_like(batch_size, device)?,
+            legal_action_mask: ObservationBatch::zeros_like(
+                &self.legal_action_mask,
+                batch_size,
+                device,
+            )?,
+        })
+    }
+
+    fn validate_assign_rows(
+        &self,
+        range: &Range<usize>,
+        values: &Self,
+    ) -> Result<(), ObservationBatchError> {
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
+        validate_tuple_fields!(values.observation, values.legal_action_mask);
+        self.observation
+            .validate_assign_rows(range, &values.observation)?;
+        self.legal_action_mask
+            .validate_assign_rows(range, &values.legal_action_mask)?;
+        Ok(())
+    }
+
+    fn assign_rows(
+        &mut self,
+        range: Range<usize>,
+        values: Self,
+    ) -> Result<(), ObservationBatchError> {
+        self.validate_assign_rows(&range, &values)?;
+        self.observation
+            .assign_rows(range.clone(), values.observation)?;
+        self.legal_action_mask
+            .assign_rows(range, values.legal_action_mask)?;
+        Ok(())
+    }
+
+    fn batch_size(&self) -> usize {
+        self.observation.batch_size()
+    }
+
+    fn item_shape(&self) -> Shape {
+        Shape::Tuple(vec![
+            self.observation.item_shape(),
+            self.legal_action_mask.item_shape(),
+        ])
+    }
+
+    fn device(&self) -> Device {
+        self.observation.device()
+    }
+
+    fn is_on_device(&self, device: &Device) -> bool {
+        self.observation.is_on_device(device) && self.legal_action_mask.is_on_device(device)
+    }
+
+    fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+        B::item_is_on_device(&item.observation, device)
+            && Tensor::<2, Bool>::item_is_on_device(&item.legal_action_mask, device)
+    }
+
+    fn to_device(self, device: &Device) -> Self {
+        Self {
+            observation: self.observation.to_device(device),
+            legal_action_mask: ObservationBatch::to_device(self.legal_action_mask, device),
+        }
+    }
+
+    fn without_autodiff(self) -> Self {
+        Self {
+            observation: self.observation.without_autodiff(),
+            legal_action_mask: ObservationBatch::without_autodiff(self.legal_action_mask),
+        }
+    }
+}
+
 /// Checks `[...item_shape]` or `[batch_size, ...item_shape]` tensors before combining them.
 fn validate_tensors<const D: usize, K: Autodiff>(
     tensors: &[Tensor<D, K>],

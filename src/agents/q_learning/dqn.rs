@@ -1,19 +1,17 @@
 use bon::bon;
 use burn::{
-    module::Module,
     optim::ModuleOptimizer,
-    tensor::{Bool, Device, Int, Tensor, kind::Autodiff},
+    tensor::{Bool, Device, Int, Tensor},
 };
 use std::sync::Arc;
 
 use super::{
     QAgentError, QCollectionLogEntry, QLearningAgent, QLearningConfigurationError, QLearningLogger,
-    QLearningTarget, QLogEntry,
+    QLearningTarget, QLogEntry, QNetwork,
 };
 use crate::{
     agents::Agent,
     gym::{MultiGym, MultiGymStepInfo},
-    models::Forward,
     objectives::bellman_targets,
     parameter_schedule::{LinearSchedule, ParameterSchedule},
     spaces::{Discrete, ObservationSpace},
@@ -86,7 +84,7 @@ where
 impl<'a, M, S, GE, I, ME: std::fmt::Debug> DQNAgent<'a, M, S, GE, I>
 where
     S: ObservationSpace,
-    M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
+    M: QNetwork<S::Batch, Error = ME>,
     GE: std::fmt::Debug,
 {
     /// Creates an agent for native observations `[batch_size, ...item_shape]` and Int actions `[batch_size, 1]`.
@@ -94,8 +92,7 @@ where
     /// Model parameters and Q outputs must use the optimization device. Q outputs must match the environment reward dtype.
     /// Replay preserves native observations and rewards in their first-batch dtypes.
     /// Construction returns an error for invalid sizes, schedules, or learning rate.
-    /// Call `with_trailing_legal_action_mask` for flat rank-2 tensor observations whose last `action_count` columns are the mask.
-    /// Random actions use the backend device RNG (seeded with `Device::seed`); `action_rng` only decides which rows explore.
+    /// Random actions are sampled via [`QNetwork::sample_random_actions`] (for example, [`MaskedLogits`](crate::models::MaskedLogits) samples only legal actions).
     #[builder]
     pub fn new(
         action_space: Discrete,
@@ -155,24 +152,10 @@ where
     }
 }
 
-impl<'a, M, S, GE, I, K, ME: std::fmt::Debug> DQNAgent<'a, M, S, GE, I>
-where
-    K: Autodiff,
-    S: ObservationSpace<Batch = Tensor<2, K>>,
-    M: Module + Forward<Tensor<2, K>, Output = Tensor<2>, Error = ME>,
-    GE: std::fmt::Debug,
-{
-    /// Enables legal-action masking for flat rank-2 tensor observations whose last `action_count` columns are the mask.
-    pub fn with_trailing_legal_action_mask(mut self) -> Self {
-        self.inner = self.inner.with_trailing_legal_action_mask();
-        self
-    }
-}
-
 impl<M, S, GE, I> Agent<I, 2> for DQNAgent<'_, M, S, GE, I>
 where
     S: ObservationSpace,
-    M: Module + Forward<S::Batch, Output = Tensor<2>>,
+    M: QNetwork<S::Batch>,
     M::Error: std::fmt::Debug,
     GE: std::fmt::Debug,
 {
@@ -228,9 +211,10 @@ mod tests {
         agents::q_learning::tests::{ObservationFixture, network},
         agents::test_support::FixedEnv,
         gym::{VectorizedGymError, VectorizedGymWrapper},
-        models::MaskedLogits,
+        models::{Forward, MaskedLogits},
+        observation_batch::{LegalActionMaskedObservation, ObservationBatch},
         parameter_schedule::ConstantSchedule,
-        spaces::BoxSpace,
+        spaces::{BoxSpace, LegalActionMaskedObservationSpace},
         wrappers::OutputMapMultiGymWrapper,
     };
     use burn::{
@@ -335,15 +319,20 @@ mod tests {
         let device = Device::flex().autodiff();
         let mut agent = DQNAgent::<_, _, std::convert::Infallible, ()>::builder()
             .action_space(Discrete::new(2).unwrap())
-            .observation_space(BoxSpace::new_unbounded([1, 3], &device))
-            .online_q_network(MaskedLogits::new(network(&device, DType::F32), 2))
+            .observation_space(LegalActionMaskedObservationSpace::new(
+                BoxSpace::new_unbounded([1, 1], &device),
+                2,
+            ))
+            .online_q_network(MaskedLogits::new(network(&device, DType::F32)))
             .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(1.0))
             .build()
-            .unwrap()
-            .with_trailing_legal_action_mask();
-        let observations = Tensor::<2>::from_data([[0.0f32, 0.0, 1.0]], &device).expand([32, 3]);
+            .unwrap();
+        let observations = LegalActionMaskedObservation::new(
+            Tensor::<2>::zeros([32, 1], &device),
+            Tensor::<2, Bool>::from_data([[false, true]], &device).expand([32, 2]),
+        );
         let actions = agent.act(&observations, &mut ()).unwrap();
         assert!(
             actions
@@ -438,6 +427,8 @@ mod tests {
             }
         }
 
+        impl<const R: usize> QNetwork<Tensor<R>> for FailingQNetwork where Tensor<R>: ObservationBatch {}
+
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -498,6 +489,11 @@ mod tests {
                     Ok(self.inner.forward(observations).unwrap())
                 }
             }
+        }
+
+        impl<const R: usize> QNetwork<Tensor<R>> for FailOnFourthForwardNetwork where
+            Tensor<R>: ObservationBatch
+        {
         }
 
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();

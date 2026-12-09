@@ -23,6 +23,8 @@ impl Forward<Tensor<2>> for Float64Model {
     }
 }
 
+impl QNetwork<Tensor<2>> for Float64Model {}
+
 static RNG_LOCK: Mutex<()> = Mutex::new(());
 
 fn model(input: usize, output: usize, device: &Device) -> Float64Model {

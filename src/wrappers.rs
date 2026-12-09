@@ -431,7 +431,6 @@ pub use normalize::{
     NormalizeRewardGymConfigurationError, NormalizeRewardGymState, RunningMeanStd,
     RunningMeanStdError,
 };
-pub(crate) use observation::split_legal_action_mask;
 pub use observation::{
     FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError, LegalActionMaskGym,
     LegalActionMaskGymError, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,

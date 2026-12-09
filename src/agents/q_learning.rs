@@ -3,9 +3,7 @@ use burn::{
     module::Module,
     optim::{GradientsParams, ModuleOptimizer},
     tensor::{
-        Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor,
-        TensorData, TensorReadError,
-        kind::{Autodiff, Kind},
+        Bool, DType, Device, IndexingUpdateOp, Int, IntDType, Tensor, TensorData, TensorReadError,
     },
 };
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
@@ -18,18 +16,57 @@ use crate::{
         ReplayStorageError, TensorReplayColumn, replay_index_tensor, validate_replay_alignment,
     },
     gym::{MultiGym, MultiGymStepInfo},
-    models::Forward,
-    observation_batch::{ObservationBatch, ObservationBatchError},
+    models::{DuelingMLP, Forward, MLP, MaskedLogits},
+    observation_batch::{LegalActionMaskedObservation, ObservationBatch, ObservationBatchError},
     parameter_schedule::{
         LinearSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
     spaces::{ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
-    wrappers::split_legal_action_mask,
 };
 
 pub mod ddqn;
 pub mod dqn;
+
+/// Q-network mapping observation batches `O` to per-action Q-values `[batch_size, action_count]`
+/// and supplying random exploration actions during epsilon-greedy selection.
+///
+/// Most models only need the empty default implementation (`impl QNetwork<MyObs> for MyNet {}`),
+/// which samples uniformly over all discrete actions. Wrappers such as [`MaskedLogits`] override
+/// [`QNetwork::sample_random_actions`] so random exploration stays within the legal actions.
+pub trait QNetwork<O: ObservationBatch = Tensor<2>>:
+    Module + Forward<O, Output = Tensor<2>>
+{
+    /// Samples random U32 actions `[batch_size, 1]` for `observations` on `observations.device()`.
+    fn sample_random_actions(
+        &self,
+        observations: &O,
+        action_space: &Discrete,
+    ) -> Result<Tensor<2, Int>, SpaceError> {
+        action_space
+            .sample_batch(observations.batch_size(), &observations.device())
+            .map(|actions| actions.cast(DType::U32))
+    }
+}
+
+impl QNetwork<Tensor<2>> for MLP {}
+impl QNetwork<Tensor<2>> for DuelingMLP {}
+
+impl<M, O> QNetwork<LegalActionMaskedObservation<O>> for MaskedLogits<M>
+where
+    O: ObservationBatch,
+    MaskedLogits<M>: Module,
+    M: Forward<O, Output = Tensor<2>>,
+{
+    /// Samples random U32 actions `[batch_size, 1]` uniformly over the legal actions in `observations.legal_action_mask`.
+    fn sample_random_actions(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+        action_space: &Discrete,
+    ) -> Result<Tensor<2, Int>, SpaceError> {
+        action_space.sample_batch_masked(&observations.legal_action_mask)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum QLearningConfigurationError {
@@ -86,10 +123,6 @@ where
     SpaceError(#[from] SpaceError),
     #[error("observation batch operation failed: {0}")]
     ObservationBatchError(#[from] ObservationBatchError),
-    #[error(
-        "legal-action mask observation has {actual} columns, fewer than {action_count} mask columns"
-    )]
-    LegalActionMaskShape { actual: usize, action_count: usize },
 }
 
 impl<GE, ME> From<std::convert::Infallible> for QAgentError<GE, ME>
@@ -454,29 +487,6 @@ type QLearningReplay<S> = ExperienceReplay<
     QLearningReplayStorage<<S as ObservationSpace>::Batch>,
 >;
 
-type LegalActionMaskExtractor<B> = fn(&B, usize) -> Result<Tensor<2>, (usize, usize)>;
-
-/// Slices the trailing `action_count` mask columns from rank-2 observations `[batch_size, columns]` as F32 `[batch_size, action_count]`.
-fn extract_trailing_legal_action_mask<K: Autodiff>(
-    observations: &Tensor<2, K>,
-    action_count: usize,
-) -> Result<Tensor<2>, (usize, usize)> {
-    let (_, mask) = split_legal_action_mask(observations.clone(), action_count)
-        .map_err(|error| (error.columns, error.action_count))?;
-    let float_mask = match K::KIND {
-        Kind::Float => {
-            Tensor::<2, Float>::from_dispatch(mask.into_dispatch()).cast(FloatDType::F32)
-        }
-        Kind::Int => Tensor::<2, Int>::from_dispatch(mask.into_dispatch())
-            .float()
-            .cast(FloatDType::F32),
-        Kind::Bool => Tensor::<2, Bool>::from_dispatch(mask.into_dispatch())
-            .float()
-            .cast(FloatDType::F32),
-    };
-    Ok(float_mask)
-}
-
 pub(crate) struct QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
@@ -499,7 +509,6 @@ where
     optimization_steps: usize,
     action_rng: StdRng,
     timestep_episodes: Option<QEpisodeTracker>,
-    legal_action_mask: Option<LegalActionMaskExtractor<S::Batch>>,
     _phantom: PhantomData<(GE, T)>,
 }
 
@@ -507,7 +516,7 @@ where
 impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
-    M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
+    M: QNetwork<S::Batch, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -592,7 +601,6 @@ where
             optimization_steps: 0,
             action_rng: StdRng::seed_from_u64(u64::from(action_seed)),
             timestep_episodes: None,
-            legal_action_mask: None,
             _phantom: PhantomData,
         })
     }
@@ -601,7 +609,7 @@ where
 impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
-    M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
+    M: QNetwork<S::Batch, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -617,14 +625,6 @@ where
         &self.observation_space
     }
 
-    pub(crate) fn with_trailing_legal_action_mask<K: Autodiff>(mut self) -> Self
-    where
-        S: ObservationSpace<Batch = Tensor<2, K>>,
-    {
-        self.legal_action_mask = Some(extract_trailing_legal_action_mask::<K>);
-        self
-    }
-
     /// Moves observations `[batch_size, ...item_shape]` to the optimization device.
     /// Preserves every axis, native kind, dtype, and gradient path. The model must accept the observation dtype.
     fn model_observations(&self, observations: S::Batch) -> S::Batch {
@@ -638,24 +638,12 @@ where
         observations: &S::Batch,
     ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>> {
         let observations = self.model_observations(observations.clone());
-        let legal_action_mask = match self.legal_action_mask {
-            Some(extractor) => {
-                let mask = extractor(&observations, self.action_space.get_possible_values())
-                    .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
-                        actual,
-                        action_count,
-                    })?;
-                Some(mask)
-            }
-            None => None,
-        };
         epsilon_greedy_actions(
             &observations,
             self.current_epsilon,
             &self.action_space,
             &mut self.action_rng,
-            legal_action_mask.as_ref(),
-            |observations| self.online_q_network.forward(observations.clone()),
+            &self.online_q_network,
         )
         .map_err(|error| match error {
             EpsilonGreedyError::ModelError(error) => QAgentError::ModelError(error),
@@ -1030,22 +1018,25 @@ pub(crate) enum EpsilonGreedyError<E> {
 }
 
 /// Selects U32 Int actions `[batch_size, 1]` from observations `[batch_size, ...item_shape]`.
-/// An optional Float legal-action mask has shape `[batch_size, action_count]`.
-/// The `rng` argument only decides which rows explore; random actions use the backend device RNG, seeded with `Device::seed`.
-/// The callback receives only greedy rows and returns Float Q values `[selected_batch, action_count]` on the input device.
+/// The `rng` argument only decides which rows explore; random actions are sampled via `q_network.sample_random_actions`.
+/// The Q-network's forward pass receives only greedy rows and returns Float Q values `[selected_batch, action_count]` on the input device.
 /// The caller validates epsilon and category count.
-pub(crate) fn epsilon_greedy_actions<B: ObservationBatch, E>(
+pub(crate) fn epsilon_greedy_actions<B, M>(
     observations: &B,
     epsilon: f64,
     action_space: &Discrete,
     rng: &mut impl Rng,
-    legal_action_mask: Option<&Tensor<2>>,
-    forward: impl FnOnce(&B) -> Result<Tensor<2>, E>,
-) -> Result<Tensor<2, Int>, EpsilonGreedyError<E>> {
+    q_network: &M,
+) -> Result<Tensor<2, Int>, EpsilonGreedyError<M::Error>>
+where
+    B: ObservationBatch,
+    M: QNetwork<B>,
+{
     let batch_size = observations.batch_size();
     let device = observations.device();
     if epsilon == 0.0 {
-        return Ok(forward(observations)
+        return Ok(q_network
+            .forward(observations.clone())
             .map_err(EpsilonGreedyError::ModelError)?
             .argmax(1)
             .cast(DType::U32));
@@ -1060,41 +1051,43 @@ pub(crate) fn epsilon_greedy_actions<B: ObservationBatch, E>(
         }
     }
     if greedy_rows.len() == batch_size {
-        return Ok(forward(observations)
+        return Ok(q_network
+            .forward(observations.clone())
             .map_err(EpsilonGreedyError::ModelError)?
             .argmax(1)
             .cast(DType::U32));
     }
-    let mut actions = Tensor::<2, Int>::zeros([batch_size, 1], (&device, DType::U32));
-    if !random_rows.is_empty() {
-        let random_count = random_rows.len();
-        let rows = Tensor::<1, Int>::from_data(
-            TensorData::new(random_rows, [random_count]),
-            (&device, DType::I64),
-        );
-        let random_actions = match legal_action_mask {
-            Some(mask) => action_space
-                .sample_batch_masked(&mask.clone().select(0, rows.clone()).cast(FloatDType::F32)),
-            None => action_space
-                .sample_batch(random_count, &device)
-                .map(|actions| actions.cast(DType::U32)),
-        }
-        .map_err(EpsilonGreedyError::SpaceError)?;
-        actions = actions.select_assign(0, rows, random_actions, IndexingUpdateOp::Assign);
-    }
     if greedy_rows.is_empty() {
-        return Ok(actions);
+        return q_network
+            .sample_random_actions(observations, action_space)
+            .map_err(EpsilonGreedyError::SpaceError);
     }
+    let mut actions = Tensor::<2, Int>::zeros([batch_size, 1], (&device, DType::U32));
+    let random_count = random_rows.len();
+    let rows = Tensor::<1, Int>::from_data(
+        TensorData::new(random_rows, [random_count]),
+        (&device, DType::I64),
+    );
+    let selected_random = observations
+        .clone()
+        .select(rows.clone())
+        .map_err(EpsilonGreedyError::ObservationBatch)?;
+    let random_actions = q_network
+        .sample_random_actions(&selected_random, action_space)
+        .map_err(EpsilonGreedyError::SpaceError)?;
+    actions = actions.select_assign(0, rows, random_actions, IndexingUpdateOp::Assign);
+
     let greedy_count = greedy_rows.len();
     let rows = Tensor::<1, Int>::from_data(
         TensorData::new(greedy_rows, [greedy_count]),
         (&device, DType::I64),
     );
-    let selected = observations
+    let selected_greedy = observations
         .clone()
         .select(rows.clone())
         .map_err(EpsilonGreedyError::ObservationBatch)?;
-    let greedy_actions = forward(&selected)
+    let greedy_actions = q_network
+        .forward(selected_greedy)
         .map_err(EpsilonGreedyError::ModelError)?
         .argmax(1)
         .cast(DType::U32);

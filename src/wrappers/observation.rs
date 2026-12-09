@@ -1,11 +1,13 @@
 //! Wrappers that transform observations.
 
 use crate::gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo};
-use crate::observation_batch::ObservationBatch;
-use crate::spaces::{ActionSpace, BoxSpace, ObservationSpace};
+use crate::observation_batch::{
+    LegalActionMaskedObservation, ObservationBatch, ObservationBatchError,
+};
+use crate::spaces::{ActionSpace, BoxSpace, LegalActionMaskedObservationSpace, ObservationSpace};
 use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 use burn::tensor::{
-    DType, Int, Tensor, TensorData,
+    Bool, Device, Int, Tensor, TensorData,
     kind::{Basic, Ordered},
 };
 use std::collections::VecDeque;
@@ -16,85 +18,74 @@ pub enum LegalActionMaskGymError<E> {
     GymError(#[source] E),
     #[error("legal action {action} is outside 0..{action_count}")]
     InvalidLegalAction { action: usize, action_count: usize },
+    #[error("observation batch operation failed: {0}")]
+    ObservationBatch(#[from] ObservationBatchError),
 }
 
-/// Splits observations `[batch_size, feature_count + action_count]` into features and the trailing mask.
-/// Returns a recoverable error when fewer than `action_count` columns are present.
-pub(crate) fn split_legal_action_mask<K: Basic>(
-    observations: Tensor<2, K>,
-    action_count: usize,
-) -> Result<(Tensor<2, K>, Tensor<2, K>), LegalActionMaskLayoutError> {
-    let [batch_size, columns] = observations.dims();
-    if columns < action_count {
-        return Err(LegalActionMaskLayoutError {
-            columns,
-            action_count,
-        });
-    }
-
-    let feature_count = columns - action_count;
-    Ok((
-        observations
-            .clone()
-            .slice([0..batch_size, 0..feature_count]),
-        observations.slice([0..batch_size, feature_count..columns]),
-    ))
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "observation has {columns} columns, fewer than the {action_count} legal-action mask columns"
-)]
-pub(crate) struct LegalActionMaskLayoutError {
-    pub(crate) columns: usize,
-    pub(crate) action_count: usize,
-}
-
-/// Appends the current discrete legal-action mask to flat observations.
+/// Pairs each gym observation with a `[action_count]` Bool legal-action mask.
 pub struct LegalActionMaskGym<G> {
     gym: G,
+    device: Option<Device>,
 }
 
 impl<G> LegalActionMaskGym<G> {
-    /// Wraps a flat-observation gym with a legal-action mask appended to each observation.
+    /// Wraps any [`LegalActionsGym`] so each observation is paired with its discrete legal-action mask.
     pub fn new(gym: G) -> Self {
-        Self { gym }
+        Self { gym, device: None }
     }
-}
 
-/// Appends a mask to observation shape `[feature_count]`, preserving dtype and device.
-fn append_legal_action_mask<E>(
-    observation: Tensor<1>,
-    legal_actions: Vec<usize>,
-    action_count: usize,
-) -> Result<Tensor<1>, LegalActionMaskGymError<E>> {
-    let mut mask = vec![0.0f32; action_count];
-    for action in legal_actions {
-        if action >= action_count {
-            return Err(LegalActionMaskGymError::InvalidLegalAction {
-                action,
-                action_count,
-            });
+    fn wrap_observation<B: ObservationBatch, E>(
+        &mut self,
+        observation: B::Item,
+        legal_actions: Vec<usize>,
+        action_count: usize,
+    ) -> Result<LegalActionMaskedObservation<B::Item, Tensor<1, Bool>>, LegalActionMaskGymError<E>>
+    {
+        let mut mask = vec![false; action_count];
+        for action in legal_actions {
+            if action >= action_count {
+                return Err(LegalActionMaskGymError::InvalidLegalAction {
+                    action,
+                    action_count,
+                });
+            }
+            mask[action] = true;
         }
-        mask[action] = 1.0;
+        let (observation, device) = match &self.device {
+            Some(device) => (observation, device.clone()),
+            None => {
+                let batch = B::stack(vec![observation])?;
+                let device = batch.device();
+                let observation = batch.row(0)?;
+                self.device = Some(device.clone());
+                (observation, device)
+            }
+        };
+        let mask = Tensor::<1, Bool>::from_data(TensorData::new(mask, [action_count]), &device);
+        Ok(LegalActionMaskedObservation::new(observation, mask))
     }
-    let mask = Tensor::<1>::from_data(
-        TensorData::new(mask, [action_count]),
-        (&observation.device(), DType::F32),
-    )
-    .cast(observation.dtype());
-    Ok(Tensor::cat(vec![observation, mask], 0))
 }
 
 impl<G, I> Gym<I, 2> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>>,
+    G: LegalActionsGym<I>,
 {
     type Error = LegalActionMaskGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
-    type ObservationSpace = BoxSpace<2>;
+    type ObservationSpace = LegalActionMaskedObservationSpace<G::ObservationSpace>;
 
-    fn reset(&mut self) -> Result<ResetInfo<I, Tensor<1>>, Self::Error> {
+    fn reset(
+        &mut self,
+    ) -> Result<
+        ResetInfo<
+            I,
+            LegalActionMaskedObservation<
+                <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+                Tensor<1, Bool>,
+            >,
+        >,
+        Self::Error,
+    > {
         let reset = self
             .gym
             .reset()
@@ -103,18 +94,32 @@ where
             .gym
             .legal_actions()
             .map_err(LegalActionMaskGymError::GymError)?;
+        let action_count = self.gym.action_space().get_possible_values();
         Ok(ResetInfo {
-            observation: append_legal_action_mask(
-                reset.observation,
-                legal_actions,
-                self.gym.action_space().get_possible_values(),
-            )?,
+            observation: self
+                .wrap_observation::<<G::ObservationSpace as ObservationSpace>::Batch, G::Error>(
+                    reset.observation,
+                    legal_actions,
+                    action_count,
+                )?,
             info: reset.info,
         })
     }
 
-    /// Steps the inner gym with an action shaped `[1]` and appends the post-step legal-action mask.
-    fn step(&mut self, action: Tensor<1, Int>) -> Result<StepInfo<I, Tensor<1>>, Self::Error> {
+    /// Steps the inner gym with an action shaped `[1]` and pairs the post-step observation with its legal-action mask.
+    fn step(
+        &mut self,
+        action: Tensor<1, Int>,
+    ) -> Result<
+        StepInfo<
+            I,
+            LegalActionMaskedObservation<
+                <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+                Tensor<1, Bool>,
+            >,
+        >,
+        Self::Error,
+    > {
         let step = self
             .gym
             .step(action)
@@ -123,12 +128,14 @@ where
             .gym
             .legal_actions()
             .map_err(LegalActionMaskGymError::GymError)?;
+        let action_count = self.gym.action_space().get_possible_values();
         Ok(StepInfo {
-            observation: append_legal_action_mask(
-                step.observation,
-                legal_actions,
-                self.gym.action_space().get_possible_values(),
-            )?,
+            observation: self
+                .wrap_observation::<<G::ObservationSpace as ObservationSpace>::Batch, G::Error>(
+                    step.observation,
+                    legal_actions,
+                    action_count,
+                )?,
             reward: step.reward,
             terminated: step.terminated,
             truncated: step.truncated,
@@ -141,24 +148,16 @@ where
     }
 
     fn observation_space(&self) -> Self::ObservationSpace {
-        let inner_space = self.gym.observation_space();
-        let action_count = self.gym.action_space().get_possible_values();
-        let low = inner_space.low();
-        let high = inner_space.high();
-        let device = low.device();
-        let dtype = low.dtype();
-        let mask_low = Tensor::<2>::zeros([1, action_count], (&device, dtype));
-        let mask_high = Tensor::<2>::ones([1, action_count], (&device, dtype));
-        BoxSpace::new(
-            Tensor::cat(vec![low.clone(), mask_low], 1),
-            Tensor::cat(vec![high.clone(), mask_high], 1),
+        LegalActionMaskedObservationSpace::new(
+            self.gym.observation_space(),
+            self.gym.action_space().get_possible_values(),
         )
     }
 }
 
 impl<G, I> LegalActionsGym<I> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>>,
+    G: LegalActionsGym<I>,
 {
     fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
         self.gym
@@ -169,7 +168,7 @@ where
 
 impl<G, I> PerfectStateGym<I, 2> for LegalActionMaskGym<G>
 where
-    G: LegalActionsGym<I, ObservationSpace = BoxSpace<2>> + PerfectStateGym<I, 2>,
+    G: LegalActionsGym<I> + PerfectStateGym<I, 2>,
 {
     type State = G::State;
 
@@ -555,48 +554,41 @@ mod tests {
     }
 
     #[test]
-    fn legal_action_mask_is_appended_on_reset_and_step() {
+    fn legal_action_mask_is_paired_on_reset_and_step() {
         let device = Device::flex();
         let mut wrapper = LegalActionMaskGym::new(StateTestGym::new(41));
         let reset = wrapper.reset().unwrap();
-        assert_eq!(reset.observation.dims(), [3]);
+        assert_eq!(reset.observation.observation.dims(), [1]);
+        assert_eq!(reset.observation.legal_action_mask.dims(), [2]);
         assert_eq!(
             reset
                 .observation
+                .legal_action_mask
                 .clone()
-                .narrow(0, 1, 2)
                 .into_data()
-                .try_to_vec::<f32>()
-                .unwrap(),
-            [1.0, 1.0]
+                .iter::<bool>()
+                .collect::<Vec<_>>(),
+            [true, true]
         );
         let step = wrapper.step(state_action()).unwrap();
-        let step_values = step.observation.into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(&step_values[1..], &[0.0, 1.0]);
+        assert_eq!(step.observation.observation.dims(), [1]);
+        assert_eq!(
+            step.observation
+                .legal_action_mask
+                .into_data()
+                .iter::<bool>()
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
 
         let space = wrapper.observation_space();
-        assert_eq!(space.shape().as_leaf().unwrap(), [3]);
         assert_eq!(
-            space
-                .low()
-                .clone()
-                .slice([0..1, 1..3])
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap(),
-            [0.0, 0.0]
+            space.shape(),
+            Shape::Tuple(vec![Shape::Leaf(vec![1]), Shape::Leaf(vec![2])])
         );
-        assert_eq!(
-            space
-                .high()
-                .clone()
-                .slice([0..1, 1..3])
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap(),
-            [1.0, 1.0]
-        );
-        assert_eq!(reset.observation.device(), device);
+        assert_eq!(space.action_count(), 2);
+        assert_eq!(reset.observation.observation.device(), device);
+        assert_eq!(reset.observation.legal_action_mask.device(), device);
     }
 
     #[test]
