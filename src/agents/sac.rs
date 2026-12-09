@@ -91,9 +91,8 @@ impl<M, O: ObservationBatch> SACPolicyModel<LegalActionMaskedObservation<O>, Dis
         device: &Device,
     ) -> Result<Tensor<2, burn::tensor::Int>, SpaceError> {
         self.validate_action_selection(observations)?;
-        action_space
-            .sample_batch_masked(&observations.legal_action_mask)
-            .map(|actions| actions.to_device(device))
+        let mask = transfer_bool_tensor(observations.legal_action_mask.clone(), device);
+        action_space.sample_batch_masked(&mask)
     }
 
     fn validate_action_selection(

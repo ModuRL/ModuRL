@@ -303,6 +303,9 @@ where
     }
 
     fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+        if K::KIND == Kind::Bool {
+            return Ok(());
+        }
         let expected_dtype = self.dtype();
         let actual_dtype = other.dtype();
         if actual_dtype != expected_dtype {

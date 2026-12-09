@@ -1466,3 +1466,155 @@ fn act_checks_custom_observation_dtype_without_single_row_write_check() {
         })
     ));
 }
+
+#[test]
+fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+    use crate::observation_batch::ObservationBatch;
+
+    #[derive(Module, Debug)]
+    struct BoolActor {
+        inner: LinearModel,
+    }
+    impl Forward<Tensor<2, Bool>> for BoolActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+        /// Maps Bool observations `[batch_size, 1]` to Float actions `[batch_size, 1]`.
+        fn forward(&self, input: Tensor<2, Bool>) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(input.float())
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct BoolCritic {
+        inner: LinearModel,
+    }
+    impl ActionValueCriticNetwork<Tensor<2, Bool>, 2, 3> for BoolCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+        /// Maps Bool observations `[batch_size, 1]` and Float actions `[batch_size, 1]` to Q-values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(Tensor::cat(
+                vec![observations.clone().float(), actions.clone()],
+                1,
+            ))
+        }
+        /// Maps Bool observations `[batch_size, 1]` and Float candidates `[batch_size, candidates, 1]` to Q-values `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let [batch, candidates, _] = candidate_actions.dims();
+            let actions = candidate_actions.clone().reshape([batch * candidates, 1]);
+            let obs = observations
+                .clone()
+                .float()
+                .unsqueeze_dim::<3>(1)
+                .repeat_dim(1, candidates)
+                .reshape([batch * candidates, 1]);
+            Ok(self
+                .inner
+                .forward(Tensor::cat(vec![obs, actions], 1))?
+                .reshape([batch, candidates, 1]))
+        }
+        /// Maps Bool observations `[batch_size, 1]` and Float candidates `[batch_size, candidates, 1]` to actor Q-values `[batch_size, candidates, 1]`.
+        fn actor_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            self.policy_values(observations, candidate_actions)
+        }
+    }
+
+    struct BoolSpace;
+    impl ObservationSpace for BoolSpace {
+        type Batch = Tensor<2, Bool>;
+        /// Checks Bool observations shaped `[batch_size, 1]`.
+        fn contains(&self, values: &Tensor<2, Bool>) -> bool {
+            values.dims()[1] == 1
+        }
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![1])
+        }
+    }
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let opt_device = Device::flex().autodiff();
+    let env_device = Device::flex();
+    #[allow(deprecated)]
+    let replay_device = Device::ndarray();
+
+    // Verify Flex (Bool(U8)) and NdArray (Bool(Native)) use different Bool storage layouts.
+    let flex_bool =
+        Tensor::<2, Bool>::from_dispatch(
+            <burn::backend::Dispatch as burn::backend::ops::BoolTensorOps<
+                burn::backend::Dispatch,
+            >>::bool_zeros(
+                burn::tensor::Shape::from([2, 1]),
+                env_device.as_dispatch(),
+                burn::tensor::BoolDType::U8,
+            ),
+        );
+    let ndarray_bool =
+        <Tensor<2, Bool> as ObservationBatch>::zeros_like(&flex_bool, 2, &replay_device).unwrap();
+    assert_eq!(flex_bool.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
+    assert_eq!(
+        ndarray_bool.dtype(),
+        DType::Bool(burn::tensor::BoolStore::Native)
+    );
+    ndarray_bool.validate_dtypes_match(&flex_bool).unwrap();
+
+    let critic = ActionValueCritic::builder()
+        .online_network(BoolCritic {
+            inner: linear_model(&[0.5, 0.5], &opt_device, DType::F32),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, BoolSpace, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(BoolActor {
+            inner: linear_model(&[0.25], &opt_device, DType::F32),
+        })
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &opt_device,
+        ))
+        .observation_space(BoolSpace)
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .replay_device(replay_device)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let actions = Tensor::<2>::zeros([2, 1], (&opt_device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&opt_device, DType::F32));
+    let step = MultiGymStepInfo {
+        observations: flex_bool.clone(),
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&flex_bool, actions, step)
+        .unwrap();
+    assert_eq!(ddpg.act_deterministic(&flex_bool).unwrap().dims(), [2, 1]);
+    assert_eq!(ddpg.act(&flex_bool, &mut ()).unwrap().dims(), [2, 1]);
+}
