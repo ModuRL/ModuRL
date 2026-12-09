@@ -160,7 +160,6 @@ where
 impl<M, S, GE, I> Agent<I, 2> for DQNAgent<'_, M, S, GE, I>
 where
     S: ObservationSpace,
-    S::Batch: 'static,
     M: Module + Forward<S::Batch, Output = Tensor<2>>,
     M::Error: std::fmt::Debug,
     GE: std::fmt::Debug,
