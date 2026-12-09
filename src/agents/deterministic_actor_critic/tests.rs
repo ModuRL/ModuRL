@@ -1200,24 +1200,29 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
         .build()
         .unwrap();
 
-    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
-    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
-    let bad_observations = Tensor::<2>::ones([2, 1], (&device, DType::F64));
-    let next_f32 = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let bad_actions = Tensor::<2>::zeros([1, 1], (&device, DType::F32));
+    let bad_rewards = Tensor::<2>::ones([1, 1], (&device, DType::F32));
+    let bad_observations = Tensor::<2>::ones([1, 1], (&device, DType::F64));
+    let bad_next_f32 = Tensor::<2>::ones([1, 1], (&device, DType::F32));
     let bad_step = MultiGymStepInfo {
-        observations: next_f32.clone(),
-        rewards: rewards.clone(),
-        terminated: vec![false, false],
-        truncated: vec![false, false],
-        infos: vec![(), ()],
-        terminal_observations: vec![None, None],
+        observations: bad_next_f32,
+        rewards: bad_rewards,
+        terminated: vec![false],
+        truncated: vec![false],
+        infos: vec![()],
+        terminal_observations: vec![None],
     };
     assert!(
-        ddpg.learn_from_timesteps(&bad_observations, actions.clone(), bad_step)
+        ddpg.learn_from_timesteps(&bad_observations, bad_actions, bad_step)
             .is_err()
     );
 
+    // Retry with a different environment count (2) and valid F32 observations to verify neither
+    // replay dtype nor environment_count was locked by the rejected first transition.
+    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
     let good_observations = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let next_f32 = Tensor::<2>::ones([2, 1], (&device, DType::F32));
     let good_step = MultiGymStepInfo {
         observations: next_f32,
         rewards,
@@ -1228,4 +1233,14 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
     };
     ddpg.learn_from_timesteps(&good_observations, actions, good_step)
         .unwrap();
+
+    // Once replay is initialized with F32 observations, action selection must reject F64 inputs.
+    assert!(matches!(
+        ddpg.act(&bad_observations, &mut ()),
+        Err(DeterministicActorCriticError::DType {
+            field: "observations",
+            expected: DType::F32,
+            actual: DType::F64,
+        })
+    ));
 }

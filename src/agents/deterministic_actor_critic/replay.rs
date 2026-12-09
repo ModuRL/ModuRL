@@ -7,7 +7,7 @@ use crate::buffers::experience_replay::{
     AlignedObservationReplay, ExperienceReplay, ExperienceReplayError, ReplayStorage,
     ReplayStorageError, TensorReplayColumn, replay_index_tensor,
 };
-use crate::observation_batch::ObservationBatch;
+use crate::observation_batch::{ObservationBatch, ObservationBatchError};
 use crate::spaces::Shape;
 use crate::tensor_operations::transfer_bool_tensor;
 
@@ -101,6 +101,17 @@ impl<B: ObservationBatch, const A: usize> DeterministicReplay<B, A> {
     /// Uses the shared replay sampler and preserves the configured storage dtypes and device.
     pub(super) fn sample(&self) -> Result<DeterministicBatch<B, A>, DeterministicReplayError> {
         self.buffer.sample().map_err(replay_error)
+    }
+
+    /// Validates that `observations` match the replay's stored per-field dtypes.
+    pub(super) fn validate_observation_dtypes(
+        &self,
+        observations: &B,
+    ) -> Result<(), ObservationBatchError> {
+        self.buffer
+            .storage()
+            .observations
+            .validate_observation_dtypes(observations)
     }
 
     #[cfg(test)]

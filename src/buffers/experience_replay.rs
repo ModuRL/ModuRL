@@ -285,6 +285,17 @@ impl<B: ObservationBatch> AlignedObservationReplay<B> {
         Ok(())
     }
 
+    /// Validates that `observations` match the stored per-field dtypes and shapes without mutating storage.
+    pub(crate) fn validate_observation_dtypes(
+        &self,
+        observations: &B,
+    ) -> Result<(), ObservationBatchError> {
+        let sample = observations
+            .slice_rows(0..1)?
+            .to_device(&self.observations.device());
+        self.observations.validate_assign_rows(&(0..1), &sample)
+    }
+
     /// Validates and stores `states` and `next_states` shaped `[environment_count, ...item_shape]`.
     /// Both batches must match storage item shapes and dtypes; they are transferred to the storage device.
     /// Start must be a multiple of `environment_count` below capacity; `truncated` is Bool `[environment_count, 1]`.
@@ -516,6 +527,10 @@ where
 
     pub fn get_batch_size(&self) -> usize {
         self.batch_size
+    }
+
+    pub(crate) fn storage(&self) -> &S {
+        &self.storage
     }
 
     pub(crate) fn storage_mut(&mut self) -> &mut S {

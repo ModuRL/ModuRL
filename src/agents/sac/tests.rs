@@ -1236,7 +1236,7 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
         .observation_space(env.observation_space())
         .replay_capacity(16)
         .batch_size(4)
-        .training_start(0)
+        .training_start(4)
         .training_horizon(8)
         .build()
         .unwrap();

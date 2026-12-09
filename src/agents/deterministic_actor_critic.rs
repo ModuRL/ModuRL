@@ -664,6 +664,20 @@ where
             }
             .into());
         }
+        if let Some(replay) = &self.replay {
+            replay
+                .validate_observation_dtypes(observations)
+                .map_err(|error| match error {
+                    ObservationBatchError::DTypeMismatch {
+                        expected, actual, ..
+                    } => DeterministicActorCriticError::DType {
+                        field: "observations",
+                        expected,
+                        actual,
+                    },
+                    other => DeterministicActorCriticError::ObservationBatchError(other),
+                })?;
+        }
         Ok(())
     }
 
@@ -1067,6 +1081,7 @@ where
             replay.insert(insert)?;
             self.replay = Some(replay);
         }
+        self.environment_count = Some(count);
         let mut completed = Vec::new();
         for (index, reward) in reward_values.into_iter().enumerate() {
             if let Some(entry) = episodes.record(
@@ -1239,7 +1254,6 @@ where
             });
         }
         self.schedule_progress.default_horizon(num_timesteps);
-        self.environment_count = Some(count);
         let mut episodes = EpisodeTracker::new(count);
         let mut elapsed = 0;
         while elapsed < num_timesteps {
@@ -1266,8 +1280,7 @@ where
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = step.terminated.len();
         self.validate_environment_count(count)?;
-        let validated_count = self.validate_timestep(observations, &actions, &step)?;
-        self.environment_count = Some(validated_count);
+        self.validate_timestep(observations, &actions, &step)?;
         let mut episodes = match self.timestep_episodes.take() {
             Some(episodes) if episodes.returns.len() == count => episodes,
             _ => EpisodeTracker::new(count),

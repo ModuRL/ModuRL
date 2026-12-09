@@ -800,12 +800,16 @@ where
         self.decode_actions(latent, observations.batch_size())
     }
 
-    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise policy samples.
+    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before
+    /// `training_start` for continuous spaces, otherwise policy samples (so discrete policies
+    /// such as `MaskedLogits` enforce legal-action masks during warmup as well).
     fn training_actions(
         &self,
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
-        if self.schedule_progress.elapsed_steps() < self.training_start {
+        if self.schedule_progress.elapsed_steps() < self.training_start
+            && const { matches!(AS::Kind::KIND, burn::tensor::kind::Kind::Float) }
+        {
             self.validate_observations(observations)?;
             let actions = self
                 .action_space
@@ -814,13 +818,7 @@ where
                     &self.replay_storage_config.optimization_device(),
                 )
                 .map_err(SACError::SpaceError)?;
-            Ok(
-                if const { matches!(AS::Kind::KIND, burn::tensor::kind::Kind::Float) } {
-                    <DType as Cast<A, AS::Kind>>::cast(actions, self.dtype).without_autodiff()
-                } else {
-                    actions.without_autodiff()
-                },
-            )
+            Ok(<DType as Cast<A, AS::Kind>>::cast(actions, self.dtype).without_autodiff())
         } else {
             self.stochastic_action(observations)
         }

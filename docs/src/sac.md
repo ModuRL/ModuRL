@@ -5,7 +5,7 @@ The SAC agent uses Burn and is available through `modurl::agents::sac` and the p
 `SACModelGroup` groups the policy, critic, and execution tensor types.
 The builder infers this group from the supplied models and spaces.
 Explicit agent annotations use `SACAgent<'a, G, OS, AS, GE, I, A>`, where `G` is the model group.
-The observation and candidate ranks are inferred; `A` is the environment action batch rank.
+The observation batch type and candidate rank are inferred; `A` is the environment action batch rank.
 
 Soft Actor-Critic (SAC) trains one stochastic actor and two Q-value critics
 from replayed transitions. The algorithm traditionally known as SAC almost
@@ -241,15 +241,15 @@ Important defaults and constraints are:
 | `dtype` | `F32` | Floating-point training statistics; does not cast observations |
 
 Models and automatic log alpha must use the optimization device. Critic outputs must use the configured compute dtype.
-Replay storage is allocated for the first collected transition and retained across `learn` calls.
-Replay preserves native observation kind and first-batch dtype; later observation dtype changes return an error.
+Replay storage is allocated on the first successful transition insert and retained across `learn` calls.
+Replay preserves each observation field's native kind and dtype from that first insert; later observation dtype changes return an error.
 User models or explicit preprocessing perform input conversions. Replay stores rewards without casting them;
 environment rewards must match the configured dtype and critic outputs. Policy statistics are still converted to compute dtype.
 For F64 critics, configure the environment to emit F64 rewards or map them explicitly before passing them to the agent.
 The agent owns concrete native policy and critic models; the builder returns `SACConfigurationError` for invalid construction.
 The observation space may be any `ObservationSpace` (tensors, tuples, `LegalActionMaskedObservationSpace`, or custom `ObservationBatch` types).
 The action space must have a `Shape::Leaf` item shape; the builder rejects non-leaf action shapes with `SACConfigurationError::NonLeafShape`.
-When using `LegalActionMaskedObservation` + `MaskedLogits`, set `.training_start(0)` because SAC's warmup phase samples uniformly from `action_space.sample_batch` without running the policy.
+For discrete action spaces, SAC samples warmup actions through the policy so `LegalActionMaskedObservation` + `MaskedLogits` enforces legal-action masks during warmup as well.
 Runtime failures retain policy, critic, environment, space, tensor-read, and replay causes in `SACError`.
 
 A categorical CPU example is also available:

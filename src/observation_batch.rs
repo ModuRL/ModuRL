@@ -61,7 +61,10 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         values: &Self,
     ) -> Result<(), ObservationBatchError>;
     /// Validates internal consistency across composite fields (matching batch sizes and devices).
-    /// Leaf batches are always internally consistent.
+    ///
+    /// Leaf batches are always internally consistent and may rely on this default implementation.
+    /// Custom composite batches holding multiple tensors or sub-batches must override this method
+    /// to verify that every inner field agrees on batch size and device.
     fn validate(&self) -> Result<(), ObservationBatchError> {
         Ok(())
     }
