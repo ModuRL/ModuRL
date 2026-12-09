@@ -425,6 +425,7 @@ impl<
     const C: usize,
 > SACModelTypes for SACModelGroup<P, N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>>
 where
+    Tensor<O, K>: ObservationBatch,
     DType: Cast<A, H, OutputKind = H>,
 {
     type Policy = P;
@@ -452,6 +453,7 @@ impl<
     const C: usize,
 > SACPolicyModelTypes<N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>> for P
 where
+    Tensor<O, K>: ObservationBatch,
     DType: Cast<A, H, OutputKind = H>,
 {
     type ModelGroup = SACModelGroup<P, N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>>;

@@ -35,6 +35,11 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: added `ObservationBatch::{zeros_like, assign_rows}`, generalized aligned observation replay over any
+  `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
+  support tuple and custom `ObservationBatch` observations directly while preserving each field's native dtype in
+  replay (`legal_action_mask(true)` remains limited to flat rank-2 tensor observations and returns `NonLeafShape` for
+  tuple observation spaces).
 - Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
   (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
   `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and
@@ -102,7 +107,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Added `SACConfigurationError::NonLeafShape` and
   `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf observation
   or action shapes, and `QLearningConfigurationError::NonLeafShape` for non-leaf
-  observation shapes.
+  observation shapes when `legal_action_mask(true)` is enabled.
 - PPO and A2C use `.logger(...)` instead of `.logging_info(...)` to match the other agents.
 - All agent optimizers accept constant `f64` learning rates or a `ParameterSchedule`.
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
@@ -320,8 +325,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - DQN and DDQN expose the trained online Q-network through `network()`. Save it with Burn's
   `save_file` and reload it through `.online_q_network(...)`. Only model weights are saved;
   replay, optimizer and target-network state are not.
-- `DQNAgent<'a, M, S, GE, I = (), R = 2>` and `DDQNAgent` own a concrete Burn model `M`
-  and observation space `S`. `R` includes the batch axis; native observation kinds and dtypes are preserved.
+- `DQNAgent<'a, M, S, GE, I = ()>` and `DDQNAgent<'a, M, S, GE, I = ()>` own a concrete Burn model `M`
+  and observation space `S`. Native observation kinds, dtypes, and composite `ObservationBatch` layouts are preserved.
 - Constructors use `Type::builder()`. Supply `.online_q_network(model)`, a Burn optimizer through `.optimizer(...)`,
   and an explicit `.learning_rate(...)`. Removed `.target_q_network(...)`, `.online_vars(...)`, and `.target_vars(...)`.
 - DQN and DDQN have no `.dtype(...)` setting. Replay preserves the environment reward dtype, and learning

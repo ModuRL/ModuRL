@@ -3,13 +3,16 @@ use burn::{
     module::Module,
     optim::{GradientsParams, ModuleOptimizer},
     tensor::{
-        Bool, Cast, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor,
+        Bool, DType, Device, Float, FloatDType, IndexingUpdateOp, Int, IntDType, Tensor,
         TensorData, TensorReadError,
-        kind::{Autodiff, Basic},
     },
 };
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use crate::{
     agents::{ReplayStorageConfig, checked_learning_rate},
@@ -23,9 +26,8 @@ use crate::{
     parameter_schedule::{
         LinearSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
-    spaces::{ActionSpace, Discrete, ObservationSpace, SpaceError},
+    spaces::{ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
-    tensor_rank::{NextRank, PrevRank},
     wrappers::split_legal_action_mask,
 };
 
@@ -237,48 +239,80 @@ pub(crate) trait QLearningTarget {
     ) -> Tensor<2>;
 }
 
-struct QLearningBatch<const R: usize, K: Autodiff> {
-    observations: Tensor<R, K>,
-    next_observations: Tensor<R, K>,
+struct QLearningBatch<B: ObservationBatch> {
+    observations: B,
+    next_observations: B,
     actions: Tensor<2, Int>,
     rewards: Tensor<2>,
     next_terminated: Tensor<2, Bool>,
 }
 
-struct QLearningInsert<const R: usize, K: Autodiff> {
-    observations: Tensor<R, K>,
-    next_observations: Tensor<R, K>,
+struct QLearningInsert<B: ObservationBatch> {
+    observations: B,
+    next_observations: B,
     actions: Tensor<2, Int>,
     rewards: Tensor<2>,
     next_terminated: Tensor<2, Bool>,
     next_truncated: Tensor<2, Bool>,
 }
 
-struct QLearningReplayStorage<const R: usize, K: Autodiff> {
-    observations: Option<AlignedObservationReplay<R, K>>,
+struct QLearningReplayStorage<B: ObservationBatch> {
+    observations: Option<AlignedObservationReplay<B>>,
     actions: TensorReplayColumn<2, Int>,
     rewards: Option<TensorReplayColumn<2>>,
     next_terminated: TensorReplayColumn<2, Bool>,
-    observation_storage_shape: [usize; R],
+    capacity: usize,
+    expected_observation_shape: Shape,
     device: Device,
 }
 
-impl<const R: usize, K: Autodiff> QLearningReplayStorage<R, K> {
-    /// Configures observation storage [capacity, ...observation_shape], Int actions [capacity, 1], and scalar statistics [capacity, 1].
+fn validate_observation_item_shape(
+    field: &'static str,
+    expected: &Shape,
+    actual: &Shape,
+    batch_size: usize,
+) -> Result<(), ReplayStorageError> {
+    if actual == expected {
+        return Ok(());
+    }
+    if let (Shape::Leaf(expected_dims), Shape::Leaf(actual_dims)) = (expected, actual) {
+        let mut expected_full = Vec::with_capacity(expected_dims.len() + 1);
+        expected_full.push(batch_size);
+        expected_full.extend_from_slice(expected_dims);
+        let mut actual_full = Vec::with_capacity(actual_dims.len() + 1);
+        actual_full.push(batch_size);
+        actual_full.extend_from_slice(actual_dims);
+        return Err(ReplayStorageError::ShapeMismatch {
+            field,
+            expected: expected_full,
+            actual: actual_full,
+        });
+    }
+    Err(ObservationBatchError::ShapeMismatch {
+        index: 0,
+        expected: expected
+            .as_leaf()
+            .map(|dims| dims.to_vec())
+            .unwrap_or_default(),
+        actual: actual
+            .as_leaf()
+            .map(|dims| dims.to_vec())
+            .unwrap_or_default(),
+    }
+    .into())
+}
+
+impl<B: ObservationBatch> QLearningReplayStorage<B> {
+    /// Configures observation storage `[capacity, ...item_shape]`, Int actions `[capacity, 1]`, and scalar statistics `[capacity, 1]`.
     /// The first batch selects the observation and reward dtypes. All stored experience has no autodiff graph.
-    fn new(observation_storage_shape: [usize; R], device: Device) -> Self {
-        const {
-            assert!(R >= 2, "observations require batch and item axes");
-        }
+    fn new(capacity: usize, expected_observation_shape: Shape, device: Device) -> Self {
         Self {
             observations: None,
-            actions: TensorReplayColumn::new(
-                [observation_storage_shape[0], 1],
-                (&device, DType::U32),
-            ),
+            actions: TensorReplayColumn::new([capacity, 1], (&device, DType::U32)),
             rewards: None,
-            next_terminated: TensorReplayColumn::new([observation_storage_shape[0], 1], &device),
-            observation_storage_shape,
+            next_terminated: TensorReplayColumn::new([capacity, 1], &device),
+            capacity,
+            expected_observation_shape,
             device,
         }
     }
@@ -290,25 +324,24 @@ impl<const R: usize, K: Autodiff> QLearningReplayStorage<R, K> {
         if let Some(observations) = &self.observations {
             observations.validate_environment_count(environment_count)
         } else {
-            validate_replay_alignment(self.observation_storage_shape[0], environment_count)
-                .map(|_| ())
+            validate_replay_alignment(self.capacity, environment_count).map(|_| ())
         }
     }
 }
 
-impl<const R: usize, K: Autodiff> ReplayStorage for QLearningReplayStorage<R, K> {
-    type Insert = QLearningInsert<R, K>;
-    type Batch = QLearningBatch<R, K>;
+impl<B: ObservationBatch> ReplayStorage for QLearningReplayStorage<B> {
+    type Insert = QLearningInsert<B>;
+    type Batch = QLearningBatch<B>;
     type Error = QLearningReplayError;
 
     fn capacity(&self) -> usize {
-        self.observation_storage_shape[0]
+        self.capacity
     }
 
-    /// Inserts native rank-R observations [num_envs, ...observation_shape], Int actions [num_envs, 1], and statistics [num_envs, 1].
-    /// Observations and rewards retain their kind and first-batch dtype. Transfers to storage device and detaches every column.
+    /// Inserts observations `[num_envs, ...item_shape]`, Int actions `[num_envs, 1]`, and statistics `[num_envs, 1]`.
+    /// Observations and rewards retain their native kinds and first-batch dtypes. Transfers to storage device and detaches every column.
     fn insert(&mut self, start: usize, transitions: Self::Insert) -> Result<usize, Self::Error> {
-        let count = transitions.observations.dims()[0];
+        let count = transitions.observations.batch_size();
         for (field, actual) in [
             ("actions", transitions.actions.dims()[0]),
             ("rewards", transitions.rewards.dims()[0]),
@@ -331,16 +364,28 @@ impl<const R: usize, K: Autodiff> ReplayStorage for QLearningReplayStorage<R, K>
             &transitions.next_truncated,
             [count, 1],
         )?;
+        validate_observation_item_shape(
+            "observations",
+            &self.expected_observation_shape,
+            &transitions.observations.item_shape(),
+            count,
+        )?;
+        validate_observation_item_shape(
+            "next observations",
+            &self.expected_observation_shape,
+            &transitions.next_observations.item_shape(),
+            transitions.next_observations.batch_size(),
+        )?;
         let reward_dtype = transitions.rewards.dtype();
         if let Some(rewards) = &self.rewards {
             rewards.validate_dtype("rewards", &transitions.rewards)?;
         }
-        let dtype = transitions.observations.dtype();
         let mut new_observations = if self.observations.is_none() {
-            Some(AlignedObservationReplay::new(
-                self.observation_storage_shape,
+            Some(AlignedObservationReplay::new_like(
+                &transitions.observations,
+                self.capacity,
                 count,
-                (&self.device, dtype),
+                &self.device,
             )?)
         } else {
             None
@@ -365,10 +410,7 @@ impl<const R: usize, K: Autodiff> ReplayStorage for QLearningReplayStorage<R, K>
         )?;
         self.rewards
             .get_or_insert_with(|| {
-                TensorReplayColumn::new(
-                    [self.observation_storage_shape[0], 1],
-                    (&self.device, reward_dtype),
-                )
+                TensorReplayColumn::new([self.capacity, 1], (&self.device, reward_dtype))
             })
             .write(start, transitions.rewards.to_device(&self.device))?;
         self.next_terminated.write(
@@ -378,8 +420,8 @@ impl<const R: usize, K: Autodiff> ReplayStorage for QLearningReplayStorage<R, K>
         Ok(count)
     }
 
-    /// Samples detached native rank-R observations [sample_count, ...observation_shape], actions [sample_count, 1], and statistics [sample_count, 1].
-    /// Observation kind, item axes, and observation and reward dtypes remain unchanged on the storage device.
+    /// Samples detached observations `[sample_count, ...item_shape]`, actions `[sample_count, 1]`, and statistics `[sample_count, 1]`.
+    /// Observation kinds, item shapes, and observation and reward dtypes remain unchanged on the storage device.
     fn gather(&self, indices: &[usize]) -> Result<Self::Batch, Self::Error> {
         let observations = self
             .observations
@@ -413,9 +455,9 @@ impl<const R: usize, K: Autodiff> ReplayStorage for QLearningReplayStorage<R, K>
     }
 }
 
-struct QCollectedTransitions<'a, const R: usize, K: Autodiff> {
-    observations: &'a Tensor<R, K>,
-    next_observations: &'a Tensor<R, K>,
+struct QCollectedTransitions<'a, B: ObservationBatch> {
+    observations: &'a B,
+    next_observations: &'a B,
     actions: &'a Tensor<2, Int>,
     rewards: &'a Tensor<2>,
     terminated: &'a [bool],
@@ -423,22 +465,43 @@ struct QCollectedTransitions<'a, const R: usize, K: Autodiff> {
     first_timestep: usize,
 }
 
-type QLearningReplay<S, const R: usize> = ExperienceReplay<
-    QLearningInsert<
-        R,
-        <<S as ObservationSpace>::Batch as crate::tensor_rank::TensorBatchTypes>::Kind,
-    >,
-    QLearningReplayStorage<
-        R,
-        <<S as ObservationSpace>::Batch as crate::tensor_rank::TensorBatchTypes>::Kind,
-    >,
+type QLearningReplay<S> = ExperienceReplay<
+    QLearningInsert<<S as ObservationSpace>::Batch>,
+    QLearningReplayStorage<<S as ObservationSpace>::Batch>,
 >;
 
-pub(crate) struct QLearningAgent<M, S, GE, T, const R: usize = 2>
+fn is_rank2_tensor_batch<B: 'static>() -> bool {
+    let type_id = TypeId::of::<B>();
+    type_id == TypeId::of::<Tensor<2, Float>>()
+        || type_id == TypeId::of::<Tensor<2, Int>>()
+        || type_id == TypeId::of::<Tensor<2, Bool>>()
+}
+
+fn extract_trailing_legal_action_mask<B: ObservationBatch + 'static>(
+    observations: &B,
+    action_count: usize,
+) -> Result<Tensor<2>, (usize, usize)> {
+    let any = observations as &dyn Any;
+    if let Some(tensor) = any.downcast_ref::<Tensor<2, Float>>() {
+        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
+            .map_err(|error| (error.columns, error.action_count))?;
+        Ok(mask.cast(FloatDType::F32))
+    } else if let Some(tensor) = any.downcast_ref::<Tensor<2, Int>>() {
+        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
+            .map_err(|error| (error.columns, error.action_count))?;
+        Ok(mask.float().cast(FloatDType::F32))
+    } else if let Some(tensor) = any.downcast_ref::<Tensor<2, Bool>>() {
+        let (_, mask) = split_legal_action_mask(tensor.clone(), action_count)
+            .map_err(|error| (error.columns, error.action_count))?;
+        Ok(mask.float().cast(FloatDType::F32))
+    } else {
+        unreachable!("legal_action_mask configuration enforces rank-2 tensor batches")
+    }
+}
+
+pub(crate) struct QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
-    S::Batch: crate::tensor_rank::TensorBatchTypes,
-    <S::Batch as crate::tensor_rank::TensorBatchTypes>::Kind: Autodiff,
 {
     online_q_network: M,
     target_q_network: M,
@@ -450,7 +513,7 @@ where
     schedule_progress: ScheduleProgress,
     action_space: Discrete,
     observation_space: S,
-    experience_replay: QLearningReplay<S, R>,
+    experience_replay: QLearningReplay<S>,
     gamma: f64,
     update_frequency: usize,
     training_start: usize,
@@ -463,11 +526,11 @@ where
 }
 
 #[bon]
-impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
+impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
-    S: ObservationSpace<Batch = Tensor<R, K>>,
-    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
-    Tensor<R, K>: ObservationBatch + PrevRank,
+    S: ObservationSpace,
+    S::Batch: 'static,
+    M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -495,18 +558,20 @@ where
         replay_device: Option<Device>,
         #[builder(default)] legal_action_mask: bool,
     ) -> Result<Self, QLearningConfigurationError> {
-        const {
-            assert!(R >= 2, "observations require batch and item axes");
-        }
         if checked_learning_rate(learning_rate.value(0.0)).is_none() {
             return Err(QLearningConfigurationError::InvalidLearningRate);
         }
-        let observation_shape_tree = observation_space.shape();
-        let observation_shape = observation_shape_tree
-            .as_leaf()
-            .ok_or(QLearningConfigurationError::NonLeafShape)?;
-        if legal_action_mask && R != 2 {
-            return Err(QLearningConfigurationError::LegalActionMaskRequiresRank2 { actual: R });
+        let observation_shape = observation_space.shape();
+        if legal_action_mask {
+            match &observation_shape {
+                Shape::Leaf(dims) if dims.len() == 1 && is_rank2_tensor_batch::<S::Batch>() => {}
+                Shape::Leaf(dims) => {
+                    return Err(QLearningConfigurationError::LegalActionMaskRequiresRank2 {
+                        actual: dims.len() + 1,
+                    });
+                }
+                Shape::Tuple(_) => return Err(QLearningConfigurationError::NonLeafShape),
+            }
         }
         let initial_epsilon = epsilon_schedule.value(0.0);
         QLearningConfigurationValidator::validate_configuration()
@@ -520,21 +585,12 @@ where
             .maybe_training_horizon(training_horizon)
             .call()?;
 
-        let mut observation_storage_shape = vec![replay_capacity];
-        observation_storage_shape.extend(observation_shape);
-        let actual = observation_storage_shape.len() - 1;
-        let observation_storage_shape: [usize; R] =
-            observation_storage_shape.try_into().map_err(|_| {
-                QLearningConfigurationError::ObservationRank {
-                    expected: R - 1,
-                    actual,
-                }
-            })?;
         let replay_storage_config =
             ReplayStorageConfig::from_models(online_q_network.devices(), replay_device)
                 .ok_or(QLearningConfigurationError::ModelDevice)?;
-        let replay_storage = QLearningReplayStorage::<R, K>::new(
-            observation_storage_shape,
+        let replay_storage = QLearningReplayStorage::<S::Batch>::new(
+            replay_capacity,
+            observation_shape,
             replay_storage_config.storage_device(),
         );
         let optimization_device = replay_storage_config.optimization_device();
@@ -577,11 +633,11 @@ where
     }
 }
 
-impl<M, S, GE, T, const R: usize, K: Autodiff, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T, R>
+impl<M, S, GE, T, ME: std::fmt::Debug> QLearningAgent<M, S, GE, T>
 where
-    S: ObservationSpace<Batch = Tensor<R, K>>,
-    M: Module + Forward<Tensor<R, K>, Output = Tensor<2>, Error = ME>,
-    Tensor<R, K>: ObservationBatch + PrevRank,
+    S: ObservationSpace,
+    S::Batch: 'static,
+    M: Module + Forward<S::Batch, Output = Tensor<2>, Error = ME>,
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
@@ -597,32 +653,28 @@ where
         &self.observation_space
     }
 
-    /// Moves rank-R observations [batch_size, ...observation_shape] to the optimization device.
+    /// Moves observations `[batch_size, ...item_shape]` to the optimization device.
     /// Preserves every axis, native kind, dtype, and gradient path. The model must accept the observation dtype.
-    fn model_observations(&self, observations: Tensor<R, K>) -> Tensor<R, K> {
+    fn model_observations(&self, observations: S::Batch) -> S::Batch {
         observations.to_device(&self.replay_storage_config.optimization_device())
     }
 
-    /// Selects U32 Int actions [batch_size, 1] from rank-R observations [batch_size, ...observation_shape].
-    /// Selection uses the optimization device and the observations' native kind and dtype.
+    /// Selects U32 Int actions `[batch_size, 1]` from observations `[batch_size, ...item_shape]`.
+    /// Selection uses the optimization device and the observations' native kinds and dtypes.
     pub(crate) fn act(
         &mut self,
-        observations: &Tensor<R, K>,
-    ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>>
-    where
-        FloatDType: Cast<2, K, OutputKind = Float>,
-    {
+        observations: &S::Batch,
+    ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>> {
         let observations = self.model_observations(observations.clone());
         let legal_action_mask = if self.legal_action_mask {
-            let batch_size = observations.dims()[0];
-            let feature_count = observations.dims()[1..].iter().product();
-            let flat_observations = observations.clone().reshape([batch_size, feature_count]);
-            let (_, mask) =
-                split_legal_action_mask(flat_observations, self.action_space.get_possible_values())
-                    .map_err(|error| QAgentError::LegalActionMaskShape {
-                        actual: error.columns,
-                        action_count: error.action_count,
-                    })?;
+            let mask = extract_trailing_legal_action_mask(
+                &observations,
+                self.action_space.get_possible_values(),
+            )
+            .map_err(|(actual, action_count)| QAgentError::LegalActionMaskShape {
+                actual,
+                action_count,
+            })?;
             Some(mask)
         } else {
             None
@@ -638,6 +690,9 @@ where
         .map_err(|error| match error {
             EpsilonGreedyError::ModelError(error) => QAgentError::ModelError(error),
             EpsilonGreedyError::SpaceError(error) => QAgentError::SpaceError(error),
+            EpsilonGreedyError::ObservationBatch(error) => {
+                QAgentError::ObservationBatchError(error)
+            }
         })
     }
 
@@ -735,7 +790,7 @@ where
     /// Rewards [num_envs, 1] feed episode metrics. Only termination blocks bootstrapping; truncation retains terminal observations.
     fn store_vectorized_transitions(
         &mut self,
-        transitions: QCollectedTransitions<'_, R, K>,
+        transitions: QCollectedTransitions<'_, S::Batch>,
         episodes: &mut QEpisodeTracker,
     ) -> Result<Vec<QEpisodeLogEntry>, QAgentError<GE, ME>> {
         let environment_count = transitions.terminated.len();
@@ -781,18 +836,18 @@ where
     /// Validates one transition's leading environment batch shape.
     fn validate_timestep<I>(
         &mut self,
-        observations: &Tensor<R, K>,
+        observations: &S::Batch,
         actions: &Tensor<2, Int>,
-        step: &MultiGymStepInfo<I, Tensor<R, K>>,
+        step: &MultiGymStepInfo<I, S::Batch>,
     ) -> Result<usize, QAgentError<GE, ME>> {
         let count = step.terminated.len();
         for (field, actual) in [
-            ("observations", observations.dims()[0]),
+            ("observations", observations.batch_size()),
             ("training actions", actions.dims()[0]),
             ("truncation flags", step.truncated.len()),
             ("terminal observations", step.terminal_observations.len()),
             ("environment infos", step.infos.len()),
-            ("environment observations", step.observations.dims()[0]),
+            ("environment observations", step.observations.batch_size()),
             ("environment rewards", step.rewards.dims()[0]),
         ] {
             if actual != count {
@@ -808,18 +863,14 @@ where
     }
 
     /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
-    fn collect_timestep<I, const U: usize>(
+    fn collect_timestep<I>(
         &mut self,
-        observations: &Tensor<R, K>,
+        observations: &S::Batch,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<R, K>>,
+        step: MultiGymStepInfo<I, S::Batch>,
         episodes: &mut QEpisodeTracker,
         logger: &mut dyn QLearningLogger<I>,
-    ) -> Result<(), QAgentError<GE, ME>>
-    where
-        Tensor<R, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<R, K>>,
-    {
+    ) -> Result<(), QAgentError<GE, ME>> {
         let count = step.terminated.len();
         let first_timestep = self.schedule_progress.elapsed_steps();
         let transition_next_observations = step.transition_next_observations()?;
@@ -887,20 +938,15 @@ where
             fields(num_timesteps)
         )
     )]
-    /// Collects native rank-R observations `[num_envs, ...observation_shape]` and Int actions `[num_envs, 1]`.
-    /// Terminal observations omit the batch axis and preserve observation kind, dtype, and device.
+    /// Collects native observations `[num_envs, ...item_shape]` and Int actions `[num_envs, 1]`.
+    /// Terminal observations omit the batch axis and preserve observation kinds, dtypes, and device.
     /// Each call resets environments; schedule and replay progress persist.
-    pub(crate) fn learn<I, const U: usize>(
+    pub(crate) fn learn<I>(
         &mut self,
         env: &mut dyn MultiGym<I, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S>,
         num_timesteps: usize,
         logger: &mut dyn QLearningLogger<I>,
-    ) -> Result<(), QAgentError<GE, ME>>
-    where
-        Tensor<R, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<R, K>>,
-        FloatDType: Cast<2, K, OutputKind = Float>,
-    {
+    ) -> Result<(), QAgentError<GE, ME>> {
         let mut elapsed_timesteps = 0;
         let environment_count = env.num_envs();
         self.timestep_episodes = None;
@@ -934,17 +980,13 @@ where
     }
 
     /// Processes a caller-collected transition with matching environment batch shapes.
-    pub(crate) fn learn_from_timesteps<I, const U: usize>(
+    pub(crate) fn learn_from_timesteps<I>(
         &mut self,
-        observations: &Tensor<R, K>,
+        observations: &S::Batch,
         actions: Tensor<2, Int>,
-        step: MultiGymStepInfo<I, Tensor<R, K>>,
+        step: MultiGymStepInfo<I, S::Batch>,
         logger: &mut dyn QLearningLogger<I>,
-    ) -> Result<(), QAgentError<GE, ME>>
-    where
-        Tensor<R, K>: ObservationBatch<Item = Tensor<U, K>> + PrevRank<Prev = Tensor<U, K>>,
-        Tensor<U, K>: NextRank<Next = Tensor<R, K>>,
-    {
+    ) -> Result<(), QAgentError<GE, ME>> {
         let count = self.validate_timestep(observations, &actions, &step)?;
         self.experience_replay
             .storage_mut()
@@ -1013,28 +1055,24 @@ pub(crate) enum EpsilonGreedyError<E> {
     ModelError(#[source] E),
     #[error("action-space sampling failed: {0}")]
     SpaceError(#[from] SpaceError),
+    #[error("observation batch operation failed: {0}")]
+    ObservationBatch(#[from] ObservationBatchError),
 }
 
-/// Selects U32 Int actions `[batch_size, 1]` from rank-R observations `[batch_size, ...observation_shape]`.
-/// An optional legal-action mask has shape `[batch_size, action_count]`.
+/// Selects U32 Int actions `[batch_size, 1]` from observations `[batch_size, ...item_shape]`.
+/// An optional Float legal-action mask has shape `[batch_size, action_count]`.
 /// The `rng` argument only decides which rows explore; random actions use the backend device RNG, seeded with `Device::seed`.
 /// The callback receives only greedy rows and returns Float Q values `[selected_batch, action_count]` on the input device.
 /// The caller validates epsilon and category count.
-pub(crate) fn epsilon_greedy_actions<const R: usize, K: Basic, E>(
-    observations: &Tensor<R, K>,
+pub(crate) fn epsilon_greedy_actions<B: ObservationBatch, E>(
+    observations: &B,
     epsilon: f64,
     action_space: &Discrete,
     rng: &mut impl Rng,
-    legal_action_mask: Option<&Tensor<2, K>>,
-    forward: impl FnOnce(&Tensor<R, K>) -> Result<Tensor<2>, E>,
-) -> Result<Tensor<2, Int>, EpsilonGreedyError<E>>
-where
-    FloatDType: Cast<2, K, OutputKind = Float>,
-{
-    const {
-        assert!(R >= 2, "observations require batch and item axes");
-    }
-    let batch_size = observations.dims()[0];
+    legal_action_mask: Option<&Tensor<2>>,
+    forward: impl FnOnce(&B) -> Result<Tensor<2>, E>,
+) -> Result<Tensor<2, Int>, EpsilonGreedyError<E>> {
+    let batch_size = observations.batch_size();
     let device = observations.device();
     if epsilon == 0.0 {
         return Ok(forward(observations)
@@ -1065,10 +1103,8 @@ where
             (&device, DType::I64),
         );
         let random_actions = match legal_action_mask {
-            Some(mask) => action_space.sample_batch_masked(&<FloatDType as Cast<2, K>>::cast(
-                mask.clone().select(0, rows.clone()),
-                FloatDType::F32,
-            )),
+            Some(mask) => action_space
+                .sample_batch_masked(&mask.clone().select(0, rows.clone()).cast(FloatDType::F32)),
             None => action_space
                 .sample_batch(random_count, &device)
                 .map(|actions| actions.cast(DType::U32)),
@@ -1084,7 +1120,10 @@ where
         TensorData::new(greedy_rows, [greedy_count]),
         (&device, DType::I64),
     );
-    let selected = observations.clone().select(0, rows.clone());
+    let selected = observations
+        .clone()
+        .select(rows.clone())
+        .map_err(EpsilonGreedyError::ObservationBatch)?;
     let greedy_actions = forward(&selected)
         .map_err(EpsilonGreedyError::ModelError)?
         .argmax(1)

@@ -4,6 +4,7 @@ use crate::buffers::experience_replay::{
     AlignedObservationReplay, ExperienceReplay, ExperienceReplayError, ReplayStorage,
     ReplayStorageError, TensorReplayColumn, replay_index_tensor,
 };
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_operations::transfer_bool_tensor;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +23,7 @@ pub enum SACReplayError {
 pub struct SACReplay<const O: usize, const A: usize, K: Autodiff, L: Autodiff>
 where
     DType: Cast<A, L, OutputKind = L>,
+    Tensor<O, K>: ObservationBatch,
 {
     buffer: ExperienceReplay<SACReplayInsert<O, A, K, L>, SACReplayStorage<O, A, K, L>>,
 }
@@ -29,6 +31,7 @@ where
 impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> SACReplay<O, A, K, L>
 where
     DType: Cast<A, L, OutputKind = L>,
+    Tensor<O, K>: ObservationBatch,
 {
     pub(super) fn new(storage: SACReplayStorage<O, A, K, L>, batch_size: usize) -> Self {
         Self {
@@ -96,8 +99,11 @@ pub(super) struct SACOptimizationBatch<const O: usize, const A: usize, K: Autodi
     pub entropy_change_weights: Tensor<2>,
 }
 
-pub(super) struct SACReplayStorage<const O: usize, const A: usize, K: Autodiff, L: Autodiff> {
-    observations: AlignedObservationReplay<O, K>,
+pub(super) struct SACReplayStorage<const O: usize, const A: usize, K: Autodiff, L: Autodiff>
+where
+    Tensor<O, K>: ObservationBatch,
+{
+    observations: AlignedObservationReplay<Tensor<O, K>>,
     actions: TensorReplayColumn<A, L>,
     rewards: TensorReplayColumn<2>,
     terminated: TensorReplayColumn<2, Bool>,
@@ -106,7 +112,10 @@ pub(super) struct SACReplayStorage<const O: usize, const A: usize, K: Autodiff, 
 }
 
 #[bon::bon]
-impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> SACReplayStorage<O, A, K, L> {
+impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> SACReplayStorage<O, A, K, L>
+where
+    Tensor<O, K>: ObservationBatch,
+{
     /// Allocates observations `[capacity, ...observation_shape]`, actions `[capacity, ...action_shape]`, and statistics `[capacity, 1]`.
     /// Observation and action dtypes come from collection tensors. Rewards must match dtype; storage is detached on device.
     #[builder]
@@ -206,6 +215,7 @@ impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> ReplayStorage
     for SACReplayStorage<O, A, K, L>
 where
     DType: Cast<A, L, OutputKind = L>,
+    Tensor<O, K>: ObservationBatch,
 {
     type Insert = SACReplayInsert<O, A, K, L>;
     type Batch = SACOptimizationBatch<O, A, K, L>;

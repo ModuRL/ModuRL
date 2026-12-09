@@ -40,6 +40,15 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         self,
         replacements: Vec<(usize, Self::Item)>,
     ) -> Result<Self, ObservationBatchError>;
+    /// Allocates a zeroed batch of `batch_size` rows matching `self`'s item shapes and dtypes on `device`, without autodiff.
+    fn zeros_like(&self, batch_size: usize, device: &Device)
+    -> Result<Self, ObservationBatchError>;
+    /// Overwrites contiguous rows `range` in place with `values`, validating shapes, dtypes, and devices.
+    fn assign_rows(
+        &mut self,
+        range: Range<usize>,
+        values: Self,
+    ) -> Result<(), ObservationBatchError>;
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
     /// Returns the unbatched item shape tree (without the leading batch axis).
@@ -252,6 +261,78 @@ where
         }
     }
 
+    fn zeros_like(
+        &self,
+        batch_size: usize,
+        device: &Device,
+    ) -> Result<Self, ObservationBatchError> {
+        let dtype = self.dtype();
+        if matches!(dtype, DType::QFloat(_)) {
+            return Err(ObservationBatchError::UnsupportedDType { dtype });
+        }
+        let mut shape = self.dims();
+        shape[0] = batch_size;
+        let target_device = device.clone().without_autodiff();
+        if K::KIND == Kind::Bool {
+            Ok(Tensor::zeros(shape, &target_device))
+        } else {
+            Ok(Tensor::zeros(shape, (&target_device, dtype)))
+        }
+    }
+
+    fn assign_rows(
+        &mut self,
+        range: Range<usize>,
+        values: Self,
+    ) -> Result<(), ObservationBatchError> {
+        let batch_size = self.batch_size();
+        if range.start > range.end || range.end > batch_size {
+            return Err(ObservationBatchError::IndexOutOfBounds {
+                index: range.end.max(range.start) as i128,
+                batch_size,
+            });
+        }
+        let expected_count = range.len();
+        let actual_count = values.batch_size();
+        if actual_count != expected_count {
+            return Err(ObservationBatchError::BatchSizeMismatch {
+                expected: expected_count,
+                actual: actual_count,
+            });
+        }
+        let expected_shape = self.dims()[1..].to_vec();
+        let actual_shape = values.dims()[1..].to_vec();
+        if actual_shape != expected_shape {
+            return Err(ObservationBatchError::ShapeMismatch {
+                index: 0,
+                expected: expected_shape,
+                actual: actual_shape,
+            });
+        }
+        let expected_dtype = self.dtype();
+        let actual_dtype = values.dtype();
+        if actual_dtype != expected_dtype {
+            return Err(ObservationBatchError::DTypeMismatch {
+                index: 0,
+                expected: expected_dtype,
+                actual: actual_dtype,
+            });
+        }
+        if values.device() != self.device() {
+            return Err(ObservationBatchError::DeviceMismatch);
+        }
+        if matches!(expected_dtype, DType::QFloat(_)) {
+            return Err(ObservationBatchError::UnsupportedDType {
+                dtype: expected_dtype,
+            });
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+        self.inplace(|tensor| tensor.slice_assign([Slice::from(range)], values));
+        Ok(())
+    }
+
     fn batch_size(&self) -> usize {
         self.dims()[0]
     }
@@ -382,6 +463,30 @@ macro_rules! impl_tuple_observation_batch {
                     self.$head_idx.replace_rows($head_var)?,
                     $(self.$tail_idx.replace_rows($tail_var)?),+
                 ))
+            }
+
+            fn zeros_like(
+                &self,
+                batch_size: usize,
+                device: &Device,
+            ) -> Result<Self, ObservationBatchError> {
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
+                Ok((
+                    self.$head_idx.zeros_like(batch_size, device)?,
+                    $(self.$tail_idx.zeros_like(batch_size, device)?),+
+                ))
+            }
+
+            fn assign_rows(
+                &mut self,
+                range: Range<usize>,
+                values: Self,
+            ) -> Result<(), ObservationBatchError> {
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
+                validate_tuple_fields!(values.$head_idx, $(values.$tail_idx),+);
+                self.$head_idx.assign_rows(range.clone(), values.$head_idx)?;
+                $(self.$tail_idx.assign_rows(range.clone(), values.$tail_idx)?;)+
+                Ok(())
             }
 
             fn batch_size(&self) -> usize {
@@ -1411,5 +1516,90 @@ mod tests {
         assert_eq!(batch.item_shape().as_tuple().unwrap().len(), 12);
         let row = batch.row(1).unwrap();
         assert_eq!(row.11.try_to_vec_as::<u8>().unwrap(), vec![9]);
+    }
+
+    #[test]
+    fn zeros_like_and_assign_rows_preserve_mixed_dtypes_and_validate_inputs() {
+        type Mixed = (Tensor<3, Int>, Tensor<2>, Tensor<2, Bool>);
+        let device = Device::flex();
+        let sample: Mixed = (
+            Tensor::<3, Int>::from_data([[[1u8, 2], [3, 4]]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[1.5f64, 2.5]], (&device, DType::F64)),
+            Tensor::<2, Bool>::from_data([[true, false]], &device),
+        );
+
+        let mut storage = sample.zeros_like(4, &device).unwrap();
+        assert_eq!(storage.batch_size(), 4);
+        assert_eq!(storage.item_shape(), sample.item_shape());
+        assert_eq!(storage.0.dtype(), DType::U8);
+        assert_eq!(storage.1.dtype(), DType::F64);
+        assert!(storage.is_on_device(&device.clone().without_autodiff()));
+
+        let update: Mixed = (
+            Tensor::<3, Int>::from_data(
+                [[[5u8, 6], [7, 8]], [[9, 10], [11, 12]]],
+                (&device, DType::U8),
+            )
+            .without_autodiff(),
+            Tensor::<2>::from_data([[3.0f64, 4.0], [5.0, 6.0]], (&device, DType::F64))
+                .without_autodiff(),
+            Tensor::<2, Bool>::from_data([[false, true], [true, true]], &device).without_autodiff(),
+        );
+        storage.assign_rows(1..3, update).unwrap();
+
+        assert_eq!(
+            storage.row(0).unwrap().0.try_to_vec_as::<u8>().unwrap(),
+            vec![0, 0, 0, 0]
+        );
+        assert_eq!(
+            storage.row(1).unwrap().0.try_to_vec_as::<u8>().unwrap(),
+            vec![5, 6, 7, 8]
+        );
+        assert_eq!(
+            storage.row(2).unwrap().1.try_to_vec_as::<f64>().unwrap(),
+            vec![5.0, 6.0]
+        );
+        assert_eq!(
+            storage.row(2).unwrap().2.try_to_vec_as::<bool>().unwrap(),
+            vec![true, true]
+        );
+
+        let empty = sample.zeros_like(0, &device).unwrap();
+        storage.assign_rows(2..2, empty).unwrap();
+
+        assert!(matches!(
+            storage.assign_rows(3..5, sample.zeros_like(2, &device).unwrap()),
+            Err(ObservationBatchError::IndexOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            storage.assign_rows(0..2, sample.zeros_like(1, &device).unwrap()),
+            Err(ObservationBatchError::BatchSizeMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+        let storage_device = device.without_autodiff();
+        let wrong_dtype: Mixed = (
+            Tensor::<3, Int>::zeros([1, 2, 2], (&storage_device, DType::I32)),
+            Tensor::<2>::zeros([1, 2], (&storage_device, DType::F64)),
+            Tensor::<2, Bool>::zeros([1, 2], &storage_device),
+        );
+        assert!(matches!(
+            storage.assign_rows(0..1, wrong_dtype),
+            Err(ObservationBatchError::DTypeMismatch {
+                expected: DType::U8,
+                actual: DType::I32,
+                ..
+            })
+        ));
+        let wrong_shape: Mixed = (
+            Tensor::<3, Int>::zeros([1, 1, 2], (&storage_device, DType::U8)),
+            Tensor::<2>::zeros([1, 2], (&storage_device, DType::F64)),
+            Tensor::<2, Bool>::zeros([1, 2], &storage_device),
+        );
+        assert!(matches!(
+            storage.assign_rows(0..1, wrong_shape),
+            Err(ObservationBatchError::ShapeMismatch { .. })
+        ));
     }
 }
