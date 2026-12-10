@@ -7,6 +7,7 @@ use crate::buffers::experience_replay::{
     AlignedObservationReplay, ExperienceReplay, ExperienceReplayError, ReplayStorage,
     ReplayStorageError, TensorReplayColumn, replay_index_tensor,
 };
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_operations::transfer_bool_tensor;
 
 /// Invalid replay configuration or transition data.
@@ -60,12 +61,18 @@ pub(super) struct DeterministicReplayInsert<const O: usize, const A: usize, K: A
 }
 
 /// Owns aligned replay for native rank-O observations, Float rank-A actions, and scalar rewards and Bool flags.
-pub struct DeterministicReplay<const O: usize, const A: usize, K: Autodiff> {
+pub struct DeterministicReplay<const O: usize, const A: usize, K: Autodiff>
+where
+    Tensor<O, K>: ObservationBatch,
+{
     buffer:
         ExperienceReplay<DeterministicReplayInsert<O, A, K>, DeterministicReplayStorage<O, A, K>>,
 }
 
-impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplay<O, A, K> {
+impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplay<O, A, K>
+where
+    Tensor<O, K>: ObservationBatch,
+{
     pub(super) fn new(storage: DeterministicReplayStorage<O, A, K>, batch_size: usize) -> Self {
         Self {
             buffer: ExperienceReplay::with_storage(storage, batch_size),
@@ -119,8 +126,11 @@ fn replay_error(
     }
 }
 
-pub(super) struct DeterministicReplayStorage<const O: usize, const A: usize, K: Autodiff> {
-    observations: AlignedObservationReplay<O, K>,
+pub(super) struct DeterministicReplayStorage<const O: usize, const A: usize, K: Autodiff>
+where
+    Tensor<O, K>: ObservationBatch,
+{
+    observations: AlignedObservationReplay<Tensor<O, K>>,
     actions: TensorReplayColumn<A>,
     rewards: TensorReplayColumn<2>,
     terminated: TensorReplayColumn<2, Bool>,
@@ -128,7 +138,10 @@ pub(super) struct DeterministicReplayStorage<const O: usize, const A: usize, K: 
 }
 
 #[bon::bon]
-impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplayStorage<O, A, K> {
+impl<const O: usize, const A: usize, K: Autodiff> DeterministicReplayStorage<O, A, K>
+where
+    Tensor<O, K>: ObservationBatch,
+{
     /// Allocates observations [capacity, ...observation_shape], Float actions [capacity, ...action_shape], and scalars [capacity, 1].
     /// Ranks O and A include capacity and require at least one item axis.
     /// Preserves observation dtype; actions use dtype and rewards must match it. All storage is detached on device.
@@ -252,6 +265,8 @@ fn validate_shape<const D: usize, K: Autodiff>(
 
 impl<const O: usize, const A: usize, K: Autodiff> ReplayStorage
     for DeterministicReplayStorage<O, A, K>
+where
+    Tensor<O, K>: ObservationBatch,
 {
     type Insert = DeterministicReplayInsert<O, A, K>;
     type Batch = DeterministicBatch<O, A, K>;

@@ -221,6 +221,8 @@ impl Forward<Tensor<4, Int>> for AtariQNetwork {
     }
 }
 
+impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
+
 fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
     let action_space = Discrete::new(4)?;
     let constructors = (0..PPO_ENV_COUNT)

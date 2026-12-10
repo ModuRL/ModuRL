@@ -78,6 +78,8 @@ impl Forward<Tensor<4, Int>> for AtariQNetwork {
     }
 }
 
+impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
+
 fn main() {
     let rom_path = env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| {
         eprintln!("usage: cargo run --release -p examples --example dqn_atari --features atari-environment[,cuda] -- path/to/game.bin");

@@ -435,6 +435,8 @@ pub struct DeterministicActorCriticModelGroup<M, N, O = Tensor<2>, A = Tensor<2>
 impl<M: Module, N: Module, K: Autodiff, const O: usize, const A: usize, const C: usize>
     DeterministicActorCriticModelTypes
     for DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>
+where
+    Tensor<O, K>: ObservationBatch,
 {
     type Actor = M;
     type Critic = N;
@@ -451,6 +453,8 @@ pub trait DeterministicActorCriticModelFor<N: Module, O, A, C>: Module {
 
 impl<M: Module, N: Module, K: Autodiff, const O: usize, const A: usize, const C: usize>
     DeterministicActorCriticModelFor<N, Tensor<O, K>, Tensor<A>, Tensor<C>> for M
+where
+    Tensor<O, K>: ObservationBatch,
 {
     type ModelGroup = DeterministicActorCriticModelGroup<M, N, Tensor<O, K>, Tensor<A>, Tensor<C>>;
 }

@@ -1,5 +1,5 @@
 use crate::observation_batch::{ObservationBatch, ObservationBatchError};
-use crate::spaces::{ActionSpace, Discrete, ObservationSpace, Shape};
+use crate::spaces::{ActionSpace, ObservationSpace, Shape};
 use crate::tensor_rank::TensorBatchTypes;
 use burn::tensor::Tensor;
 
@@ -101,18 +101,6 @@ pub trait PerfectStateMultiGym<I = (), const A: usize = 2>: MultiGym<I, A> {
 
     /// Restores one slot's state saved earlier; other slots keep their current state.
     fn set_state(&mut self, slot: usize, state: &Self::State) -> Result<(), Self::Error>;
-}
-
-/// A discrete-action gym that reports which actions are legal in its current state.
-pub trait LegalActionsGym<I = ()>: Gym<I, 2, ActionSpace = Discrete> {
-    /// Returns legal action indices in ascending order, each below the action count.
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error>;
-}
-
-/// A discrete-action batch whose slots each report the legal actions of their current state.
-pub trait LegalActionsMultiGym<I = ()>: MultiGym<I, 2, ActionSpace = Discrete> {
-    /// Returns one slot's legal action indices in ascending order, each below the action count.
-    fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error>;
 }
 
 /// An unbatched observation `T` and environment metadata; scalar tensor observations use `Tensor<1>` with shape `[1]`.
@@ -355,6 +343,7 @@ fn validate_output_shape<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spaces::Discrete;
     use burn::tensor::{Bool, DType, Device, Int};
 
     #[test]

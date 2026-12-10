@@ -32,7 +32,7 @@ pub use crate::agents::{
     },
     q_learning::{
         QAgentError, QCollectionLogEntry, QEpisodeLogEntry, QLearningConfigurationError,
-        QLearningReplayError, QLogEntry,
+        QLearningReplayError, QLogEntry, QNetwork,
         ddqn::{DDQNAgent, DDQNLogger},
         dqn::{DQNAgent, DQNLogger},
     },
@@ -49,9 +49,9 @@ pub use crate::distributions::{
     TanhTransform, TransformedDistribution, TransformedDistributionError,
 };
 pub use crate::gym::{
-    Gym, LegalActionsGym, LegalActionsMultiGym, MultiGym, MultiGymStepInfo, ObservationItem,
-    PerfectStateGym, PerfectStateMultiGym, ResetInfo, StackedMultiGym, StackedMultiGymError,
-    StepInfo, VectorizedGymError, VectorizedGymWrapper,
+    Gym, MultiGym, MultiGymStepInfo, ObservationItem, PerfectStateGym, PerfectStateMultiGym,
+    ResetInfo, StackedMultiGym, StackedMultiGymError, StepInfo, VectorizedGymError,
+    VectorizedGymWrapper,
 };
 #[cfg(feature = "multithreading")]
 pub use crate::gym::{MultithreadedStackedMultiGym, MultithreadedVectorizedGymWrapper};
@@ -63,23 +63,25 @@ pub use crate::models::{
 };
 pub use crate::multi_agent::MultiAgentGym;
 pub use crate::objectives::{bellman_targets, clipped_value_loss};
-pub use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+pub use crate::observation_batch::{
+    LegalActionMaskedObservation, ObservationBatch, ObservationBatchError,
+};
 pub use crate::parameter_schedule::{
     ConstantSchedule, ExponentialSchedule, LinearSchedule, ParameterSchedule, ScheduleProgress,
     ScheduleProgressError,
 };
 pub use crate::spaces::{
-    ActionMap, ActionSpace, BoxSpace, Discrete, ObservationSpace, Shape, SpaceError,
+    ActionMap, ActionSpace, BoxSpace, Discrete, LegalActionMaskedObservationSpace,
+    ObservationSpace, Shape, SpaceError,
 };
 pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{
     ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
     EpisodeStatisticsInfo, FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError,
-    InputMapMultiGymWrapper, LegalActionMaskGym, LegalActionMaskGymError, MaxAndSkipGym,
-    MaxAndSkipGymConfigurationError, MaxAndSkipGymError, NormalizeObservationGym,
-    NormalizeObservationGymConfigurationError, NormalizeObservationGymError,
-    NormalizeObservationGymState, NormalizeRewardGym, NormalizeRewardGymConfigurationError,
-    NormalizeRewardGymState, OutputMapMultiGymWrapper, RawRewardInfo, RecordEpisodeStatisticsGym,
-    RecordRawRewardGym, RunningMeanStd, RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym,
-    TimeLimitGymConfigurationError,
+    InputMapMultiGymWrapper, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
+    NormalizeObservationGym, NormalizeObservationGymConfigurationError,
+    NormalizeObservationGymError, NormalizeObservationGymState, NormalizeRewardGym,
+    NormalizeRewardGymConfigurationError, NormalizeRewardGymState, OutputMapMultiGymWrapper,
+    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RunningMeanStd,
+    RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
 };

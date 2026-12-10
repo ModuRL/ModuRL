@@ -6,7 +6,11 @@ use crate::{
     objectives::bellman_targets,
     spaces::{BoxSpace, Shape},
 };
-use burn::{module::Param, optim::SgdConfig};
+use burn::{
+    module::Param,
+    optim::SgdConfig,
+    tensor::{Float, kind::Basic},
+};
 use std::{
     convert::Infallible,
     sync::{
@@ -54,6 +58,13 @@ impl<const R: usize, K: Basic> Forward<Tensor<R, K>> for TestNetwork<K> {
     fn forward(&self, input: Tensor<R, K>) -> Result<Tensor<2>, Self::Error> {
         Ok(self.values.val().expand([input.dims()[0], 2]))
     }
+}
+
+impl<const R: usize, K: Basic> QNetwork<Tensor<R, K>> for TestNetwork<K>
+where
+    Tensor<R, K>: ObservationBatch,
+    TestNetwork<K>: Module,
+{
 }
 
 pub(super) fn network<K: Basic>(device: &Device, dtype: DType) -> TestNetwork<K> {
@@ -231,6 +242,36 @@ fn float_agent(
 
 #[test]
 fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
+    #[derive(Module, Debug)]
+    struct IdentityQNetwork;
+
+    impl Forward<Tensor<2>> for IdentityQNetwork {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        /// Returns rank-2 Float observations `[batch_size, action_count]` directly as Q-values.
+        fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, Self::Error> {
+            Ok(input)
+        }
+    }
+
+    impl QNetwork<Tensor<2>> for IdentityQNetwork {}
+
+    #[derive(Module, Debug)]
+    struct PanicForwardQNetwork;
+
+    impl Forward<Tensor<3, Bool>> for PanicForwardQNetwork {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        /// Panics if called on rank-3 Bool observations `[batch_size, 1, 1]`.
+        fn forward(&self, _input: Tensor<3, Bool>) -> Result<Tensor<2>, Self::Error> {
+            panic!("full exploration must not evaluate the model")
+        }
+    }
+
+    impl QNetwork<Tensor<3, Bool>> for PanicForwardQNetwork {}
+
     let _guard = RNG_LOCK.lock().unwrap();
     let device = Device::flex();
     let observations = Tensor::<2>::from_data(
@@ -242,8 +283,7 @@ fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
         0.0,
         &Discrete::new(3).unwrap(),
         &mut StdRng::seed_from_u64(1),
-        None,
-        |input| Ok::<_, Infallible>(input.clone()),
+        &IdentityQNetwork,
     )
     .unwrap();
     assert_eq!(greedy.dims(), [3, 1]);
@@ -258,10 +298,7 @@ fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
             1.0,
             &Discrete::new(3).unwrap(),
             &mut StdRng::seed_from_u64(2),
-            None,
-            |_| -> Result<Tensor<2>, Infallible> {
-                panic!("full exploration must not evaluate the model")
-            },
+            &PanicForwardQNetwork,
         )
         .unwrap()
     };
@@ -273,26 +310,46 @@ fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
 
 #[test]
 fn mixed_exploration_forwards_only_greedy_native_observations() {
+    #[derive(Module, Debug)]
+    struct CountingIntQNetwork {
+        #[module(skip)]
+        forwarded: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Forward<Tensor<2, Int>> for CountingIntQNetwork {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        /// Maps rank-2 Int observations `[batch_size, 1]` to Float Q-values `[batch_size, 2]`.
+        fn forward(&self, input: Tensor<2, Int>) -> Result<Tensor<2>, Self::Error> {
+            assert_eq!(input.dtype(), DType::I64);
+            self.forwarded
+                .store(input.dims()[0], std::sync::atomic::Ordering::Relaxed);
+            let input = input.float();
+            Ok(Tensor::cat(vec![input.clone(), input.neg()], 1))
+        }
+    }
+
+    impl QNetwork<Tensor<2, Int>> for CountingIntQNetwork {}
+
     let device = Device::flex();
     let observations = Tensor::<2, Int>::from_data(
         TensorData::new((0i64..128).collect(), [128, 1]),
         (&device, DType::I64),
     );
-    let mut forwarded = 0;
+    let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = CountingIntQNetwork {
+        forwarded: forwarded.clone(),
+    };
     let actions = epsilon_greedy_actions(
         &observations,
         0.5,
         &Discrete::new(2).unwrap(),
         &mut StdRng::seed_from_u64(3),
-        None,
-        |input| {
-            assert_eq!(input.dtype(), DType::I64);
-            forwarded = input.dims()[0];
-            let input = input.clone().float();
-            Ok::<_, Infallible>(Tensor::cat(vec![input.clone(), input.neg()], 1))
-        },
+        &model,
     )
     .unwrap();
+    let forwarded = forwarded.load(std::sync::atomic::Ordering::Relaxed);
     assert!(forwarded > 0 && forwarded < 128);
     assert_eq!(actions.dims(), [128, 1]);
     assert!(
@@ -332,7 +389,7 @@ fn selected_action_q_values_retains_shape_precision_and_gradient_flow() {
 }
 
 /// Creates Float replay rows [batch_size, 1] with scalar rewards and Bool flags [batch_size, 1].
-fn replay_insert(values: &[f64], device: &Device) -> QLearningInsert<2, Float> {
+fn replay_insert(values: &[f64], device: &Device) -> QLearningInsert<Tensor<2>> {
     let count = values.len();
     QLearningInsert {
         observations: Tensor::from_data(
@@ -356,7 +413,8 @@ fn replay_insert(values: &[f64], device: &Device) -> QLearningInsert<2, Float> {
 #[test]
 fn replay_matches_observation_dtype_and_does_not_alias_gathered_observations() {
     let device = Device::flex();
-    let mut storage = QLearningReplayStorage::<2, Float>::new([4, 1], device.clone());
+    let mut storage =
+        QLearningReplayStorage::<Tensor<2>>::new(4, Shape::Leaf(vec![1]), device.clone());
     storage
         .insert(0, replay_insert(&[1.0, 2.0], &device))
         .unwrap();
@@ -392,7 +450,8 @@ fn replay_matches_observation_dtype_and_does_not_alias_gathered_observations() {
 #[test]
 fn replay_preserves_native_integer_and_boolean_observations() {
     let device = Device::flex();
-    let mut integer = QLearningReplayStorage::<2, Int>::new([4, 1], device.clone());
+    let mut integer =
+        QLearningReplayStorage::<Tensor<2, Int>>::new(4, Shape::Leaf(vec![1]), device.clone());
     let values = [u64::MAX - 1, u64::MAX - 2];
     integer
         .insert(
@@ -419,7 +478,8 @@ fn replay_preserves_native_integer_and_boolean_observations() {
         batch.observations.into_data().try_to_vec::<u64>().unwrap(),
         values
     );
-    let mut boolean = QLearningReplayStorage::<2, Bool>::new([4, 1], device.clone());
+    let mut boolean =
+        QLearningReplayStorage::<Tensor<2, Bool>>::new(4, Shape::Leaf(vec![1]), device.clone());
     boolean
         .insert(
             0,
@@ -479,7 +539,7 @@ where
 fn native_high_rank_boolean_model_trains_with_matching_replay() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget, 3>::builder()
+    let mut agent = QLearningAgent::<_, _, Infallible, TestTarget>::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
         .online_q_network(network(&device, DType::F64))
@@ -531,7 +591,8 @@ fn native_high_rank_boolean_model_trains_with_matching_replay() {
 #[test]
 fn matching_replay_rejects_dtype_changes_without_overwriting_existing_rows() {
     let device = Device::flex();
-    let mut storage = QLearningReplayStorage::<2, Float>::new([4, 1], device.clone());
+    let mut storage =
+        QLearningReplayStorage::<Tensor<2>>::new(4, Shape::Leaf(vec![1]), device.clone());
     storage
         .insert(0, replay_insert(&[1.0, 2.0], &device))
         .unwrap();
@@ -563,7 +624,8 @@ fn matching_replay_rejects_dtype_changes_without_overwriting_existing_rows() {
 #[test]
 fn replay_preserves_reward_precision_and_rejects_reward_dtype_changes() {
     let device = Device::flex();
-    let mut storage = QLearningReplayStorage::<2, Float>::new([4, 1], device.clone());
+    let mut storage =
+        QLearningReplayStorage::<Tensor<2>>::new(4, Shape::Leaf(vec![1]), device.clone());
     let mut first = replay_insert(&[1.0, 2.0], &device);
     let reward = 1.0 + f64::EPSILON;
     first.rewards = Tensor::from_data([[reward], [2.0]], (&device, DType::F64));
@@ -1043,4 +1105,411 @@ fn rejects_invalid_configuration_values() {
         validate_epsilon(1.01),
         Err(QLearningConfigurationError::InvalidEpsilon)
     ));
+}
+
+#[test]
+fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
+    use crate::agents::Agent;
+    use crate::parameter_schedule::ConstantSchedule;
+    use burn::nn::{Linear, LinearConfig};
+
+    #[derive(Clone)]
+    struct IntBoxSpace<const R: usize> {
+        shape: [usize; R],
+    }
+
+    impl<const R: usize> ObservationSpace for IntBoxSpace<R>
+    where
+        Tensor<R, Int>: ObservationBatch,
+    {
+        type Batch = Tensor<R, Int>;
+
+        /// Validates integer batch `[batch_size, ...item_shape]` against the declared item axes.
+        fn contains(&self, values: &Tensor<R, Int>) -> bool {
+            values.dims()[1..] == self.shape[1..]
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(self.shape[1..].to_vec())
+        }
+    }
+
+    type TupleObsBatch = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
+    type TupleObsSpace = (IntBoxSpace<4>, IntBoxSpace<2>, BoxSpace<2>);
+
+    struct TupleQEnv {
+        device: Device,
+        steps: usize,
+        truncate: bool,
+    }
+
+    impl TupleQEnv {
+        fn make_obs(&self, tick: usize) -> (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>) {
+            let image =
+                Tensor::<3, Int>::full([1, 2, 2], (tick % 200) as i64, (&self.device, DType::U8));
+            let lives =
+                Tensor::<1, Int>::from_data([3i64 - (tick % 3) as i64], (&self.device, DType::I64));
+            let velocity = Tensor::<1>::from_data([tick as f32 * 0.25], (&self.device, DType::F32));
+            (image, lives, velocity)
+        }
+    }
+
+    impl Gym for TupleQEnv {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = TupleObsSpace;
+
+        /// Accepts an Int scalar action `[1]` and returns a mixed-dtype tuple observation.
+        fn step(
+            &mut self,
+            _action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Self::Error>
+        {
+            self.steps += 1;
+            let done = self.steps == 3;
+            Ok(StepInfo {
+                observation: self.make_obs(self.steps),
+                reward: 1.5,
+                terminated: done && !self.truncate,
+                truncated: done && self.truncate,
+                info: (),
+            })
+        }
+
+        fn reset(
+            &mut self,
+        ) -> Result<ResetInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Self::Error>
+        {
+            self.steps = 0;
+            Ok(ResetInfo {
+                observation: self.make_obs(0),
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(2).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            (
+                IntBoxSpace {
+                    shape: [1, 1, 2, 2],
+                },
+                IntBoxSpace { shape: [1, 1] },
+                BoxSpace::new_unbounded([1, 1], &self.device),
+            )
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct TupleQNetwork {
+        head: Linear,
+    }
+
+    impl Forward<TupleObsBatch> for TupleQNetwork {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        fn forward(
+            &self,
+            (image, lives, velocity): TupleObsBatch,
+        ) -> Result<Tensor<2>, Self::Error> {
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch_size = image.dims()[0];
+            let image_flat = image.float().reshape([batch_size, 4]) / 255.0;
+            let lives_float = lives.float();
+            let features = Tensor::cat(vec![image_flat, lives_float, velocity], 1);
+            Ok(self.head.forward(features))
+        }
+    }
+
+    impl QNetwork<TupleObsBatch> for TupleQNetwork {}
+
+    let _guard = RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let env_device = device.clone().without_autodiff();
+    let make_env = || {
+        VectorizedGymWrapper::new(vec![
+            TupleQEnv {
+                device: env_device.clone(),
+                steps: 0,
+                truncate: false,
+            },
+            TupleQEnv {
+                device: env_device.clone(),
+                steps: 0,
+                truncate: true,
+            },
+        ])
+        .unwrap()
+    };
+
+    // DQN end-to-end training on mixed-dtype tuple observations with replay + truncation.
+    let mut env = make_env();
+    let mut dqn = DQNAgent::builder()
+        .action_space(Discrete::new(2).unwrap())
+        .observation_space(env.observation_space())
+        .online_q_network(TupleQNetwork {
+            head: LinearConfig::new(6, 2).init(&device),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .epsilon_schedule(ConstantSchedule::new(0.25))
+        .replay_capacity(8)
+        .batch_size(4)
+        .training_start(4)
+        .update_frequency(2)
+        .target_update_interval(4)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+    let before_dqn = dqn.network().head.weight.val().into_data();
+    dqn.learn(&mut env, 10).unwrap();
+    let after_dqn = dqn.network().head.weight.val().into_data();
+    assert_ne!(before_dqn, after_dqn);
+
+    // DDQN end-to-end training on mixed-dtype tuple observations with replay + truncation.
+    let mut env = make_env();
+    let mut ddqn = DDQNAgent::builder()
+        .action_space(Discrete::new(2).unwrap())
+        .observation_space(env.observation_space())
+        .online_q_network(TupleQNetwork {
+            head: LinearConfig::new(6, 2).init(&device),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .epsilon_schedule(ConstantSchedule::new(0.25))
+        .replay_capacity(8)
+        .batch_size(4)
+        .training_start(4)
+        .update_frequency(2)
+        .target_update_interval(4)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+    let before_ddqn = ddqn.network().head.weight.val().into_data();
+    ddqn.learn(&mut env, 10).unwrap();
+    let after_ddqn = ddqn.network().head.weight.val().into_data();
+    assert_ne!(before_ddqn, after_ddqn);
+}
+
+#[test]
+fn tuple_replay_reports_shape_tree_mismatch() {
+    use crate::spaces::Shape;
+
+    let device = Device::flex();
+
+    // Tuple shape mismatch reports field + actual Shape trees instead of empty vectors.
+    let expected_shape = Shape::Tuple(vec![Shape::Leaf(vec![2]), Shape::Leaf(vec![1])]);
+    let mut storage = QLearningReplayStorage::<(Tensor<2>, Tensor<2>)>::new(
+        4,
+        expected_shape.clone(),
+        device.clone(),
+    );
+    let wrong_obs = (
+        Tensor::<2>::zeros([2, 3], &device),
+        Tensor::<2>::zeros([2, 1], &device),
+    );
+    let valid_next = (
+        Tensor::<2>::zeros([2, 2], &device),
+        Tensor::<2>::zeros([2, 1], &device),
+    );
+    let insert = QLearningInsert {
+        observations: wrong_obs,
+        next_observations: valid_next,
+        actions: Tensor::zeros([2, 1], (&device, DType::U32)),
+        rewards: Tensor::zeros([2, 1], &device),
+        next_terminated: Tensor::from_data([[false], [false]], &device),
+        next_truncated: Tensor::from_data([[false], [false]], &device),
+    };
+    let expected_actual = Shape::Tuple(vec![Shape::Leaf(vec![3]), Shape::Leaf(vec![1])]);
+    assert!(matches!(
+        storage.insert(0, insert),
+        Err(QLearningReplayError::Storage(
+            ReplayStorageError::ShapeTreeMismatch {
+                field: "observations",
+                expected,
+                actual,
+            }
+        )) if expected == expected_shape && actual == expected_actual
+    ));
+}
+
+#[test]
+fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() {
+    use crate::{
+        agents::Agent,
+        models::MaskedLogits,
+        observation_batch::LegalActionMaskedObservation,
+        parameter_schedule::ConstantSchedule,
+        spaces::{BoxSpace, LegalActionMaskedObservationSpace},
+    };
+    use burn::nn::{Linear, LinearConfig};
+
+    type MaskedTupleBatch = (Tensor<2, Int>, Tensor<2>);
+    type MaskedTupleItem =
+        LegalActionMaskedObservation<(Tensor<1, Int>, Tensor<1>), Tensor<1, Bool>>;
+
+    struct TupleLegalGym {
+        device: Device,
+        steps: usize,
+    }
+
+    impl TupleLegalGym {
+        fn current_legal(&self) -> Vec<usize> {
+            if self.steps.is_multiple_of(2) {
+                vec![1]
+            } else {
+                vec![0, 2]
+            }
+        }
+
+        fn current_mask(&self) -> Tensor<1, Bool> {
+            let mut mask = [false; 3];
+            for action in self.current_legal() {
+                mask[action] = true;
+            }
+            Tensor::from_data(mask, &self.device)
+        }
+    }
+
+    impl Gym for TupleLegalGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = LegalActionMaskedObservationSpace<(Discrete, BoxSpace<2>)>;
+
+        fn reset(&mut self) -> Result<ResetInfo<(), MaskedTupleItem>, Self::Error> {
+            self.steps = 0;
+            Ok(ResetInfo {
+                observation: LegalActionMaskedObservation::new(
+                    (
+                        Tensor::from_data([0i64], (&self.device, DType::I64)),
+                        Tensor::from_data([1.0f32, -1.0], (&self.device, DType::F32)),
+                    ),
+                    self.current_mask(),
+                ),
+                info: (),
+            })
+        }
+
+        /// Steps with a scalar Int action `[1]` and returns a masked tuple observation with item shapes `(([1], [2]), [3])`.
+        fn step(
+            &mut self,
+            action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), MaskedTupleItem>, Self::Error> {
+            let chosen = action.into_scalar::<u32>() as usize;
+            let legal = self.current_legal();
+            assert!(
+                legal.contains(&chosen),
+                "illegal action {chosen} taken when legal actions were {legal:?}"
+            );
+            self.steps += 1;
+            Ok(StepInfo {
+                observation: LegalActionMaskedObservation::new(
+                    (
+                        Tensor::from_data([(self.steps % 3) as i64], (&self.device, DType::I64)),
+                        Tensor::from_data([self.steps as f32, 0.5], (&self.device, DType::F32)),
+                    ),
+                    self.current_mask(),
+                ),
+                reward: 1.0,
+                terminated: self.steps >= 3,
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(3).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            LegalActionMaskedObservationSpace::new(
+                (
+                    Discrete::new(3).unwrap(),
+                    BoxSpace::new_unbounded([1, 2], &self.device),
+                ),
+                3,
+            )
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct InnerTupleNet {
+        head: Linear,
+    }
+
+    impl Forward<MaskedTupleBatch> for InnerTupleNet {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        fn forward(&self, (state, vec_obs): MaskedTupleBatch) -> Result<Tensor<2>, Self::Error> {
+            assert_eq!(state.dtype(), DType::I64);
+            assert_eq!(vec_obs.dtype(), DType::F32);
+            let features = Tensor::cat(vec![state.float(), vec_obs], 1);
+            Ok(self.head.forward(features))
+        }
+    }
+
+    let _guard = RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let env_device = device.clone().without_autodiff();
+    let make_env = || {
+        VectorizedGymWrapper::new(vec![
+            TupleLegalGym {
+                device: env_device.clone(),
+                steps: 0,
+            },
+            TupleLegalGym {
+                device: env_device.clone(),
+                steps: 0,
+            },
+        ])
+        .unwrap()
+    };
+
+    for epsilon in [0.0, 0.5, 1.0] {
+        let mut env = make_env();
+        let mut dqn = DQNAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .online_q_network(MaskedLogits::new(InnerTupleNet {
+                head: LinearConfig::new(3, 3).init(&device),
+            }))
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(0.05)
+            .epsilon_schedule(ConstantSchedule::new(epsilon))
+            .replay_capacity(8)
+            .batch_size(4)
+            .training_start(4)
+            .update_frequency(2)
+            .target_update_interval(4)
+            .training_horizon(12)
+            .build()
+            .unwrap();
+        dqn.learn(&mut env, 12).unwrap();
+
+        let mut env = make_env();
+        let mut ddqn = DDQNAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .online_q_network(MaskedLogits::new(InnerTupleNet {
+                head: LinearConfig::new(3, 3).init(&device),
+            }))
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(0.05)
+            .epsilon_schedule(ConstantSchedule::new(epsilon))
+            .replay_capacity(8)
+            .batch_size(4)
+            .training_start(4)
+            .update_frequency(2)
+            .target_update_interval(4)
+            .training_horizon(12)
+            .build()
+            .unwrap();
+        ddqn.learn(&mut env, 12).unwrap();
+    }
 }

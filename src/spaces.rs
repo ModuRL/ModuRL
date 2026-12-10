@@ -1,6 +1,6 @@
-use crate::observation_batch::ObservationBatch;
+use crate::observation_batch::{LegalActionMaskedObservation, ObservationBatch};
 use crate::tensor_rank::{PrevRank, TensorBatchTypes};
-use burn::tensor::{DType, Device, Distribution, Float, Int, Tensor};
+use burn::tensor::{Bool, DType, Device, Distribution, Float, Int, Tensor};
 
 /// Shape of one environment value, excluding the batch axis.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +84,49 @@ impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S
 impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9);
 impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9, S10: 10);
 impl_tuple_observation_space!(S0: 0, S1: 1, S2: 2, S3: 3, S4: 4, S5: 5, S6: 6, S7: 7, S8: 8, S9: 9, S10: 10, S11: 11);
+
+/// Observation space pairing an inner observation space `S` with a `[action_count]` Bool legal-action mask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegalActionMaskedObservationSpace<S> {
+    observation_space: S,
+    action_count: usize,
+}
+
+impl<S> LegalActionMaskedObservationSpace<S> {
+    pub fn new(observation_space: S, action_count: usize) -> Self {
+        Self {
+            observation_space,
+            action_count,
+        }
+    }
+
+    pub fn observation_space(&self) -> &S {
+        &self.observation_space
+    }
+
+    pub fn action_count(&self) -> usize {
+        self.action_count
+    }
+}
+
+impl<S: ObservationSpace> ObservationSpace for LegalActionMaskedObservationSpace<S> {
+    type Batch = LegalActionMaskedObservation<S::Batch>;
+
+    fn contains(&self, values: &Self::Batch) -> bool {
+        let batch_size = values.observation.batch_size();
+        let device = values.observation.device();
+        values.is_on_device(&device)
+            && values.legal_action_mask.dims() == [batch_size, self.action_count]
+            && self.observation_space.contains(&values.observation)
+    }
+
+    fn shape(&self) -> Shape {
+        Shape::Tuple(vec![
+            self.observation_space.shape(),
+            Shape::Leaf(vec![self.action_count]),
+        ])
+    }
+}
 
 /// Checks valid environment actions and supplies random action batches.
 /// A single environment uses a batch of one.
@@ -170,9 +213,12 @@ impl Discrete {
         Shape::Leaf(vec![1])
     }
 
-    /// Samples U32 actions `[batch_size, 1]` uniformly among columns equal to 1.0 in a Float mask `[batch_size, n]`.
-    /// Mask entries must be 0.0 or 1.0; rows with no legal column sample uniformly over all actions.
-    pub fn sample_batch_masked(&self, mask: &Tensor<2>) -> Result<Tensor<2, Int>, SpaceError> {
+    /// Samples U32 actions `[batch_size, 1]` uniformly among `true` columns in a Bool mask `[batch_size, n]`.
+    /// Rows with no legal column sample uniformly over all actions.
+    pub fn sample_batch_masked(
+        &self,
+        mask: &Tensor<2, Bool>,
+    ) -> Result<Tensor<2, Int>, SpaceError> {
         let [_, width] = mask.dims();
         if width != self.possible_values {
             return Err(SpaceError::MaskWidthMismatch {
@@ -180,8 +226,9 @@ impl Discrete {
                 actual: width,
             });
         }
-        let noise = mask.random_like(Distribution::Uniform(0.0, 1.0));
-        Ok(noise.add(mask.clone()).argmax(1).cast(DType::U32))
+        let float_mask = mask.clone().float();
+        let noise = float_mask.random_like(Distribution::Uniform(0.0, 1.0));
+        Ok(noise.add(float_mask).argmax(1).cast(DType::U32))
     }
 }
 
@@ -298,14 +345,6 @@ impl<const R: usize> BoxSpace<R> {
     /// Returns the action/observation shape, excluding the leading batch axis.
     pub fn shape(&self) -> Shape {
         Shape::Leaf(self.low.dims()[1..].to_vec())
-    }
-
-    pub(crate) fn low(&self) -> &Tensor<R> {
-        &self.low
-    }
-
-    pub(crate) fn high(&self) -> &Tensor<R> {
-        &self.high
     }
 }
 
@@ -547,10 +586,10 @@ mod tests {
         let space = Discrete::new(4).unwrap();
         let mut mask_values = Vec::with_capacity(200 * 8);
         for _ in 0..200 {
-            mask_values.extend([0.0f32, 1.0, 0.0, 1.0]);
-            mask_values.extend([1.0f32, 0.0, 0.0, 0.0]);
+            mask_values.extend([false, true, false, true]);
+            mask_values.extend([true, false, false, false]);
         }
-        let mask = Tensor::<2>::from_data(TensorData::new(mask_values, [400, 4]), &device);
+        let mask = Tensor::<2, Bool>::from_data(TensorData::new(mask_values, [400, 4]), &device);
         let actions = space
             .sample_batch_masked(&mask)
             .unwrap()
@@ -563,7 +602,8 @@ mod tests {
         }
 
         device.seed(11);
-        let all_illegal = Tensor::zeros([200, 4], &device);
+        let all_illegal =
+            Tensor::<2, Bool>::from_data(TensorData::new(vec![false; 800], [200, 4]), &device);
         let actions = space
             .sample_batch_masked(&all_illegal)
             .unwrap()
@@ -582,7 +622,10 @@ mod tests {
         let device = Device::flex();
         let space = Discrete::new(4).unwrap();
         assert!(matches!(
-            space.sample_batch_masked(&Tensor::zeros([2, 3], &device)),
+            space.sample_batch_masked(&Tensor::<2, Bool>::from_data(
+                TensorData::new(vec![false; 6], [2, 3]),
+                &device,
+            )),
             Err(SpaceError::MaskWidthMismatch {
                 expected: 4,
                 actual: 3

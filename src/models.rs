@@ -1,4 +1,7 @@
-use crate::wrappers::split_legal_action_mask;
+use crate::{
+    observation_batch::{LegalActionMaskedObservation, ObservationBatch},
+    tensor_operations::transfer_bool_tensor,
+};
 use bon::bon;
 use burn::{
     module::{Module, ModuleMapper, Param},
@@ -21,23 +24,19 @@ pub trait Forward<Input = Tensor<2>> {
     fn forward(&self, input: Input) -> Result<Self::Output, Self::Error>;
 }
 
-/// Applies a legal-action mask to model scores.
-/// Illegal actions receive the finite minimum of the logits dtype, so an all-illegal row becomes uniform after softmax.
-/// Discrete SAC's default target entropy still assumes all `action_count` actions are available.
+/// Applies a legal-action mask from [`LegalActionMaskedObservation`] to model scores.
+/// Illegal actions (`false` in `legal_action_mask`) receive the finite minimum of the logits dtype,
+/// so an all-illegal row becomes uniform after softmax.
+/// Discrete SAC's default target entropy still assumes all actions are available.
 #[derive(Module, Debug)]
 pub struct MaskedLogits<M> {
     inner: M,
-    #[module(skip)]
-    action_count: usize,
 }
 
 impl<M> MaskedLogits<M> {
-    /// Wraps a model that maps feature observations to exactly `action_count` logits.
-    pub fn new(inner: M, action_count: usize) -> Self {
-        Self {
-            inner,
-            action_count,
-        }
+    /// Wraps a model whose output logits `[batch_size, action_count]` are masked by a [`LegalActionMaskedObservation`].
+    pub fn new(inner: M) -> Self {
+        Self { inner }
     }
 }
 
@@ -45,8 +44,10 @@ impl<M> MaskedLogits<M> {
 pub enum MaskedLogitsError<E> {
     #[error("inner model failed: {0}")]
     Inner(#[source] E),
-    #[error("input has {columns} columns, fewer than the {action_count} mask columns")]
-    InputTooNarrow { columns: usize, action_count: usize },
+    #[error(
+        "observation batch size {observations} differs from legal-action mask batch size {mask}"
+    )]
+    MaskBatchMismatch { observations: usize, mask: usize },
     #[error("inner model returned {actual} logits, expected {expected}")]
     OutputWidthMismatch { expected: usize, actual: usize },
     #[error("inner model returned batch size {actual}, expected {expected}")]
@@ -55,27 +56,28 @@ pub enum MaskedLogitsError<E> {
     UnsupportedDType(DType),
 }
 
-impl<M> Forward<Tensor<2>> for MaskedLogits<M>
+impl<M, O> Forward<LegalActionMaskedObservation<O>> for MaskedLogits<M>
 where
-    M: Forward<Tensor<2>, Output = Tensor<2>>,
+    O: ObservationBatch,
+    M: Forward<O, Output = Tensor<2>>,
 {
     type Output = Tensor<2>;
     type Error = MaskedLogitsError<M::Error>;
 
-    /// Maps observations `[batch_size, feature_count + action_count]` to masked logits `[batch_size, action_count]`.
-    /// Illegal columns receive the finite minimum of the logits dtype; legal logits and their gradient paths are preserved.
-    fn forward(&self, input: Tensor<2>) -> Result<Tensor<2>, Self::Error> {
-        let batch_size = input.dims()[0];
-        let (features, mask) =
-            split_legal_action_mask(input, self.action_count).map_err(|error| {
-                MaskedLogitsError::InputTooNarrow {
-                    columns: error.columns,
-                    action_count: error.action_count,
-                }
-            })?;
+    /// Maps a [`LegalActionMaskedObservation`] to masked logits `[batch_size, action_count]`.
+    /// Illegal columns (`false`) receive the finite minimum of the logits dtype; legal logits and their gradient paths are preserved.
+    fn forward(&self, input: LegalActionMaskedObservation<O>) -> Result<Tensor<2>, Self::Error> {
+        let [mask_batch_size, action_count] = input.legal_action_mask.dims();
+        let batch_size = input.observation.batch_size();
+        if batch_size != mask_batch_size {
+            return Err(MaskedLogitsError::MaskBatchMismatch {
+                observations: batch_size,
+                mask: mask_batch_size,
+            });
+        }
         let logits = self
             .inner
-            .forward(features)
+            .forward(input.observation)
             .map_err(MaskedLogitsError::Inner)?;
         let [actual_batch_size, actual_width] = logits.dims();
         if actual_batch_size != batch_size {
@@ -84,9 +86,9 @@ where
                 actual: actual_batch_size,
             });
         }
-        if actual_width != self.action_count {
+        if actual_width != action_count {
             return Err(MaskedLogitsError::OutputWidthMismatch {
-                expected: self.action_count,
+                expected: action_count,
                 actual: actual_width,
             });
         }
@@ -95,7 +97,8 @@ where
             .finfo()
             .ok_or(MaskedLogitsError::UnsupportedDType(logits.dtype()))?
             .min;
-        let illegal_actions = mask.lower_equal_scalar(0.5);
+        let illegal_actions =
+            transfer_bool_tensor(input.legal_action_mask, &logits.device()).bool_not();
         Ok(logits.mask_fill(illegal_actions, minimum))
     }
 }
@@ -633,21 +636,21 @@ mod tests {
     #[test]
     fn masked_logits_preserve_legal_values_and_keep_categorical_evaluation_finite() {
         let device = Device::flex().autodiff();
-        let model = MaskedLogits::new(
-            ConstantLogitsModel {
-                values: Param::from_tensor(
-                    Tensor::from_data([[10.0f32, 20.0, 30.0]], &device).require_grad(),
-                ),
-            },
-            3,
-        );
-        let observations = Tensor::<2>::from_data(
-            [
-                [0.0f32, 1.0, 0.0, 1.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0],
-            ],
-            &device,
+        let model = MaskedLogits::new(ConstantLogitsModel {
+            values: Param::from_tensor(
+                Tensor::from_data([[10.0f32, 20.0, 30.0]], &device).require_grad(),
+            ),
+        });
+        let observations = LegalActionMaskedObservation::new(
+            Tensor::<2>::zeros([3, 1], &device),
+            Tensor::<2, Bool>::from_data(
+                [
+                    [true, false, true],
+                    [false, true, false],
+                    [false, false, false],
+                ],
+                &device,
+            ),
         );
         let logits = model.forward(observations).unwrap();
         assert_eq!(logits.dims(), [3, 3]);
@@ -720,30 +723,30 @@ mod tests {
     }
 
     #[test]
-    fn masked_logits_reject_short_inputs_and_wrong_output_widths() {
+    fn masked_logits_reject_mismatched_batches_and_wrong_output_widths() {
         let device = Device::flex();
-        let wrapper = MaskedLogits::new(
-            ConstantLogitsModel {
-                values: Param::from_tensor(Tensor::from_data([[1.0f32, 2.0, 3.0]], &device)),
-            },
-            3,
-        );
+        let wrapper = MaskedLogits::new(ConstantLogitsModel {
+            values: Param::from_tensor(Tensor::from_data([[1.0f32, 2.0, 3.0]], &device)),
+        });
         assert!(matches!(
-            wrapper.forward(Tensor::zeros([1, 2], &device)),
-            Err(MaskedLogitsError::InputTooNarrow {
-                columns: 2,
-                action_count: 3
+            wrapper.forward(LegalActionMaskedObservation::new(
+                Tensor::<2>::zeros([2, 1], &device),
+                Tensor::<2, Bool>::from_data([[true, false, true]], &device),
+            )),
+            Err(MaskedLogitsError::MaskBatchMismatch {
+                observations: 2,
+                mask: 1
             })
         ));
 
-        let wrong_width = MaskedLogits::new(
-            ConstantLogitsModel {
-                values: Param::from_tensor(Tensor::from_data([[1.0f32, 2.0]], &device)),
-            },
-            3,
-        );
+        let wrong_width = MaskedLogits::new(ConstantLogitsModel {
+            values: Param::from_tensor(Tensor::from_data([[1.0f32, 2.0]], &device)),
+        });
         assert!(matches!(
-            wrong_width.forward(Tensor::from_data([[0.0f32, 1.0, 0.0, 1.0]], &device)),
+            wrong_width.forward(LegalActionMaskedObservation::new(
+                Tensor::<2>::zeros([1, 1], &device),
+                Tensor::<2, Bool>::from_data([[true, false, true]], &device),
+            )),
             Err(MaskedLogitsError::OutputWidthMismatch {
                 expected: 3,
                 actual: 2
@@ -761,7 +764,7 @@ mod tests {
             .build()
             .unwrap();
         let _policy =
-            ProbabilisticPolicyModel::new(MaskedLogits::new(mlp, 2), CategoricalDistribution);
+            ProbabilisticPolicyModel::new(MaskedLogits::new(mlp), CategoricalDistribution);
     }
 
     #[test]

@@ -35,6 +35,17 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: added `ObservationBatch::{zeros_like, assign_rows, validate_assign_rows}`, generalized aligned observation replay over any
+  `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
+  support tuple, `LegalActionMaskedObservation`, and custom `ObservationBatch` observations directly while preserving
+  each field's native dtype in replay. Added `QNetwork<O: ObservationBatch>` (implemented for `MLP`, `DuelingMLP`, and
+  `MaskedLogits`; custom Q-networks add an empty `impl QNetwork<O> for MyModel {}`) to own epsilon-random action
+  sampling, removing the `legal_action_mask(bool)` builder flag and
+  `QLearningConfigurationError::LegalActionMaskRequiresRank2`. Replaced `LegalActionsGym`, `LegalActionsMultiGym`, and
+  `LegalActionMaskGym` with gyms returning `LegalActionMaskedObservation<O>` directly under
+  `LegalActionMaskedObservationSpace<S>` (with `Tensor<2, Bool>` masks), and updated `MaskedLogits` to accept
+  `LegalActionMaskedObservation<O>`, so legal-action masking works for any observation type at compile time without
+  flat tensor concatenation or agent flags; `Discrete::sample_batch_masked` now takes `&Tensor<2, Bool>`.
 - Breaking: generalized `Forward<Input = Tensor<2>>` to take any `Input` type and declare `type Output` and `type Error`
   (removing `const I`, `const O`, `InputKind`, and `OutputKind`). Updated `ProbabilisticPolicy<const A = 2>` and
   `ExpectationPolicy<const A = 2, const C = 3>` to declare `type Observation: ObservationBatch` instead of `const O` and
@@ -101,8 +112,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   a tensor read error.
 - Added `SACConfigurationError::NonLeafShape` and
   `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf observation
-  or action shapes, and `QLearningConfigurationError::NonLeafShape` for non-leaf
-  observation shapes.
+  or action shapes.
 - PPO and A2C use `.logger(...)` instead of `.logging_info(...)` to match the other agents.
 - All agent optimizers accept constant `f64` learning rates or a `ParameterSchedule`.
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
@@ -200,8 +210,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Added `PerfectStateGym` with `save_state` and `set_state`; core wrappers implement it when their inner gym does.
 - `TimeLimitGym::new` takes a `usize` step limit, and its saved state stores the elapsed step count as `usize`.
 - Added `PerfectStateMultiGym` with per-slot `save_state` and `set_state`; `VectorizedGymWrapper`, `StackedMultiGym`, and the input, output, and device wrappers implement it when their inner gyms do.
-- Added `LegalActionsGym` and `LegalActionsMultiGym`, which report legal discrete action indices per gym or slot; vectorized, stacked, map, device, and single-gym wrappers forward them.
-- Added `LegalActionMaskGym`, which appends a legal-action mask to flat observations, and `MaskedLogits`, which applies it to policy or Q-network outputs; DQN and DDQN gain `legal_action_mask` so epsilon-random actions stay legal. `Discrete::sample_batch_masked` samples masked random actions using the backend device RNG. DQN and DDQN epsilon-random actions now sample through the action space on-device, so seeded exploration sequences differ from earlier releases.
+- Added `LegalActionMaskedObservation` and `LegalActionMaskedObservationSpace`, which pair any gym observation with a `Bool` legal-action mask, and `MaskedLogits`, which applies it to policy or Q-network outputs and overrides `QNetwork::sample_random_actions` so DQN/DDQN epsilon-random actions stay legal without any agent flag. `Discrete::sample_batch_masked` samples masked random actions using the backend device RNG. DQN and DDQN epsilon-random actions now sample through the action space on-device, so seeded exploration sequences differ from earlier releases.
 - Classic-control environments implement `PerfectStateGym` with saveable runtime and RNG state.
 - Replaced `TensorMapMultiGymWrapper` with `InputMapMultiGymWrapper` and `OutputMapMultiGymWrapper`.
   Compose the two wrappers when both directions need mapping.
@@ -320,8 +329,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - DQN and DDQN expose the trained online Q-network through `network()`. Save it with Burn's
   `save_file` and reload it through `.online_q_network(...)`. Only model weights are saved;
   replay, optimizer and target-network state are not.
-- `DQNAgent<'a, M, S, GE, I = (), R = 2>` and `DDQNAgent` own a concrete Burn model `M`
-  and observation space `S`. `R` includes the batch axis; native observation kinds and dtypes are preserved.
+- `DQNAgent<'a, M, S, GE, I = ()>` and `DDQNAgent<'a, M, S, GE, I = ()>` own a concrete Burn model `M`
+  and observation space `S`. Native observation kinds, dtypes, and composite `ObservationBatch` layouts are preserved.
 - Constructors use `Type::builder()`. Supply `.online_q_network(model)`, a Burn optimizer through `.optimizer(...)`,
   and an explicit `.learning_rate(...)`. Removed `.target_q_network(...)`, `.online_vars(...)`, and `.target_vars(...)`.
 - DQN and DDQN have no `.dtype(...)` setting. Replay preserves the environment reward dtype, and learning

@@ -1,7 +1,8 @@
+use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+use crate::spaces::Shape;
 use burn::tensor::{
-    Bool, DType, Device, Float, IndexingUpdateOp, Int, Slice, Tensor, TensorCreationOptions,
-    TensorData, TensorReadError,
-    kind::{Autodiff, Kind},
+    Bool, DType, Device, Float, Int, Slice, Tensor, TensorCreationOptions, TensorData,
+    TensorReadError, kind::Autodiff,
 };
 use rand::RngExt;
 use std::collections::HashMap;
@@ -31,6 +32,12 @@ pub enum ReplayStorageError {
         expected: Vec<usize>,
         actual: Vec<usize>,
     },
+    #[error("replay field {field} has shape {actual:?}, expected {expected:?}")]
+    ShapeTreeMismatch {
+        field: &'static str,
+        expected: Shape,
+        actual: Shape,
+    },
     #[error("replay field {field} has dtype {actual:?}, expected {expected:?}")]
     DTypeMismatch {
         field: &'static str,
@@ -52,6 +59,8 @@ pub enum ReplayStorageError {
     EnvironmentCountNotSet,
     #[error("replay index {0} exceeds the supported integer range")]
     IndexTooLarge(usize),
+    #[error(transparent)]
+    ObservationBatch(#[from] ObservationBatchError),
 }
 
 impl From<ExperienceReplayError<ReplayStorageError>> for ReplayStorageError {
@@ -172,27 +181,22 @@ impl<const R: usize, K: Autodiff> TensorReplayColumn<R, K> {
     }
 }
 
-/// Stores observations in one `[capacity + environment_count, ...item_shape]` tensor of rank `R`.
+/// Stores observations in one `[capacity + environment_count, ...item_shape]` [`ObservationBatch`].
 /// A transition at row `i` uses observations at `i` and `i + environment_count`.
 /// Terminal observations are retained separately when an environment resets after truncation.
-pub(crate) struct AlignedObservationReplay<const R: usize, K: Autodiff = Float> {
-    observations: Tensor<R, K>,
-    truncated_next_states: HashMap<usize, Tensor<R, K>>,
+pub(crate) struct AlignedObservationReplay<B: ObservationBatch> {
+    observations: B,
+    truncated_next_states: HashMap<usize, B::Item>,
     environment_count: usize,
     frontier: usize,
     frontier_is_invalid: bool,
     inserted: usize,
 }
 
-impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
-    /// Returns the logical shape `[capacity, ...item_shape]`, excluding the extra rows for next observations.
-    pub(crate) fn shape(&self) -> [usize; R] {
-        let mut shape = self.observations.dims();
-        shape[0] -= self.environment_count;
-        shape
-    }
-
-    /// Returns storage `[capacity + environment_count, ...item_shape]` of rank `R` without copying tensor data.
+impl<const R: usize, K: Autodiff> AlignedObservationReplay<Tensor<R, K>>
+where
+    Tensor<R, K>: ObservationBatch,
+{
     /// Allocates rank-`R >= 2` storage from logical shape `[capacity, ...item_shape]`.
     /// Adds `environment_count` rows for next observations. Capacity must exceed and be divisible by the environment count.
     /// The selected dtype must belong to kind `K`. Storage has no autodiff association.
@@ -216,6 +220,56 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
             inserted: 0,
         })
     }
+}
+
+fn map_observation_batch_error(
+    field: &'static str,
+    error: ObservationBatchError,
+) -> ReplayStorageError {
+    match error {
+        ObservationBatchError::ShapeMismatch {
+            expected, actual, ..
+        } => ReplayStorageError::ShapeMismatch {
+            field,
+            expected,
+            actual,
+        },
+        ObservationBatchError::DTypeMismatch {
+            expected, actual, ..
+        } => ReplayStorageError::DTypeMismatch {
+            field,
+            expected,
+            actual,
+        },
+        other => ReplayStorageError::ObservationBatch(other),
+    }
+}
+
+impl<B: ObservationBatch> AlignedObservationReplay<B> {
+    /// Returns the logical replay capacity, excluding the extra rows for next observations.
+    pub(crate) fn capacity(&self) -> usize {
+        self.observations.batch_size() - self.environment_count
+    }
+
+    /// Allocates detached zeroed storage matching `sample`'s item shapes and dtypes on `device`.
+    /// Adds `environment_count` rows for next observations. Capacity must exceed and be divisible by the environment count.
+    pub(crate) fn new_like(
+        sample: &B,
+        capacity: usize,
+        environment_count: usize,
+        device: &Device,
+    ) -> Result<Self, ReplayStorageError> {
+        let total_rows = validate_replay_alignment(capacity, environment_count)?;
+        let observations = sample.zeros_like(total_rows, device)?;
+        Ok(Self {
+            observations,
+            truncated_next_states: HashMap::new(),
+            environment_count,
+            frontier: 0,
+            frontier_is_invalid: false,
+            inserted: 0,
+        })
+    }
 
     pub(crate) fn validate_environment_count(
         &self,
@@ -230,36 +284,26 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
         Ok(())
     }
 
-    /// Validates and stores `states` and `next_states` shaped `[environment_count, ...item_shape]` of rank `R`.
-    /// Both tensors must match storage shape, kind, and dtype; they are transferred to the storage device.
+    /// Validates and stores `states` and `next_states` shaped `[environment_count, ...item_shape]`.
+    /// Both batches must match storage item shapes and dtypes; they are transferred to the storage device.
     /// Start must be a multiple of `environment_count` below capacity; `truncated` is Bool `[environment_count, 1]`.
     /// Removes autodiff associations. Later state batches overwrite shared next-state rows.
     pub(crate) fn insert(
         &mut self,
         start: usize,
-        states: Tensor<R, K>,
-        next_states: Tensor<R, K>,
+        states: B,
+        next_states: B,
         truncated: &Tensor<2, Bool>,
     ) -> Result<usize, ReplayStorageError> {
-        let capacity = self.shape()[0];
-        let count = states.dims()[0];
-        let mut expected_shape = self.shape();
-        expected_shape[0] = count;
-        validate_replay_shape("observations", &states, expected_shape)?;
-        validate_replay_shape("next observations", &next_states, expected_shape)?;
-
-        let expected_dtype = self.observations.dtype();
-        for (field, actual) in [
-            ("observations", states.dtype()),
-            ("next observations", next_states.dtype()),
-        ] {
-            if actual != expected_dtype {
-                return Err(ReplayStorageError::DTypeMismatch {
-                    field,
-                    expected: expected_dtype,
-                    actual,
-                });
-            }
+        let capacity = self.capacity();
+        let count = states.batch_size();
+        self.validate_environment_count(count)?;
+        if next_states.batch_size() != count {
+            return Err(ReplayStorageError::BatchLengthMismatch {
+                field: "next observations",
+                expected: count,
+                actual: next_states.batch_size(),
+            });
         }
         validate_replay_shape("truncation", truncated, [count, 1])?;
         let truncated = truncated
@@ -268,7 +312,6 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
             .map_err(TensorReadError::from)?
             .try_to_vec::<bool>()
             .map_err(TensorReadError::from)?;
-        self.validate_environment_count(count)?;
         let device = self.observations.device();
         let states = states.to_device(&device).without_autodiff();
         let next_states = next_states.to_device(&device).without_autodiff();
@@ -277,34 +320,32 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
             .enumerate()
             .filter_map(|(offset, &truncated)| truncated.then_some(offset))
             .collect();
-        let terminal_states = if offsets.is_empty() {
-            None
-        } else {
-            Some(next_states.clone().select(
-                0,
-                replay_index_tensor(&offsets, &self.observations.device())?,
-            ))
+        let mut terminal_rows = Vec::with_capacity(offsets.len());
+        for offset in offsets {
+            terminal_rows.push(((start + offset) % capacity, next_states.row(offset)?));
+        }
+        // Validate states and next_states against each other before mutating storage, then write
+        // both contiguous halves atomically so transition i reads rows i and i + count.
+        let combined = match B::cat(vec![states.clone(), next_states]) {
+            Ok(combined) => combined,
+            Err(cat_error) => {
+                // Disambiguate whether `states` or `next_states` disagreed with storage.
+                let probe = self.observations.slice_rows(0..1)?;
+                if let Err(states_error) = B::cat(vec![probe, states]) {
+                    return Err(map_observation_batch_error("observations", states_error));
+                }
+                return Err(map_observation_batch_error("next observations", cat_error));
+            }
         };
-        let observations = &mut self.observations;
-        // Reuse the previous batch's next-observation rows for current observations to avoid storing each observation twice.
-        observations
-            .inplace(|tensor| tensor.slice_assign([Slice::from(start..start + count)], states));
-        // Place next observations one environment batch ahead so transition i reads rows i and i + count.
-        observations.inplace(|tensor| {
-            tensor.slice_assign([Slice::from(start + count..start + 2 * count)], next_states)
-        });
+        self.observations
+            .assign_rows(start..start + 2 * count, combined)
+            .map_err(|error| map_observation_batch_error("observations", error))?;
         for offset in 0..count {
             self.truncated_next_states
                 .remove(&((start + offset) % capacity));
         }
-        if let Some(terminals) = terminal_states {
-            for (row, offset) in offsets.into_iter().enumerate() {
-                // Each saved row references the compact terminal batch rather than the replay buffer.
-                self.truncated_next_states.insert(
-                    (start + offset) % capacity,
-                    terminals.clone().slice([Slice::from(row..row + 1)]),
-                );
-            }
+        for (replay_index, terminal) in terminal_rows {
+            self.truncated_next_states.insert(replay_index, terminal);
         }
         self.frontier_is_invalid |= self.inserted >= capacity;
         self.inserted = self.inserted.saturating_add(count);
@@ -313,7 +354,7 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
     }
 
     pub(crate) fn sampleable_len(&self, len: usize) -> usize {
-        let capacity = self.shape()[0];
+        let capacity = self.capacity();
         if len == capacity && self.frontier_is_invalid {
             len - self.environment_count
         } else {
@@ -322,7 +363,7 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
     }
 
     pub(crate) fn sample_index(&self, index: usize, len: usize) -> usize {
-        let capacity = self.shape()[0];
+        let capacity = self.capacity();
         if len == capacity && self.frontier_is_invalid {
             (self.frontier + self.environment_count + index) % capacity
         } else {
@@ -330,43 +371,30 @@ impl<const R: usize, K: Autodiff> AlignedObservationReplay<R, K> {
         }
     }
 
-    /// Returns states and next states `[sample_count, ...item_shape]` of rank `R` for host indices `[sample_count]`.
+    /// Returns states and next states `[sample_count, ...item_shape]` for host indices `[sample_count]`.
     /// Indices must address rows containing stored transitions. Repeated indices are supported.
-    /// Both results preserve storage kind, dtype, and device without gradients.
+    /// Both results preserve storage kinds, dtypes, and device without gradients.
     /// Terminal observations replace next states for truncated transitions; later writes do not change the returned batches.
-    pub(crate) fn gather(
-        &self,
-        indices: &[usize],
-    ) -> Result<(Tensor<R, K>, Tensor<R, K>), ReplayStorageError> {
+    pub(crate) fn gather(&self, indices: &[usize]) -> Result<(B, B), ReplayStorageError> {
         let observations = &self.observations;
         let environment_count = self.environment_count;
         let rows = replay_index_tensor(indices, &self.observations.device())?;
-        let states = observations.clone().select(0, rows.clone());
-        let mut next_states = observations
+        let states = observations.clone().select(rows.clone())?;
+        let next_states = observations
             .clone()
-            .select(0, rows + environment_count as i64);
-        let mut positions = Vec::new();
-        let mut terminals = Vec::new();
-        for (batch_index, replay_index) in indices.iter().copied().enumerate() {
-            if let Some(terminal_state) = self.truncated_next_states.get(&replay_index) {
-                positions.push(batch_index);
-                terminals.push(terminal_state.clone());
-            }
-        }
-        if !positions.is_empty() {
-            if const { matches!(K::KIND, Kind::Bool) } {
-                // Boolean indexed updates support OR, so replace each terminal row with a slice assignment.
-                for (position, terminal) in positions.into_iter().zip(terminals) {
-                    next_states =
-                        next_states.slice_assign([Slice::from(position..position + 1)], terminal);
-                }
-            } else {
-                let terminal_states = Tensor::cat(terminals, 0);
-                let rows = replay_index_tensor(&positions, &self.observations.device())?;
-                next_states =
-                    next_states.select_assign(0, rows, terminal_states, IndexingUpdateOp::Assign);
-            }
-        }
+            .select(rows + environment_count as i64)?;
+        let replacements: Vec<_> = indices
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(batch_index, replay_index)| {
+                self.truncated_next_states
+                    .get(&replay_index)
+                    .cloned()
+                    .map(|terminal_state| (batch_index, terminal_state))
+            })
+            .collect();
+        let next_states = next_states.replace_rows(replacements)?;
         Ok((states, next_states))
     }
 }
@@ -553,7 +581,8 @@ mod tests {
     fn terminal_patches_preserve_bytes_duplicates_and_overwrites() {
         let device = Device::flex();
         let mut replay =
-            AlignedObservationReplay::<3, Int>::new([6, 2, 2], 3, (&device, DType::U8)).unwrap();
+            AlignedObservationReplay::<Tensor<3, Int>>::new([6, 2, 2], 3, (&device, DType::U8))
+                .unwrap();
         let batch = |value: u8| Tensor::<3, Int>::full([3, 2, 2], value, (&device, DType::U8));
         let terminals = Tensor::from_data(
             TensorData::new((20u8..32).collect(), [3, 2, 2]),
@@ -610,7 +639,8 @@ mod tests {
     #[test]
     fn boolean_observations_preserve_terminal_overrides() {
         let device = Device::flex();
-        let mut replay = AlignedObservationReplay::<2, Bool>::new([2, 2], 1, &device).unwrap();
+        let mut replay =
+            AlignedObservationReplay::<Tensor<2, Bool>>::new([2, 2], 1, &device).unwrap();
         replay
             .insert(
                 0,
@@ -650,7 +680,7 @@ mod tests {
                 .gather(replay_index_tensor(&[0], &storage_device).unwrap())
                 .is_autodiff()
         );
-        let mut replay = AlignedObservationReplay::<2>::new([2, 2], 1, &device).unwrap();
+        let mut replay = AlignedObservationReplay::<Tensor<2>>::new([2, 2], 1, &device).unwrap();
         replay
             .insert(0, input.clone(), input.clone() * 2.0, &flags(&[true]))
             .unwrap();
@@ -678,14 +708,76 @@ mod tests {
         let device = Device::flex();
         for capacity in [0, 2, 3] {
             assert!(matches!(
-                AlignedObservationReplay::<2>::new([capacity, 1], 2, &device),
+                AlignedObservationReplay::<Tensor<2>>::new([capacity, 1], 2, &device),
                 Err(ReplayStorageError::InvalidReplayAlignment { .. })
             ));
         }
         assert!(matches!(
-            AlignedObservationReplay::<2>::new([usize::MAX - 1, 1], 2, &device),
+            AlignedObservationReplay::<Tensor<2>>::new([usize::MAX - 1, 1], 2, &device),
             Err(ReplayStorageError::CapacityOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn tuple_aligned_replay_preserves_mixed_dtypes_and_terminal_overrides() {
+        type Mixed = (Tensor<3, Int>, Tensor<2>, Tensor<2, Bool>);
+        let device = Device::flex();
+        let make_batch = |px: u8, val: f64, flag: bool| -> Mixed {
+            (
+                Tensor::<3, Int>::full([2, 2, 2], px, (&device, DType::U8)),
+                Tensor::<2>::full([2, 2], val, (&device, DType::F64)),
+                Tensor::<2, Bool>::from_data([[flag, !flag], [!flag, flag]], &device),
+            )
+        };
+        let sample = make_batch(0, 0.0, false);
+        let mut replay = AlignedObservationReplay::new_like(&sample, 4, 2, &device).unwrap();
+
+        let terminals = (
+            Tensor::<3, Int>::from_data(
+                TensorData::new((20u8..28).collect(), [2, 2, 2]),
+                (&device, DType::U8),
+            ),
+            Tensor::<2>::from_data([[9.0f64, 10.0], [11.0, 12.0]], (&device, DType::F64)),
+            Tensor::<2, Bool>::from_data([[true, true], [false, false]], &device),
+        );
+        replay
+            .insert(
+                0,
+                make_batch(1, 1.0, true),
+                terminals,
+                &flags(&[true, false]),
+            )
+            .unwrap();
+        replay
+            .insert(
+                2,
+                make_batch(2, 2.0, false),
+                make_batch(3, 3.0, true),
+                &flags(&[false, false]),
+            )
+            .unwrap();
+
+        let (states, next) = replay.gather(&[0, 1, 0]).unwrap();
+        assert_eq!(states.0.dtype(), DType::U8);
+        assert_eq!(states.1.dtype(), DType::F64);
+        assert_eq!(next.0.dtype(), DType::U8);
+        assert_eq!(next.1.dtype(), DType::F64);
+        assert_eq!(
+            next.0.row(0).unwrap().try_to_vec_as::<u8>().unwrap(),
+            vec![20, 21, 22, 23]
+        );
+        assert_eq!(
+            next.0.row(1).unwrap().try_to_vec_as::<u8>().unwrap(),
+            vec![2, 2, 2, 2]
+        );
+        assert_eq!(
+            next.1.row(2).unwrap().try_to_vec_as::<f64>().unwrap(),
+            vec![9.0, 10.0]
+        );
+        assert_eq!(
+            next.2.row(0).unwrap().try_to_vec_as::<bool>().unwrap(),
+            vec![true, true]
+        );
     }
 
     /// Flattens `tensor`, shaped `[rows, 1]`, into one value per row.
@@ -773,9 +865,10 @@ mod tests {
         ) {
             let device = Device::flex();
             let n = environment_count;
-            let mut replay = AlignedObservationReplay::<2>::new([capacity, 1], n, &device).unwrap();
+            let mut replay =
+                AlignedObservationReplay::<Tensor<2>>::new([capacity, 1], n, &device).unwrap();
             let all_rows: Vec<_> = (0..capacity).collect();
-            let gather_all = |replay: &AlignedObservationReplay<2>| {
+            let gather_all = |replay: &AlignedObservationReplay<Tensor<2>>| {
                 let (states, next) = replay.gather(&all_rows).unwrap();
                 (column_values(states), column_values(next))
             };
@@ -870,5 +963,47 @@ mod tests {
                 prop_assert!(sample.iter().all(|&index| index < len));
             }
         }
+    }
+
+    #[test]
+    fn tuple_aligned_replay_insert_is_atomic_when_non_first_field_disagrees_with_storage() {
+        type Pair = (Tensor<2, Int>, Tensor<2>);
+        let device = Device::flex();
+        let initial_states: Pair = (
+            Tensor::<2, Int>::from_data([[10u8], [20]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[1.0f64], [2.0]], (&device, DType::F64)),
+        );
+        let initial_next: Pair = (
+            Tensor::<2, Int>::from_data([[30u8], [40]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[3.0f64], [4.0]], (&device, DType::F64)),
+        );
+        let not_truncated = Tensor::<2, Bool>::from_data([[false], [false]], &device);
+        let mut replay =
+            AlignedObservationReplay::new_like(&initial_states, 4, 2, &device).unwrap();
+        replay
+            .insert(0, initial_states, initial_next, &not_truncated)
+            .unwrap();
+
+        // Both states and next_states agree with each other (so B::cat succeeds),
+        // but field 1 disagrees with storage's F64 dtype.
+        let bad_states: Pair = (
+            Tensor::<2, Int>::from_data([[99u8], [98]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[9.0f32], [8.0]], (&device, DType::F32)),
+        );
+        let bad_next: Pair = (
+            Tensor::<2, Int>::from_data([[97u8], [96]], (&device, DType::U8)),
+            Tensor::<2>::from_data([[7.0f32], [6.0]], (&device, DType::F32)),
+        );
+        assert!(matches!(
+            replay.insert(0, bad_states, bad_next, &not_truncated),
+            Err(ReplayStorageError::DTypeMismatch {
+                field: "observations",
+                expected: DType::F64,
+                actual: DType::F32,
+            })
+        ));
+        let (states, next) = replay.gather(&[0, 1]).unwrap();
+        assert_eq!(states.0.try_to_vec_as::<u8>().unwrap(), vec![10, 20]);
+        assert_eq!(next.0.try_to_vec_as::<u8>().unwrap(), vec![30, 40]);
     }
 }
