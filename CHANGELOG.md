@@ -35,7 +35,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
-- Breaking: added `ObservationBatch::{zeros_like, assign_rows}`, generalized aligned observation replay over any
+- Breaking: added `ObservationBatch::{zeros_like, assign_rows, validate_assign_rows}`, generalized aligned observation replay over any
   `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
   support tuple, `LegalActionMaskedObservation`, and custom `ObservationBatch` observations directly while preserving
   each field's native dtype in replay. Added `QNetwork<O: ObservationBatch>` (implemented for `MLP`, `DuelingMLP`, and
