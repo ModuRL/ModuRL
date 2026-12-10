@@ -61,6 +61,18 @@ pub trait SACPolicyModel<O: ObservationBatch, AS: ActionSpace<A>, const A: usize
     fn validate_action_selection(&self, _observations: &O) -> Result<(), AS::Error> {
         Ok(())
     }
+
+    /// Returns an optional Bool candidate validity mask `[batch_size, candidate_count, 1]` where
+    /// `true` marks legal candidates and `false` marks candidates excluded from expectation arithmetic.
+    fn candidate_mask(&self, _observations: &O) -> Option<Tensor<3, Bool>> {
+        None
+    }
+
+    /// Returns an optional observation-dependent default target entropy for automatic SAC tuning.
+    /// Returning `Ok(None)` falls back to [`ExpectationPolicy::default_target_entropy`].
+    fn default_target_entropy(&self, _observations: &O) -> Result<Option<f64>, AS::Error> {
+        Ok(None)
+    }
 }
 
 impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for MLP {}
@@ -101,6 +113,46 @@ impl<M, O: ObservationBatch> SACPolicyModel<LegalActionMaskedObservation<O>, Dis
     ) -> Result<(), SpaceError> {
         validate_non_empty_legal_action_mask(&observations.legal_action_mask)
     }
+
+    fn candidate_mask(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Option<Tensor<3, Bool>> {
+        Some(observations.legal_action_mask.clone().unsqueeze_dim::<3>(2))
+    }
+
+    fn default_target_entropy(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Result<Option<f64>, SpaceError> {
+        self.validate_action_selection(observations)?;
+        let counts = observations
+            .legal_action_mask
+            .clone()
+            .int()
+            .sum_dim(1)
+            .into_data()
+            .convert::<i64>()
+            .try_to_vec::<i64>()
+            .unwrap_or_default();
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let sum: f64 = counts.iter().map(|&k| 0.98 * (k as f64).ln()).sum();
+        Ok(Some(sum / counts.len() as f64))
+    }
+}
+
+/// Zeroes illegal candidate entries in `[batch_size, candidate_count, 1]` before casts,
+/// critic aggregation, or entropy scaling can produce nonfinite intermediates.
+fn mask_illegal_candidates(tensor: Tensor<3>, illegal: Option<&Tensor<3, Bool>>) -> Tensor<3> {
+    match illegal {
+        Some(mask) if mask.dims() == tensor.dims() => {
+            let mask = transfer_bool_tensor(mask.clone(), &tensor.device());
+            tensor.mask_fill(mask, 0.0)
+        }
+        _ => tensor,
+    }
 }
 
 /// Expectation policy extended with SAC warmup action sampling and action-selection validation.
@@ -124,6 +176,19 @@ pub trait SACPolicy<AS: ActionSpace<A>, const A: usize = 2, const L: usize = 2, 
     ) -> Result<(), AS::Error> {
         Ok(())
     }
+
+    /// Returns an optional Bool candidate validity mask `[batch_size, candidate_count, 1]`.
+    fn candidate_mask(&self, _observations: &Self::Observation) -> Option<Tensor<3, Bool>> {
+        None
+    }
+
+    /// Returns an optional observation-dependent default target entropy for automatic SAC tuning.
+    fn sac_default_target_entropy(
+        &self,
+        _observations: &Self::Observation,
+    ) -> Result<Option<f64>, AS::Error> {
+        Ok(None)
+    }
 }
 
 impl<M, D, O, AS, const P: usize, const A: usize, const L: usize, const C: usize>
@@ -146,6 +211,17 @@ where
 
     fn validate_action_selection(&self, observations: &Self::Observation) -> Result<(), AS::Error> {
         self.module().validate_action_selection(observations)
+    }
+
+    fn candidate_mask(&self, observations: &Self::Observation) -> Option<Tensor<3, Bool>> {
+        self.module().candidate_mask(observations)
+    }
+
+    fn sac_default_target_entropy(
+        &self,
+        observations: &Self::Observation,
+    ) -> Result<Option<f64>, AS::Error> {
+        self.module().default_target_entropy(observations)
     }
 }
 
@@ -958,9 +1034,16 @@ where
             .policy
             .expectation(batch.next_observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
+        let illegal = self
+            .policy
+            .candidate_mask(&batch.next_observations)
+            .map(Tensor::bool_not);
         let actions = terms.actions().clone().without_autodiff();
-        let logs = terms.log_probabilities().clone().detach().cast(self.dtype);
-        let weights = terms.weights().clone().detach().cast(self.dtype);
+        let logs =
+            mask_illegal_candidates(terms.log_probabilities().clone().detach(), illegal.as_ref())
+                .cast(self.dtype);
+        let weights = mask_illegal_candidates(terms.weights().clone().detach(), illegal.as_ref())
+            .cast(self.dtype);
 
         let values = self
             .critics
@@ -968,6 +1051,7 @@ where
             .map(|critic| {
                 critic
                     .target_policy_values::<OS::Batch, A, C>(&batch.next_observations, &actions)
+                    .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1067,18 +1151,25 @@ where
             .expectation(batch.observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
 
+        let illegal = self
+            .policy
+            .candidate_mask(&batch.observations)
+            .map(Tensor::bool_not);
         let values = self
             .critics
             .iter()
             .map(|critic| {
                 critic
                     .online_actor_values::<OS::Batch, A, C>(&batch.observations, terms.actions())
+                    .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let values = aggregate_critic_values::<3, 4>(&values, self.aggregation_mode)?;
-        let logs = terms.log_probabilities().clone().cast(self.dtype);
-        let weights = terms.weights().clone().cast(self.dtype);
+        let logs = mask_illegal_candidates(terms.log_probabilities().clone(), illegal.as_ref())
+            .cast(self.dtype);
+        let weights =
+            mask_illegal_candidates(terms.weights().clone(), illegal.as_ref()).cast(self.dtype);
         validate_critic_dtype(&values, self.dtype)?;
 
         let alpha = self
@@ -1153,10 +1244,17 @@ where
 
                 let target = match target_entropy_schedule {
                     Some(schedule) => self.schedule_progress.parameter(schedule.as_ref()),
-                    None => self
+                    None => match self
                         .policy
-                        .default_target_entropy(observations.clone())
-                        .map_err(SACError::PolicyError)?,
+                        .sac_default_target_entropy(observations)
+                        .map_err(SACError::SpaceError)?
+                    {
+                        Some(target) => target,
+                        None => self
+                            .policy
+                            .default_target_entropy(observations.clone())
+                            .map_err(SACError::PolicyError)?,
+                    },
                 };
                 if !target.is_finite() {
                     return Err(SACConfigurationError::InvalidTargetEntropySchedule.into());
@@ -1272,11 +1370,15 @@ where
                 self.samples,
             )
             .map_err(SACError::PolicyError)?;
-        let values = -(terms.log_probabilities().clone().cast(self.dtype)
-            * terms.weights().clone().cast(self.dtype))
-        .sum_dim(1)
-        .squeeze_dim::<2>(1)
-        .detach();
+        let illegal = self
+            .policy
+            .candidate_mask(observations)
+            .map(Tensor::bool_not);
+        let logs = mask_illegal_candidates(terms.log_probabilities().clone(), illegal.as_ref())
+            .cast(self.dtype);
+        let weights =
+            mask_illegal_candidates(terms.weights().clone(), illegal.as_ref()).cast(self.dtype);
+        let values = -(logs * weights).sum_dim(1).squeeze_dim::<2>(1).detach();
 
         Ok(SACCollectionEntropy {
             values,

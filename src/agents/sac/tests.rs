@@ -1338,3 +1338,311 @@ fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
         }))
     ));
 }
+
+#[test]
+fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    device.seed(11);
+
+    type MaskedItem =
+        crate::observation_batch::LegalActionMaskedObservation<Tensor<1>, Tensor<1, Bool>>;
+    type MaskedSpace = crate::spaces::LegalActionMaskedObservationSpace<BoxSpace<2>>;
+
+    struct MaskedTwoLegalGym {
+        device: Device,
+        steps: usize,
+    }
+
+    impl Gym for MaskedTwoLegalGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = MaskedSpace;
+
+        fn reset(&mut self) -> Result<ResetInfo<(), MaskedItem>, Self::Error> {
+            self.steps = 0;
+            Ok(ResetInfo {
+                observation: crate::observation_batch::LegalActionMaskedObservation::new(
+                    Tensor::from_data([1.0f32], (&self.device, DType::F32)),
+                    Tensor::from_data([false, true, true], &self.device),
+                ),
+                info: (),
+            })
+        }
+
+        /// Accepts discrete action `[1]` and returns a masked observation `[1]` with mask `[3]`.
+        fn step(
+            &mut self,
+            action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), MaskedItem>, Self::Error> {
+            let chosen = action
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .unwrap()[0];
+            assert!(
+                chosen == 1 || chosen == 2,
+                "masked SAC must only pick legal actions 1 or 2, got {chosen}"
+            );
+            self.steps += 1;
+            Ok(StepInfo {
+                observation: crate::observation_batch::LegalActionMaskedObservation::new(
+                    Tensor::from_data([1.0f32], (&self.device, DType::F32)),
+                    Tensor::from_data([false, true, true], &self.device),
+                ),
+                reward: if chosen == 2 { 2.0 } else { 0.5 },
+                terminated: self.steps.is_multiple_of(4),
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Discrete {
+            Discrete::new(3).unwrap()
+        }
+
+        fn observation_space(&self) -> MaskedSpace {
+            crate::spaces::LegalActionMaskedObservationSpace::new(
+                BoxSpace::new_unbounded([1, 1], &self.device),
+                3,
+            )
+        }
+    }
+
+    let mut env = VectorizedGymWrapper::new(vec![
+        MaskedTwoLegalGym {
+            device: device.clone().without_autodiff(),
+            steps: 0,
+        },
+        MaskedTwoLegalGym {
+            device: device.clone().without_autodiff(),
+            steps: 0,
+        },
+    ])
+    .unwrap();
+
+    // Unequal initial legal logits and critic values ensure non-zero legal policy gradients.
+    let policy = ProbabilisticPolicyModel::new(
+        crate::models::MaskedLogits::new(LinearModel {
+            weight: Param::from_tensor(Tensor::from_data([[0.25f32, 0.5, -0.5]], &device)),
+        }),
+        CategoricalDistribution,
+    );
+    let critic = ActionValueCritic::builder()
+        .online_network(DiscreteVectorHeadCritic::new(
+            crate::models::MaskedLogits::new(LinearModel {
+                weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.2, 1.5]], &device)),
+            }),
+        ))
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+
+    #[derive(Default)]
+    struct FiniteCheckLogger {
+        updates: usize,
+        actor_losses: Vec<f64>,
+        critic_losses: Vec<f64>,
+        bellman_targets: Vec<f64>,
+    }
+
+    impl SACLogger for FiniteCheckLogger {
+        fn log_collection(&mut self, _entry: &SACCollectionLogEntry<()>) {}
+
+        fn log_update(&mut self, entry: &SACLogEntry) {
+            self.updates += 1;
+            self.actor_losses.push(
+                entry
+                    .actor_loss
+                    .clone()
+                    .cast(DType::F64)
+                    .into_scalar::<f64>(),
+            );
+            for loss in &entry.critic_losses {
+                self.critic_losses
+                    .push(loss.clone().cast(DType::F64).into_scalar::<f64>());
+            }
+            self.bellman_targets.extend(
+                entry
+                    .bellman_targets
+                    .clone()
+                    .cast(DType::F64)
+                    .into_data()
+                    .try_to_vec::<f64>()
+                    .unwrap(),
+            );
+        }
+    }
+
+    let mut logger = FiniteCheckLogger::default();
+    let mut agent = SACAgent::builder()
+        .policy(policy)
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.1)
+        .critics(vec![critic])
+        .entropy_configuration(SACEntropyConfiguration::fixed(2.0).unwrap())
+        .action_space(env.action_space())
+        .observation_space(env.observation_space())
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(4)
+        .training_horizon(8)
+        .logger(&mut logger)
+        .build()
+        .unwrap();
+
+    agent.learn(&mut env, 8).unwrap();
+    assert!(agent.optimization_steps > 0);
+
+    // Evaluate policy with an all-true mask on input `[1.0]` to read updated weights directly.
+    let probe = crate::observation_batch::LegalActionMaskedObservation::new(
+        Tensor::<2>::ones([1, 1], &device),
+        Tensor::<2, Bool>::from_data([[true, true, true]], &device),
+    );
+    let updated_weights = agent
+        .policy
+        .module()
+        .forward(probe)
+        .unwrap()
+        .cast(DType::F64)
+        .into_data()
+        .try_to_vec::<f64>()
+        .unwrap();
+
+    assert!(logger.updates > 0);
+    assert!(
+        logger.actor_losses.iter().all(|v| v.is_finite()),
+        "actor losses must be finite, got {:?}",
+        logger.actor_losses
+    );
+    assert!(
+        logger.critic_losses.iter().all(|v| v.is_finite()),
+        "critic losses must be finite, got {:?}",
+        logger.critic_losses
+    );
+    assert!(
+        logger.bellman_targets.iter().all(|v| v.is_finite()),
+        "bellman targets must be finite, got {:?}",
+        logger.bellman_targets
+    );
+    assert!(
+        updated_weights.iter().all(|w| w.is_finite()),
+        "policy weights must be finite, got {updated_weights:?}"
+    );
+    assert!(
+        (updated_weights[0] - 0.25).abs() < 1e-6,
+        "illegal action weight must receive zero gradient, got {updated_weights:?}"
+    );
+    assert!(
+        (updated_weights[1] - 0.5).abs() > 1e-6 && (updated_weights[2] + 0.5).abs() > 1e-6,
+        "legal action weights must receive gradients, got {updated_weights:?}"
+    );
+}
+
+#[test]
+fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    device.seed(23);
+
+    let obs_space = crate::spaces::LegalActionMaskedObservationSpace::new(
+        BoxSpace::new_unbounded([1, 1], &device),
+        3,
+    );
+    let make_agent = |target_entropy: Option<f64>| {
+        let policy = ProbabilisticPolicyModel::new(
+            crate::models::MaskedLogits::new(LinearModel {
+                weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.0, 0.0]], &device)),
+            }),
+            CategoricalDistribution,
+        );
+        let critic = ActionValueCritic::builder()
+            .online_network(DiscreteVectorHeadCritic::new(
+                crate::models::MaskedLogits::new(linear_model(1, 3, 0.1, &device)),
+            ))
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(0.05)
+            .build()
+            .unwrap();
+        let entropy_config = match target_entropy {
+            Some(target) => SACEntropyConfiguration::automatic_with_target_schedule(
+                Param::from_tensor(Tensor::zeros([1], &device)),
+                SgdConfig::new().init(),
+                0.5,
+                target,
+            )
+            .unwrap(),
+            None => SACEntropyConfiguration::automatic(
+                Param::from_tensor(Tensor::zeros([1], &device)),
+                SgdConfig::new().init(),
+                0.5,
+            )
+            .unwrap(),
+        };
+        SACAgent::<_, _, _, Infallible>::builder()
+            .policy(policy)
+            .actor_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(0.05)
+            .critics(vec![critic])
+            .entropy_configuration(entropy_config)
+            .action_space(Discrete::new(3).unwrap())
+            .observation_space(obs_space.clone())
+            .replay_capacity(16)
+            .batch_size(2)
+            .training_start(2)
+            .training_horizon(8)
+            .build()
+            .unwrap()
+    };
+
+    // Case 1: every row has exactly one legal action -> default target entropy is 0, so alpha stays at 1.0.
+    let mut single_legal_agent = make_agent(None);
+    let single_obs = crate::observation_batch::LegalActionMaskedObservation::new(
+        Tensor::<2>::ones([2, 1], &device),
+        Tensor::<2, Bool>::from_data([[false, true, false], [false, true, false]], &device),
+    );
+    let zero_logs = Tensor::<3>::zeros([2, 3, 1], &device);
+    let single_weights = Tensor::<3>::from_data([[[0.0f32], [1.0], [0.0]]; 2], &device);
+    let progress = ScheduleProgress::new(Some(1)).unwrap();
+    let update = single_legal_agent
+        .optimize_temperature(&single_obs, &zero_logs, &single_weights, &progress)
+        .unwrap();
+    assert!(
+        update.target_entropy.unwrap().abs() < 1e-6,
+        "expected target entropy 0.0 for single legal action, got {:?}",
+        update.target_entropy
+    );
+    let alpha_after = single_legal_agent
+        .entropy_configuration
+        .alpha_tensor(&zero_logs)
+        .cast(DType::F64)
+        .into_scalar::<f64>();
+    assert!(
+        (alpha_after - 1.0).abs() < 1e-6,
+        "alpha should not rise when every state has 1 legal action, got {alpha_after}"
+    );
+
+    // Case 2: batch with different legal-action counts (1 legal vs 3 legal) averages per-row targets.
+    let mut mixed_agent = make_agent(None);
+    let mixed_obs = crate::observation_batch::LegalActionMaskedObservation::new(
+        Tensor::<2>::ones([2, 1], &device),
+        Tensor::<2, Bool>::from_data([[false, true, false], [true, true, true]], &device),
+    );
+    let mixed_update = mixed_agent
+        .optimize_temperature(&mixed_obs, &zero_logs, &single_weights, &progress)
+        .unwrap();
+    let expected_mixed = 0.5 * (0.98 * 1.0_f64.ln() + 0.98 * 3.0_f64.ln());
+    assert!(
+        (mixed_update.target_entropy.unwrap() - expected_mixed).abs() < 1e-6,
+        "expected mixed target entropy {expected_mixed}, got {:?}",
+        mixed_update.target_entropy
+    );
+
+    // Case 3: explicit target entropy schedule still takes precedence over the masked default.
+    let mut explicit_agent = make_agent(Some(0.42));
+    let explicit_update = explicit_agent
+        .optimize_temperature(&mixed_obs, &zero_logs, &single_weights, &progress)
+        .unwrap();
+    assert!((explicit_update.target_entropy.unwrap() - 0.42).abs() < 1e-6);
+}
