@@ -2,10 +2,10 @@
 
 use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
-use burn::tensor::{Int, kind::Basic};
+use burn::tensor::kind::Basic;
 
 use crate::{
-    gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+    gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
     spaces::{ActionSpace, ObservationSpace},
 };
 
@@ -108,20 +108,10 @@ where
     }
 }
 
-impl<G, I> LegalActionsGym<I> for TimeLimitGym<G>
-where
-    G: LegalActionsGym<I>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym.legal_actions()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{
-        gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+        gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
         spaces::{BoxSpace, Discrete},
     };
     use burn::tensor::{DType, Device, Int, Tensor};
@@ -269,14 +259,5 @@ mod tests {
 
         assert!(wrapper.step(state_action()).unwrap().truncated);
         assert_eq!(wrapper.save_state().unwrap().1, usize::MAX);
-    }
-
-    #[test]
-    fn forwards_legal_actions_from_inner_gym() {
-        let mut wrapper = TimeLimitGym::new(StateTestGym::new(13), 4).unwrap();
-
-        assert_eq!(wrapper.legal_actions().unwrap(), vec![0, 1]);
-        wrapper.step(state_action()).unwrap();
-        assert_eq!(wrapper.legal_actions().unwrap(), vec![1]);
     }
 }

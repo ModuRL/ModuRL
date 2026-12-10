@@ -49,9 +49,9 @@ pub use crate::distributions::{
     TanhTransform, TransformedDistribution, TransformedDistributionError,
 };
 pub use crate::gym::{
-    Gym, LegalActionsGym, LegalActionsMultiGym, MultiGym, MultiGymStepInfo, ObservationItem,
-    PerfectStateGym, PerfectStateMultiGym, ResetInfo, StackedMultiGym, StackedMultiGymError,
-    StepInfo, VectorizedGymError, VectorizedGymWrapper,
+    Gym, MultiGym, MultiGymStepInfo, ObservationItem, PerfectStateGym, PerfectStateMultiGym,
+    ResetInfo, StackedMultiGym, StackedMultiGymError, StepInfo, VectorizedGymError,
+    VectorizedGymWrapper,
 };
 #[cfg(feature = "multithreading")]
 pub use crate::gym::{MultithreadedStackedMultiGym, MultithreadedVectorizedGymWrapper};
@@ -78,11 +78,10 @@ pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{
     ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
     EpisodeStatisticsInfo, FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError,
-    InputMapMultiGymWrapper, LegalActionMaskGym, LegalActionMaskGymError, MaxAndSkipGym,
-    MaxAndSkipGymConfigurationError, MaxAndSkipGymError, NormalizeObservationGym,
-    NormalizeObservationGymConfigurationError, NormalizeObservationGymError,
-    NormalizeObservationGymState, NormalizeRewardGym, NormalizeRewardGymConfigurationError,
-    NormalizeRewardGymState, OutputMapMultiGymWrapper, RawRewardInfo, RecordEpisodeStatisticsGym,
-    RecordRawRewardGym, RunningMeanStd, RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym,
-    TimeLimitGymConfigurationError,
+    InputMapMultiGymWrapper, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
+    NormalizeObservationGym, NormalizeObservationGymConfigurationError,
+    NormalizeObservationGymError, NormalizeObservationGymState, NormalizeRewardGym,
+    NormalizeRewardGymConfigurationError, NormalizeRewardGymState, OutputMapMultiGymWrapper,
+    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RunningMeanStd,
+    RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
 };
