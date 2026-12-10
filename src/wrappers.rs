@@ -4,11 +4,11 @@
 
 use crate::observation_batch::{ObservationBatch, ObservationBatchError};
 use crate::tensor_rank::TensorBatchTypes;
-use burn::tensor::{Device, Int, Tensor, kind::Basic};
+use burn::tensor::{Device, Tensor, kind::Basic};
 use std::convert::Infallible;
 
 use crate::{
-    gym::{LegalActionsMultiGym, MultiGym, MultiGymStepInfo, PerfectStateMultiGym},
+    gym::{MultiGym, MultiGymStepInfo, PerfectStateMultiGym},
     spaces::{ActionSpace, ObservationSpace},
 };
 
@@ -113,20 +113,6 @@ where
     fn set_state(&mut self, slot: usize, state: &Self::State) -> Result<(), Self::Error> {
         self.gym
             .set_state(slot, state)
-            .map_err(TensorMapMultiGymError::Gym)
-    }
-}
-
-impl<G, F, I, E> LegalActionsMultiGym<I> for InputMapMultiGymWrapper<G, F>
-where
-    G: LegalActionsMultiGym<I>,
-    F: FnMut(
-        <G::ActionSpace as TensorBatchTypes>::Batch,
-    ) -> Result<<G::ActionSpace as TensorBatchTypes>::Batch, E>,
-{
-    fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions(slot)
             .map_err(TensorMapMultiGymError::Gym)
     }
 }
@@ -247,25 +233,6 @@ where
     fn set_state(&mut self, slot: usize, state: &Self::State) -> Result<(), Self::Error> {
         self.gym
             .set_state(slot, state)
-            .map_err(TensorMapMultiGymError::Gym)
-    }
-}
-
-impl<G, FReset, FStep, I, E> LegalActionsMultiGym<I> for OutputMapMultiGymWrapper<G, FReset, FStep>
-where
-    G: LegalActionsMultiGym<I>,
-    FReset: FnMut(
-        <G::ObservationSpace as ObservationSpace>::Batch,
-    ) -> Result<<G::ObservationSpace as ObservationSpace>::Batch, E>,
-    FStep:
-        FnMut(
-            MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>,
-        )
-            -> Result<MultiGymStepInfo<I, <G::ObservationSpace as ObservationSpace>::Batch>, E>,
-{
-    fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions(slot)
             .map_err(TensorMapMultiGymError::Gym)
     }
 }
@@ -400,18 +367,6 @@ where
     }
 }
 
-impl<G, I> LegalActionsMultiGym<I> for DeviceMultiGymWrapper<G>
-where
-    G: LegalActionsMultiGym<I>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self, slot: usize) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions(slot)
-            .map_err(TensorMapMultiGymError::Gym)
-    }
-}
-
 pub mod info;
 pub mod normalize;
 pub mod observation;
@@ -432,8 +387,8 @@ pub use normalize::{
     RunningMeanStdError,
 };
 pub use observation::{
-    FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError, LegalActionMaskGym,
-    LegalActionMaskGymError, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
+    FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError, MaxAndSkipGym,
+    MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
 };
 pub use reward::{ClipRewardGym, ClipRewardGymError};
 pub use time_limit::{TimeLimitGym, TimeLimitGymConfigurationError};

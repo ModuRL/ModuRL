@@ -1106,6 +1106,9 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
     }
 
     type MixedSpace = (IntSpace<4>, IntSpace<2>, BoxSpace<2>);
+    type MaskedMixedItem =
+        crate::observation_batch::LegalActionMaskedObservation<MixedItem, Tensor<1, Bool>>;
+    type MaskedMixedSpace = crate::spaces::LegalActionMaskedObservationSpace<MixedSpace>;
 
     struct MixedDiscreteGym {
         device: Device,
@@ -1113,12 +1116,15 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
     }
 
     impl MixedDiscreteGym {
-        fn obs(&self) -> MixedItem {
+        fn obs(&self) -> MaskedMixedItem {
             let value = (self.step_count as i32) + 1;
-            (
-                Tensor::full([1, 2, 2], value, (&self.device, DType::U8)),
-                Tensor::from_data([3i64], (&self.device, DType::I64)),
-                Tensor::from_data([0.5f32, -0.25], (&self.device, DType::F32)),
+            crate::observation_batch::LegalActionMaskedObservation::new(
+                (
+                    Tensor::full([1, 2, 2], value, (&self.device, DType::U8)),
+                    Tensor::from_data([3i64], (&self.device, DType::I64)),
+                    Tensor::from_data([0.5f32, -0.25], (&self.device, DType::F32)),
+                ),
+                Tensor::from_data([false, true, false], &self.device),
             )
         }
     }
@@ -1126,10 +1132,13 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
     impl Gym for MixedDiscreteGym {
         type Error = Infallible;
         type ActionSpace = Discrete;
-        type ObservationSpace = MixedSpace;
+        type ObservationSpace = MaskedMixedSpace;
 
-        /// Accepts discrete action `[1]` and returns a mixed-dtype tuple observation.
-        fn step(&mut self, action: Tensor<1, Int>) -> Result<StepInfo<(), MixedItem>, Self::Error> {
+        /// Accepts discrete action `[1]` and returns a masked mixed-dtype tuple observation.
+        fn step(
+            &mut self,
+            action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), MaskedMixedItem>, Self::Error> {
             let chosen = action
                 .into_data()
                 .convert::<i64>()
@@ -1147,7 +1156,7 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
             })
         }
 
-        fn reset(&mut self) -> Result<ResetInfo<(), MixedItem>, Self::Error> {
+        fn reset(&mut self) -> Result<ResetInfo<(), MaskedMixedItem>, Self::Error> {
             self.step_count = 0;
             Ok(ResetInfo {
                 observation: self.obs(),
@@ -1159,20 +1168,17 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
             Discrete::new(3).unwrap()
         }
 
-        fn observation_space(&self) -> MixedSpace {
-            (
-                IntSpace {
-                    shape: vec![1, 2, 2],
-                },
-                IntSpace { shape: vec![1] },
-                BoxSpace::new_unbounded([1, 2], &self.device),
+        fn observation_space(&self) -> MaskedMixedSpace {
+            crate::spaces::LegalActionMaskedObservationSpace::new(
+                (
+                    IntSpace {
+                        shape: vec![1, 2, 2],
+                    },
+                    IntSpace { shape: vec![1] },
+                    BoxSpace::new_unbounded([1, 2], &self.device),
+                ),
+                3,
             )
-        }
-    }
-
-    impl crate::gym::LegalActionsGym for MixedDiscreteGym {
-        fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-            Ok(vec![1])
         }
     }
 
@@ -1204,14 +1210,14 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
     }
 
     let mut env = VectorizedGymWrapper::new(vec![
-        crate::wrappers::LegalActionMaskGym::new(MixedDiscreteGym {
+        MixedDiscreteGym {
             device: device.clone(),
             step_count: 0,
-        }),
-        crate::wrappers::LegalActionMaskGym::new(MixedDiscreteGym {
+        },
+        MixedDiscreteGym {
             device: device.clone(),
             step_count: 0,
-        }),
+        },
     ])
     .unwrap();
 

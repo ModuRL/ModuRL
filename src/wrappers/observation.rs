@@ -1,189 +1,14 @@
 //! Wrappers that transform observations.
 
-use crate::gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo};
-use crate::observation_batch::{
-    LegalActionMaskedObservation, ObservationBatch, ObservationBatchError,
-};
-use crate::spaces::{ActionSpace, BoxSpace, LegalActionMaskedObservationSpace, ObservationSpace};
+use crate::gym::{Gym, PerfectStateGym, ResetInfo, StepInfo};
+use crate::observation_batch::ObservationBatch;
+use crate::spaces::{ActionSpace, BoxSpace, ObservationSpace};
 use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 use burn::tensor::{
-    Bool, Device, Int, Tensor, TensorData,
+    Tensor,
     kind::{Basic, Ordered},
 };
 use std::collections::VecDeque;
-
-#[derive(Debug, thiserror::Error)]
-pub enum LegalActionMaskGymError<E> {
-    #[error("wrapped gym error: {0}")]
-    GymError(#[source] E),
-    #[error("legal action {action} is outside 0..{action_count}")]
-    InvalidLegalAction { action: usize, action_count: usize },
-    #[error("observation batch operation failed: {0}")]
-    ObservationBatch(#[from] ObservationBatchError),
-}
-
-/// Pairs each gym observation with a `[action_count]` Bool legal-action mask.
-pub struct LegalActionMaskGym<G> {
-    gym: G,
-    device: Option<Device>,
-}
-
-impl<G> LegalActionMaskGym<G> {
-    /// Wraps any [`LegalActionsGym`] so each observation is paired with its discrete legal-action mask.
-    pub fn new(gym: G) -> Self {
-        Self { gym, device: None }
-    }
-
-    fn wrap_observation<B: ObservationBatch, E>(
-        &mut self,
-        observation: B::Item,
-        legal_actions: Vec<usize>,
-        action_count: usize,
-    ) -> Result<LegalActionMaskedObservation<B::Item, Tensor<1, Bool>>, LegalActionMaskGymError<E>>
-    {
-        let mut mask = vec![false; action_count];
-        for action in legal_actions {
-            if action >= action_count {
-                return Err(LegalActionMaskGymError::InvalidLegalAction {
-                    action,
-                    action_count,
-                });
-            }
-            mask[action] = true;
-        }
-        let (observation, device) = match &self.device {
-            Some(device) => (observation, device.clone()),
-            None => {
-                let batch = B::stack(vec![observation])?;
-                let device = batch.device();
-                let observation = batch.row(0)?;
-                self.device = Some(device.clone());
-                (observation, device)
-            }
-        };
-        let mask = Tensor::<1, Bool>::from_data(TensorData::new(mask, [action_count]), &device);
-        Ok(LegalActionMaskedObservation::new(observation, mask))
-    }
-}
-
-impl<G, I> Gym<I, 2> for LegalActionMaskGym<G>
-where
-    G: LegalActionsGym<I>,
-{
-    type Error = LegalActionMaskGymError<G::Error>;
-    type ActionSpace = G::ActionSpace;
-    type ObservationSpace = LegalActionMaskedObservationSpace<G::ObservationSpace>;
-
-    fn reset(
-        &mut self,
-    ) -> Result<
-        ResetInfo<
-            I,
-            LegalActionMaskedObservation<
-                <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
-                Tensor<1, Bool>,
-            >,
-        >,
-        Self::Error,
-    > {
-        let reset = self
-            .gym
-            .reset()
-            .map_err(LegalActionMaskGymError::GymError)?;
-        let legal_actions = self
-            .gym
-            .legal_actions()
-            .map_err(LegalActionMaskGymError::GymError)?;
-        let action_count = self.gym.action_space().get_possible_values();
-        Ok(ResetInfo {
-            observation: self
-                .wrap_observation::<<G::ObservationSpace as ObservationSpace>::Batch, G::Error>(
-                    reset.observation,
-                    legal_actions,
-                    action_count,
-                )?,
-            info: reset.info,
-        })
-    }
-
-    /// Steps the inner gym with an action shaped `[1]` and pairs the post-step observation with its legal-action mask.
-    fn step(
-        &mut self,
-        action: Tensor<1, Int>,
-    ) -> Result<
-        StepInfo<
-            I,
-            LegalActionMaskedObservation<
-                <<G::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
-                Tensor<1, Bool>,
-            >,
-        >,
-        Self::Error,
-    > {
-        let step = self
-            .gym
-            .step(action)
-            .map_err(LegalActionMaskGymError::GymError)?;
-        let legal_actions = self
-            .gym
-            .legal_actions()
-            .map_err(LegalActionMaskGymError::GymError)?;
-        let action_count = self.gym.action_space().get_possible_values();
-        Ok(StepInfo {
-            observation: self
-                .wrap_observation::<<G::ObservationSpace as ObservationSpace>::Batch, G::Error>(
-                    step.observation,
-                    legal_actions,
-                    action_count,
-                )?,
-            reward: step.reward,
-            terminated: step.terminated,
-            truncated: step.truncated,
-            info: step.info,
-        })
-    }
-
-    fn action_space(&self) -> Self::ActionSpace {
-        self.gym.action_space()
-    }
-
-    fn observation_space(&self) -> Self::ObservationSpace {
-        LegalActionMaskedObservationSpace::new(
-            self.gym.observation_space(),
-            self.gym.action_space().get_possible_values(),
-        )
-    }
-}
-
-impl<G, I> LegalActionsGym<I> for LegalActionMaskGym<G>
-where
-    G: LegalActionsGym<I>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
-            .map_err(LegalActionMaskGymError::GymError)
-    }
-}
-
-impl<G, I> PerfectStateGym<I, 2> for LegalActionMaskGym<G>
-where
-    G: LegalActionsGym<I> + PerfectStateGym<I, 2>,
-{
-    type State = G::State;
-
-    fn save_state(&self) -> Result<Self::State, Self::Error> {
-        self.gym
-            .save_state()
-            .map_err(LegalActionMaskGymError::GymError)
-    }
-
-    fn set_state(&mut self, state: &Self::State) -> Result<(), Self::Error> {
-        self.gym
-            .set_state(state)
-            .map_err(LegalActionMaskGymError::GymError)
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FrameStackGymError<E> {
@@ -360,26 +185,6 @@ where
     }
 }
 
-impl<G, I, const O: usize, const F: usize, const BF: usize, S, K: Basic> LegalActionsGym<I>
-    for FrameStackGym<G, BF, S>
-where
-    G: LegalActionsGym<I>,
-    G::ObservationSpace: ObservationSpace<Batch = Tensor<F, K>>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-    S: ObservationSpace<Batch = Tensor<BF, K>> + Clone,
-    Tensor<BF, K>: ObservationBatch<Item = Tensor<F, K>> + PrevRank<Prev = Tensor<F, K>>,
-    Tensor<F, K>: ObservationBatch<Item = Tensor<O, K>>
-        + PrevRank<Prev = Tensor<O, K>>
-        + NextRank<Next = Tensor<BF, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<F, K>>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
-            .map_err(FrameStackGymError::GymError)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum MaxAndSkipGymError<E> {
     #[error("wrapped gym error: {0}")]
@@ -488,27 +293,12 @@ where
     }
 }
 
-impl<G, I, const O: usize, const BO: usize, K: Basic + Ordered> LegalActionsGym<I>
-    for MaxAndSkipGym<G>
-where
-    G: LegalActionsGym<I>,
-    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
-            .map_err(MaxAndSkipGymError::GymError)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{
-        gym::{Gym, LegalActionsGym, ResetInfo, StepInfo},
+        gym::Gym,
         observation_batch::ObservationBatch,
-        spaces::{BoxSpace, Discrete, ObservationSpace, Shape},
+        spaces::{BoxSpace, ObservationSpace, Shape},
         wrappers::{
             state_test_support::{StateTestGym, action as state_action, assert_state_round_trip},
             test_support::{TestGym, action, scalar},
@@ -518,90 +308,9 @@ mod tests {
     use std::marker::PhantomData;
 
     use super::{
-        FrameStackGym, FrameStackGymConfigurationError, LegalActionMaskGym,
-        LegalActionMaskGymError, MaxAndSkipGym, MaxAndSkipGymConfigurationError,
+        FrameStackGym, FrameStackGymConfigurationError, MaxAndSkipGym,
+        MaxAndSkipGymConfigurationError,
     };
-
-    struct InvalidLegalActionsGym(StateTestGym);
-
-    impl Gym for InvalidLegalActionsGym {
-        type Error = std::convert::Infallible;
-        type ActionSpace = Discrete;
-        type ObservationSpace = BoxSpace<2>;
-
-        /// Accepts an action with shape `[1]` and returns the inner observation.
-        fn step(&mut self, action: Tensor<1, Int>) -> Result<StepInfo, Self::Error> {
-            self.0.step(action)
-        }
-
-        fn reset(&mut self) -> Result<ResetInfo, Self::Error> {
-            self.0.reset()
-        }
-
-        fn action_space(&self) -> Self::ActionSpace {
-            self.0.action_space()
-        }
-
-        fn observation_space(&self) -> Self::ObservationSpace {
-            self.0.observation_space()
-        }
-    }
-
-    impl LegalActionsGym for InvalidLegalActionsGym {
-        fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-            Ok(vec![2])
-        }
-    }
-
-    #[test]
-    fn legal_action_mask_is_paired_on_reset_and_step() {
-        let device = Device::flex();
-        let mut wrapper = LegalActionMaskGym::new(StateTestGym::new(41));
-        let reset = wrapper.reset().unwrap();
-        assert_eq!(reset.observation.observation.dims(), [1]);
-        assert_eq!(reset.observation.legal_action_mask.dims(), [2]);
-        assert_eq!(
-            reset
-                .observation
-                .legal_action_mask
-                .clone()
-                .into_data()
-                .iter::<bool>()
-                .collect::<Vec<_>>(),
-            [true, true]
-        );
-        let step = wrapper.step(state_action()).unwrap();
-        assert_eq!(step.observation.observation.dims(), [1]);
-        assert_eq!(
-            step.observation
-                .legal_action_mask
-                .into_data()
-                .iter::<bool>()
-                .collect::<Vec<_>>(),
-            [false, true]
-        );
-
-        let space = wrapper.observation_space();
-        assert_eq!(
-            space.shape(),
-            Shape::Tuple(vec![Shape::Leaf(vec![1]), Shape::Leaf(vec![2])])
-        );
-        assert_eq!(space.action_count(), 2);
-        assert_eq!(reset.observation.observation.device(), device);
-        assert_eq!(reset.observation.legal_action_mask.device(), device);
-    }
-
-    #[test]
-    fn legal_action_mask_rejects_actions_outside_the_action_space() {
-        let mut wrapper = LegalActionMaskGym::new(InvalidLegalActionsGym(StateTestGym::new(43)));
-        assert!(matches!(
-            wrapper.reset(),
-            Err(LegalActionMaskGymError::InvalidLegalAction {
-                action: 2,
-                action_count: 2
-            })
-        ));
-    }
 
     #[derive(Clone)]
     struct TypedSpace<const D: usize, K> {

@@ -2,10 +2,10 @@
 
 use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
-use burn::tensor::{Int, kind::Basic};
+use burn::tensor::kind::Basic;
 
 use crate::{
-    gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+    gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
     spaces::{ActionSpace, ObservationSpace},
 };
 
@@ -95,18 +95,6 @@ where
     fn set_state(&mut self, state: &Self::State) -> Result<(), Self::Error> {
         self.gym
             .set_state(state)
-            .map_err(ClipRewardGymError::GymError)
-    }
-}
-
-impl<G, I> LegalActionsGym<I> for ClipRewardGym<G>
-where
-    G: LegalActionsGym<I>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
             .map_err(ClipRewardGymError::GymError)
     }
 }

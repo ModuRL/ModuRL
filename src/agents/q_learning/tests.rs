@@ -1341,13 +1341,17 @@ fn tuple_replay_reports_shape_tree_mismatch() {
 #[test]
 fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() {
     use crate::{
-        agents::Agent, gym::LegalActionsGym, models::MaskedLogits,
-        parameter_schedule::ConstantSchedule, spaces::BoxSpace, wrappers::LegalActionMaskGym,
+        agents::Agent,
+        models::MaskedLogits,
+        observation_batch::LegalActionMaskedObservation,
+        parameter_schedule::ConstantSchedule,
+        spaces::{BoxSpace, LegalActionMaskedObservationSpace},
     };
     use burn::nn::{Linear, LinearConfig};
 
     type MaskedTupleBatch = (Tensor<2, Int>, Tensor<2>);
-    type MaskedTupleItem = (Tensor<1, Int>, Tensor<1>);
+    type MaskedTupleItem =
+        LegalActionMaskedObservation<(Tensor<1, Int>, Tensor<1>), Tensor<1, Bool>>;
 
     struct TupleLegalGym {
         device: Device,
@@ -1362,25 +1366,36 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
                 vec![0, 2]
             }
         }
+
+        fn current_mask(&self) -> Tensor<1, Bool> {
+            let mut mask = [false; 3];
+            for action in self.current_legal() {
+                mask[action] = true;
+            }
+            Tensor::from_data(mask, &self.device)
+        }
     }
 
     impl Gym for TupleLegalGym {
         type Error = Infallible;
         type ActionSpace = Discrete;
-        type ObservationSpace = (Discrete, BoxSpace<2>);
+        type ObservationSpace = LegalActionMaskedObservationSpace<(Discrete, BoxSpace<2>)>;
 
         fn reset(&mut self) -> Result<ResetInfo<(), MaskedTupleItem>, Self::Error> {
             self.steps = 0;
             Ok(ResetInfo {
-                observation: (
-                    Tensor::from_data([0i64], (&self.device, DType::I64)),
-                    Tensor::from_data([1.0f32, -1.0], (&self.device, DType::F32)),
+                observation: LegalActionMaskedObservation::new(
+                    (
+                        Tensor::from_data([0i64], (&self.device, DType::I64)),
+                        Tensor::from_data([1.0f32, -1.0], (&self.device, DType::F32)),
+                    ),
+                    self.current_mask(),
                 ),
                 info: (),
             })
         }
 
-        /// Steps with a scalar Int action `[1]` and returns a tuple observation with item shapes `([1], [2])`.
+        /// Steps with a scalar Int action `[1]` and returns a masked tuple observation with item shapes `(([1], [2]), [3])`.
         fn step(
             &mut self,
             action: Tensor<1, Int>,
@@ -1393,9 +1408,12 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
             );
             self.steps += 1;
             Ok(StepInfo {
-                observation: (
-                    Tensor::from_data([(self.steps % 3) as i64], (&self.device, DType::I64)),
-                    Tensor::from_data([self.steps as f32, 0.5], (&self.device, DType::F32)),
+                observation: LegalActionMaskedObservation::new(
+                    (
+                        Tensor::from_data([(self.steps % 3) as i64], (&self.device, DType::I64)),
+                        Tensor::from_data([self.steps as f32, 0.5], (&self.device, DType::F32)),
+                    ),
+                    self.current_mask(),
                 ),
                 reward: 1.0,
                 terminated: self.steps >= 3,
@@ -1409,16 +1427,13 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
         }
 
         fn observation_space(&self) -> Self::ObservationSpace {
-            (
-                Discrete::new(3).unwrap(),
-                BoxSpace::new_unbounded([1, 2], &self.device),
+            LegalActionMaskedObservationSpace::new(
+                (
+                    Discrete::new(3).unwrap(),
+                    BoxSpace::new_unbounded([1, 2], &self.device),
+                ),
+                3,
             )
-        }
-    }
-
-    impl LegalActionsGym for TupleLegalGym {
-        fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-            Ok(self.current_legal())
         }
     }
 
@@ -1444,14 +1459,14 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
     let env_device = device.clone().without_autodiff();
     let make_env = || {
         VectorizedGymWrapper::new(vec![
-            LegalActionMaskGym::new(TupleLegalGym {
+            TupleLegalGym {
                 device: env_device.clone(),
                 steps: 0,
-            }),
-            LegalActionMaskGym::new(TupleLegalGym {
+            },
+            TupleLegalGym {
                 device: env_device.clone(),
                 steps: 0,
-            }),
+            },
         ])
         .unwrap()
     };

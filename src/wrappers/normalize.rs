@@ -4,11 +4,11 @@ use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use burn::{
     module::{Module, Param},
-    tensor::{DType, Device, Int, Tensor, TensorData, TensorReadError, kind::Basic},
+    tensor::{DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
 };
 
 use crate::{
-    gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+    gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
     spaces::{ActionSpace, ObservationSpace, Shape},
 };
 
@@ -486,21 +486,6 @@ where
     }
 }
 
-impl<G, I, const O: usize, const BO: usize, K: Basic> LegalActionsGym<I>
-    for NormalizeObservationGym<G>
-where
-    G: LegalActionsGym<I>,
-    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
-            .map_err(NormalizeObservationGymError::GymError)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NormalizeRewardGymConfigurationError {
     #[error("gamma must be finite and in 0..=1")]
@@ -699,16 +684,6 @@ where
         self.discounted_reward = state.discounted_reward;
         self.update_statistics = state.update_statistics;
         Ok(())
-    }
-}
-
-impl<G, I> LegalActionsGym<I> for NormalizeRewardGym<G>
-where
-    G: LegalActionsGym<I>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym.legal_actions()
     }
 }
 
