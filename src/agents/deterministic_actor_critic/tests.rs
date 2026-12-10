@@ -368,7 +368,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         let actor_before = agent.online_actor.weight.val().into_data();
         let critic_before = numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap(),
         );
         let progress = ScheduleProgress::new(None).unwrap();
@@ -379,7 +379,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         assert_eq!(agent.online_actor.weight.val().into_data(), actor_before);
         let before = numbers(
             agent.critics[0]
-                .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                 .unwrap(),
         );
         let actor_update = agent
@@ -390,7 +390,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
         assert_eq!(
             numbers(
                 agent.critics[0]
-                    .online_replay_values::<2, 2, 3>(&batch.observations, &batch.actions)
+                    .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
                     .unwrap()
             ),
             before
@@ -612,8 +612,7 @@ struct BooleanCritic {
     weight: Param<Tensor<2>>,
 }
 
-impl ActionValueCriticNetwork<3, 2, 3> for BooleanCritic {
-    type ObservationKind = Bool;
+impl ActionValueCriticNetwork<Tensor<3, Bool>, 2, 3> for BooleanCritic {
     type ActionKind = Float;
     type Error = Infallible;
 
@@ -900,4 +899,722 @@ fn builder_and_actions_reject_invalid_contracts() {
             ..
         })
     ));
+}
+
+#[test]
+fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
+    use super::{ddpg::DDPGAgent, td3::TD3Agent};
+    use crate::agents::Agent;
+    use crate::gym::{Gym, ResetInfo, StepInfo, VectorizedGymWrapper};
+    use burn::tensor::Int;
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    type MixedObs = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
+    type MixedItem = (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>);
+
+    struct IntSpace<const R: usize> {
+        shape: Vec<usize>,
+    }
+
+    impl<const R: usize> ObservationSpace for IntSpace<R>
+    where
+        Tensor<R, Int>: ObservationBatch,
+    {
+        type Batch = Tensor<R, Int>;
+
+        fn contains(&self, values: &Self::Batch) -> bool {
+            values.dims()[1..] == self.shape[..]
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::Leaf(self.shape.clone())
+        }
+    }
+
+    type MixedSpace = (IntSpace<4>, IntSpace<2>, BoxSpace<2>);
+
+    struct MixedContinuousGym {
+        device: Device,
+        step_count: usize,
+    }
+
+    impl MixedContinuousGym {
+        fn obs(&self) -> MixedItem {
+            let value = (self.step_count as i32) + 1;
+            (
+                Tensor::full([1, 2, 2], value, (&self.device, DType::U8)),
+                Tensor::from_data([2i64], (&self.device, DType::I64)),
+                Tensor::from_data([0.5f32, -0.25], (&self.device, DType::F32)),
+            )
+        }
+    }
+
+    impl Gym for MixedContinuousGym {
+        type Error = Infallible;
+        type ActionSpace = BoxSpace<2>;
+        type ObservationSpace = MixedSpace;
+
+        /// Accepts continuous action `[1]` and returns a mixed-dtype tuple observation.
+        fn step(&mut self, _action: Tensor<1>) -> Result<StepInfo<(), MixedItem>, Self::Error> {
+            self.step_count += 1;
+            Ok(StepInfo {
+                observation: self.obs(),
+                reward: 1.0,
+                terminated: self.step_count.is_multiple_of(3),
+                truncated: false,
+                info: (),
+            })
+        }
+
+        fn reset(&mut self) -> Result<ResetInfo<(), MixedItem>, Self::Error> {
+            self.step_count = 0;
+            Ok(ResetInfo {
+                observation: self.obs(),
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> BoxSpace<2> {
+            BoxSpace::new_with_universal_bounds([1, 1], -1.0, 1.0, &self.device)
+        }
+
+        fn observation_space(&self) -> MixedSpace {
+            (
+                IntSpace {
+                    shape: vec![1, 2, 2],
+                },
+                IntSpace { shape: vec![1] },
+                BoxSpace::new_unbounded([1, 2], &self.device),
+            )
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct MixedTupleActor {
+        weight: Param<Tensor<2>>,
+    }
+
+    impl Forward<MixedObs> for MixedTupleActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+
+        fn forward(&self, input: MixedObs) -> Result<Tensor<2>, Self::Error> {
+            let (image, lives, velocity) = input;
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch = velocity.dims()[0];
+            let features = Tensor::cat(
+                vec![
+                    image.float().reshape([batch, 4]),
+                    lives.float().reshape([batch, 1]),
+                    velocity,
+                ],
+                1,
+            );
+            Ok(features.matmul(self.weight.val()))
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct MixedTupleCritic {
+        weight: Param<Tensor<2>>,
+    }
+
+    impl ActionValueCriticNetwork<MixedObs, 2, 3> for MixedTupleCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+
+        /// Joins mixed-dtype tuple observations with Float actions `[batch_size, 1]`, returning Q values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let batch = velocity.dims()[0];
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                    actions.clone(),
+                ],
+                1,
+            );
+            Ok(features.matmul(self.weight.val()))
+        }
+
+        /// Broadcasts mixed-dtype tuple observations over Float candidates `[batch_size, candidates, 1]`, returning `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            let [batch, candidates, _] = actions.dims();
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                ],
+                1,
+            )
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, candidates);
+            Ok(Tensor::cat(vec![features, actions.clone()], 2)
+                .reshape([batch * candidates, 8])
+                .matmul(self.weight.val())
+                .reshape([batch, candidates, 1]))
+        }
+
+        /// Evaluates mixed-dtype tuple observations with Float candidates `[batch_size, candidates, 1]` without critic gradients.
+        fn actor_values(
+            &self,
+            observations: &MixedObs,
+            actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let (image, lives, velocity) = observations;
+            let [batch, candidates, _] = actions.dims();
+            let features = Tensor::cat(
+                vec![
+                    image.clone().float().reshape([batch, 4]),
+                    lives.clone().float().reshape([batch, 1]),
+                    velocity.clone(),
+                ],
+                1,
+            )
+            .unsqueeze_dim::<3>(1)
+            .repeat_dim(1, candidates);
+            Ok(Tensor::cat(vec![features, actions.clone()], 2)
+                .reshape([batch * candidates, 8])
+                .matmul(self.weight.val().detach())
+                .reshape([batch, candidates, 1]))
+        }
+    }
+
+    let make_env = || {
+        VectorizedGymWrapper::new(vec![
+            MixedContinuousGym {
+                device: device.clone(),
+                step_count: 0,
+            },
+            MixedContinuousGym {
+                device: device.clone(),
+                step_count: 0,
+            },
+        ])
+        .unwrap()
+    };
+    let make_actor = || MixedTupleActor {
+        weight: Param::from_tensor(Tensor::full([7, 1], 0.1, &device)),
+    };
+    let make_critic = || {
+        ActionValueCritic::builder()
+            .online_network(MixedTupleCritic {
+                weight: Param::from_tensor(Tensor::full([8, 1], 0.2, &device)),
+            })
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(0.05)
+            .build()
+            .unwrap()
+    };
+
+    let mut ddpg_env = make_env();
+    let mut ddpg = DDPGAgent::builder()
+        .online_actor(make_actor())
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(make_critic())
+        .action_space(ddpg_env.action_space())
+        .observation_space(ddpg_env.observation_space())
+        .exploration_noise(0.0)
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(0)
+        .update_frequency(2)
+        .training_horizon(8)
+        .build()
+        .unwrap();
+    ddpg.learn(&mut ddpg_env, 8).unwrap();
+
+    let mut td3_env = make_env();
+    let mut td3 = TD3Agent::builder()
+        .online_actor(make_actor())
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critics(vec![make_critic(), make_critic()])
+        .action_space(td3_env.action_space())
+        .observation_space(td3_env.observation_space())
+        .exploration_noise(0.0)
+        .replay_capacity(16)
+        .batch_size(4)
+        .training_start(0)
+        .update_frequency(2)
+        .training_horizon(8)
+        .build()
+        .unwrap();
+    td3.learn(&mut td3_env, 8).unwrap();
+}
+
+#[test]
+fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let critic = ActionValueCritic::builder()
+        .online_network(ScalarStateActionCritic::new(linear_model(
+            &[0.5, 0.5],
+            &device,
+            DType::F32,
+        )))
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, BoxSpace<2>, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(linear_model(&[0.25], &device, DType::F32))
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(BoxSpace::new_unbounded([1, 1], &device))
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let bad_actions = Tensor::<2>::zeros([1, 1], (&device, DType::F32));
+    let bad_rewards = Tensor::<2>::ones([1, 1], (&device, DType::F32));
+    let bad_observations = Tensor::<2>::ones([1, 1], (&device, DType::F64));
+    let bad_next_f32 = Tensor::<2>::ones([1, 1], (&device, DType::F32));
+    let bad_step = MultiGymStepInfo {
+        observations: bad_next_f32,
+        rewards: bad_rewards,
+        terminated: vec![false],
+        truncated: vec![false],
+        infos: vec![()],
+        terminal_observations: vec![None],
+    };
+    assert!(
+        ddpg.learn_from_timesteps(&bad_observations, bad_actions, bad_step)
+            .is_err()
+    );
+
+    // Retry with a different environment count (2) and valid F32 observations to verify neither
+    // replay dtype nor environment_count was locked by the rejected first transition.
+    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let good_observations = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let next_f32 = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let good_step = MultiGymStepInfo {
+        observations: next_f32,
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&good_observations, actions, good_step)
+        .unwrap();
+
+    // Once replay is initialized with F32 observations, action selection must reject F64 inputs.
+    assert!(matches!(
+        ddpg.act(&bad_observations, &mut ()),
+        Err(DeterministicActorCriticError::DType {
+            field: "observations",
+            expected: DType::F32,
+            actual: DType::F64,
+        })
+    ));
+}
+
+#[test]
+fn act_checks_custom_observation_dtype_without_single_row_write_check() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+    use crate::observation_batch::{ObservationBatch, ObservationBatchError};
+    use std::ops::Range;
+
+    #[derive(Clone, Debug)]
+    struct EvenWriteBatch(Tensor<2>);
+
+    impl ObservationBatch for EvenWriteBatch {
+        type Item = Tensor<1>;
+
+        fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::stack(items).map(Self)
+        }
+        fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::cat(batches.into_iter().map(|b| b.0).collect())
+                .map(Self)
+        }
+        /// Selects rows indexed by rank-1 Int indices `[selection_size]`.
+        fn select(
+            self,
+            indices: Tensor<1, burn::tensor::Int>,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::select(self.0, indices).map(Self)
+        }
+        fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::slice_rows(&self.0, range).map(Self)
+        }
+        fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::row(&self.0, index)
+        }
+        fn replace_rows(
+            self,
+            replacements: Vec<(usize, Self::Item)>,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::replace_rows(self.0, replacements).map(Self)
+        }
+        fn zeros_like(
+            &self,
+            batch_size: usize,
+            device: &Device,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::zeros_like(&self.0, batch_size, device).map(Self)
+        }
+        fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+            self.0.validate_dtypes_match(&other.0)
+        }
+        fn validate_assign_rows(
+            &self,
+            range: &Range<usize>,
+            values: &Self,
+        ) -> Result<(), ObservationBatchError> {
+            if !range.len().is_multiple_of(2) {
+                return Err(ObservationBatchError::BatchSizeMismatch {
+                    expected: 2,
+                    actual: range.len(),
+                });
+            }
+            self.0.validate_assign_rows(range, &values.0)
+        }
+        fn assign_rows(
+            &mut self,
+            range: Range<usize>,
+            values: Self,
+        ) -> Result<(), ObservationBatchError> {
+            self.validate_assign_rows(&range, &values)?;
+            self.0.assign_rows(range, values.0)
+        }
+        fn batch_size(&self) -> usize {
+            self.0.batch_size()
+        }
+        fn item_shape(&self) -> Shape {
+            self.0.item_shape()
+        }
+        fn device(&self) -> Device {
+            self.0.device()
+        }
+        fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+            Tensor::<2>::item_is_on_device(item, device)
+        }
+        fn to_device(self, device: &Device) -> Self {
+            Self(self.0.to_device(device))
+        }
+        fn without_autodiff(self) -> Self {
+            Self(self.0.without_autodiff())
+        }
+    }
+
+    struct EvenWriteSpace;
+    impl ObservationSpace for EvenWriteSpace {
+        type Batch = EvenWriteBatch;
+        fn contains(&self, values: &EvenWriteBatch) -> bool {
+            values.0.dims()[1] == 1
+        }
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![1])
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct EvenActor {
+        inner: LinearModel,
+    }
+    impl Forward<EvenWriteBatch> for EvenActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+        fn forward(&self, input: EvenWriteBatch) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(input.0)
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct EvenCritic {
+        inner: LinearModel,
+    }
+    impl ActionValueCriticNetwork<EvenWriteBatch, 2, 3> for EvenCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+        /// Maps custom observations and Float actions `[batch_size, 1]` to Q-values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &EvenWriteBatch,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(Tensor::cat(
+                vec![observations.0.clone(), actions.clone()],
+                1,
+            ))
+        }
+        /// Maps custom observations and Float candidates `[batch_size, candidates, 1]` to Q-values `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &EvenWriteBatch,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let [batch, candidates, _] = candidate_actions.dims();
+            let actions = candidate_actions.clone().reshape([batch * candidates, 1]);
+            let obs = observations
+                .0
+                .clone()
+                .unsqueeze_dim::<3>(1)
+                .repeat_dim(1, candidates)
+                .reshape([batch * candidates, 1]);
+            Ok(self
+                .inner
+                .forward(Tensor::cat(vec![obs, actions], 1))?
+                .reshape([batch, candidates, 1]))
+        }
+        /// Maps custom observations and Float candidates `[batch_size, candidates, 1]` to actor Q-values `[batch_size, candidates, 1]`.
+        fn actor_values(
+            &self,
+            observations: &EvenWriteBatch,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            self.policy_values(observations, candidate_actions)
+        }
+    }
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let critic = ActionValueCritic::builder()
+        .online_network(EvenCritic {
+            inner: linear_model(&[0.5, 0.5], &device, DType::F32),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, EvenWriteSpace, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(EvenActor {
+            inner: linear_model(&[0.25], &device, DType::F32),
+        })
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(EvenWriteSpace)
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let obs_f32 = EvenWriteBatch(Tensor::<2>::ones([2, 1], (&device, DType::F32)));
+    let actions = Tensor::<2>::zeros([2, 1], (&device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&device, DType::F32));
+    let step = MultiGymStepInfo {
+        observations: obs_f32.clone(),
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&obs_f32, actions, step).unwrap();
+
+    // Even though `EvenWriteBatch::validate_assign_rows` rejects 1-row writes, `act` must accept
+    // matching F32 observations (and still reject mismatched F64 observations).
+    let single_f32 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F32)));
+    assert_eq!(ddpg.act(&single_f32, &mut ()).unwrap().dims(), [1, 1]);
+
+    let single_f64 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F64)));
+    assert!(matches!(
+        ddpg.act(&single_f64, &mut ()),
+        Err(DeterministicActorCriticError::DType {
+            field: "observations",
+            expected: DType::F32,
+            actual: DType::F64,
+        })
+    ));
+}
+
+#[test]
+fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
+    use super::ddpg::DDPGAgent;
+    use crate::agents::Agent;
+    use crate::gym::MultiGymStepInfo;
+    use crate::observation_batch::ObservationBatch;
+
+    #[derive(Module, Debug)]
+    struct BoolActor {
+        inner: LinearModel,
+    }
+    impl Forward<Tensor<2, Bool>> for BoolActor {
+        type Output = Tensor<2>;
+        type Error = Infallible;
+        /// Maps Bool observations `[batch_size, 1]` to Float actions `[batch_size, 1]`.
+        fn forward(&self, input: Tensor<2, Bool>) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(input.float())
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct BoolCritic {
+        inner: LinearModel,
+    }
+    impl ActionValueCriticNetwork<Tensor<2, Bool>, 2, 3> for BoolCritic {
+        type ActionKind = Float;
+        type Error = Infallible;
+        /// Maps Bool observations `[batch_size, 1]` and Float actions `[batch_size, 1]` to Q-values `[batch_size, 1]`.
+        fn replay_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            actions: &Tensor<2>,
+        ) -> Result<Tensor<2>, Self::Error> {
+            self.inner.forward(Tensor::cat(
+                vec![observations.clone().float(), actions.clone()],
+                1,
+            ))
+        }
+        /// Maps Bool observations `[batch_size, 1]` and Float candidates `[batch_size, candidates, 1]` to Q-values `[batch_size, candidates, 1]`.
+        fn policy_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            let [batch, candidates, _] = candidate_actions.dims();
+            let actions = candidate_actions.clone().reshape([batch * candidates, 1]);
+            let obs = observations
+                .clone()
+                .float()
+                .unsqueeze_dim::<3>(1)
+                .repeat_dim(1, candidates)
+                .reshape([batch * candidates, 1]);
+            Ok(self
+                .inner
+                .forward(Tensor::cat(vec![obs, actions], 1))?
+                .reshape([batch, candidates, 1]))
+        }
+        /// Maps Bool observations `[batch_size, 1]` and Float candidates `[batch_size, candidates, 1]` to actor Q-values `[batch_size, candidates, 1]`.
+        fn actor_values(
+            &self,
+            observations: &Tensor<2, Bool>,
+            candidate_actions: &Tensor<3>,
+        ) -> Result<Tensor<3>, Self::Error> {
+            self.policy_values(observations, candidate_actions)
+        }
+    }
+
+    struct BoolSpace;
+    impl ObservationSpace for BoolSpace {
+        type Batch = Tensor<2, Bool>;
+        /// Checks Bool observations shaped `[batch_size, 1]`.
+        fn contains(&self, values: &Tensor<2, Bool>) -> bool {
+            values.dims()[1] == 1
+        }
+        fn shape(&self) -> Shape {
+            Shape::Leaf(vec![1])
+        }
+    }
+
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let opt_device = Device::flex().autodiff();
+    let env_device = Device::flex();
+    #[allow(deprecated)]
+    let replay_device = Device::ndarray();
+
+    // Verify Flex (Bool(U8)) and NdArray (Bool(Native)) use different Bool storage layouts.
+    let flex_bool =
+        Tensor::<2, Bool>::from_dispatch(
+            <burn::backend::Dispatch as burn::backend::ops::BoolTensorOps<
+                burn::backend::Dispatch,
+            >>::bool_zeros(
+                burn::tensor::Shape::from([2, 1]),
+                env_device.as_dispatch(),
+                burn::tensor::BoolDType::U8,
+            ),
+        );
+    let ndarray_bool =
+        <Tensor<2, Bool> as ObservationBatch>::zeros_like(&flex_bool, 2, &replay_device).unwrap();
+    assert_eq!(flex_bool.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
+    assert_eq!(
+        ndarray_bool.dtype(),
+        DType::Bool(burn::tensor::BoolStore::Native)
+    );
+    ndarray_bool.validate_dtypes_match(&flex_bool).unwrap();
+
+    let critic = ActionValueCritic::builder()
+        .online_network(BoolCritic {
+            inner: linear_model(&[0.5, 0.5], &opt_device, DType::F32),
+        })
+        .optimizer(SgdConfig::new().init())
+        .learning_rate(0.05)
+        .build()
+        .unwrap();
+    let mut ddpg = DDPGAgent::<_, BoolSpace, BoxSpace<2>, Infallible, ()>::builder()
+        .online_actor(BoolActor {
+            inner: linear_model(&[0.25], &opt_device, DType::F32),
+        })
+        .actor_optimizer(SgdConfig::new().init())
+        .actor_learning_rate(0.05)
+        .critic(critic)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &opt_device,
+        ))
+        .observation_space(BoolSpace)
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .replay_device(replay_device)
+        .training_start(10)
+        .training_horizon(10)
+        .build()
+        .unwrap();
+
+    let actions = Tensor::<2>::zeros([2, 1], (&opt_device, DType::F32));
+    let rewards = Tensor::<2>::ones([2, 1], (&opt_device, DType::F32));
+    let step = MultiGymStepInfo {
+        observations: flex_bool.clone(),
+        rewards,
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+    ddpg.learn_from_timesteps(&flex_bool, actions, step)
+        .unwrap();
+    assert_eq!(ddpg.act_deterministic(&flex_bool).unwrap().dims(), [2, 1]);
+    assert_eq!(ddpg.act(&flex_bool, &mut ()).unwrap().dims(), [2, 1]);
 }

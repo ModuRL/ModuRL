@@ -188,6 +188,8 @@ pub enum SpaceError {
     },
     #[error("discrete action mask has {actual} columns, expected {expected}")]
     MaskWidthMismatch { expected: usize, actual: usize },
+    #[error("discrete action mask row {row} has no legal actions")]
+    EmptyLegalActionMask { row: usize },
 }
 
 /// Integer actions in `0..possible_values` with rank-2 category logits.

@@ -60,6 +60,17 @@ pub trait ObservationBatch: Clone + Debug + Send + Sized {
         range: &Range<usize>,
         values: &Self,
     ) -> Result<(), ObservationBatchError>;
+    /// Validates that every leaf tensor in `other` has the same dtype as the corresponding leaf
+    /// tensor in `self`, without transferring devices or checking row ranges.
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError>;
+    /// Validates internal consistency across composite fields (matching batch sizes and devices).
+    ///
+    /// Leaf batches are always internally consistent and may rely on this default implementation.
+    /// Custom composite batches holding multiple tensors or sub-batches must override this method
+    /// to verify that every inner field agrees on batch size and device.
+    fn validate(&self) -> Result<(), ObservationBatchError> {
+        Ok(())
+    }
     /// Returns the number of environment rows.
     fn batch_size(&self) -> usize;
     /// Returns the unbatched item shape tree (without the leading batch axis).
@@ -291,6 +302,22 @@ where
         }
     }
 
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+        if K::KIND == Kind::Bool {
+            return Ok(());
+        }
+        let expected_dtype = self.dtype();
+        let actual_dtype = other.dtype();
+        if actual_dtype != expected_dtype {
+            return Err(ObservationBatchError::DTypeMismatch {
+                index: 0,
+                expected: expected_dtype,
+                actual: actual_dtype,
+            });
+        }
+        Ok(())
+    }
+
     fn validate_assign_rows(
         &self,
         range: &Range<usize>,
@@ -497,6 +524,12 @@ macro_rules! impl_tuple_observation_batch {
                 ))
             }
 
+            fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+                self.$head_idx.validate_dtypes_match(&other.$head_idx)?;
+                $(self.$tail_idx.validate_dtypes_match(&other.$tail_idx)?;)+
+                Ok(())
+            }
+
             fn validate_assign_rows(
                 &self,
                 range: &Range<usize>,
@@ -517,6 +550,13 @@ macro_rules! impl_tuple_observation_batch {
                 self.validate_assign_rows(&range, &values)?;
                 self.$head_idx.assign_rows(range.clone(), values.$head_idx)?;
                 $(self.$tail_idx.assign_rows(range.clone(), values.$tail_idx)?;)+
+                Ok(())
+            }
+
+            fn validate(&self) -> Result<(), ObservationBatchError> {
+                self.$head_idx.validate()?;
+                $(self.$tail_idx.validate()?;)+
+                validate_tuple_fields!(self.$head_idx, $(self.$tail_idx),+);
                 Ok(())
             }
 
@@ -693,6 +733,13 @@ impl<B: ObservationBatch> ObservationBatch for LegalActionMaskedObservation<B> {
         Ok(())
     }
 
+    fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+        self.observation.validate_dtypes_match(&other.observation)?;
+        self.legal_action_mask
+            .validate_dtypes_match(&other.legal_action_mask)?;
+        Ok(())
+    }
+
     fn assign_rows(
         &mut self,
         range: Range<usize>,
@@ -703,6 +750,12 @@ impl<B: ObservationBatch> ObservationBatch for LegalActionMaskedObservation<B> {
             .assign_rows(range.clone(), values.observation)?;
         self.legal_action_mask
             .assign_rows(range, values.legal_action_mask)?;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ObservationBatchError> {
+        self.observation.validate()?;
+        validate_tuple_fields!(self.observation, self.legal_action_mask);
         Ok(())
     }
 
@@ -1873,91 +1926,7 @@ mod tests {
 
     #[test]
     fn tuple_assign_rows_is_atomic_when_later_custom_field_fails() {
-        #[derive(Clone, Debug)]
-        struct CustomFloatBatch(Tensor<2>);
-
-        impl ObservationBatch for CustomFloatBatch {
-            type Item = Tensor<1>;
-
-            fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::stack(items).map(Self)
-            }
-
-            fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::cat(
-                    batches.into_iter().map(|batch| batch.0).collect(),
-                )
-                .map(Self)
-            }
-
-            /// Selects rows indexed by `[indices_len]`.
-            fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::select(self.0, indices).map(Self)
-            }
-
-            fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::slice_rows(&self.0, range).map(Self)
-            }
-
-            fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::row(&self.0, index)
-            }
-
-            fn replace_rows(
-                self,
-                replacements: Vec<(usize, Self::Item)>,
-            ) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::replace_rows(self.0, replacements).map(Self)
-            }
-
-            fn zeros_like(
-                &self,
-                batch_size: usize,
-                device: &Device,
-            ) -> Result<Self, ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::zeros_like(&self.0, batch_size, device).map(Self)
-            }
-
-            fn validate_assign_rows(
-                &self,
-                range: &Range<usize>,
-                values: &Self,
-            ) -> Result<(), ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::validate_assign_rows(&self.0, range, &values.0)
-            }
-
-            fn assign_rows(
-                &mut self,
-                range: Range<usize>,
-                values: Self,
-            ) -> Result<(), ObservationBatchError> {
-                <Tensor<2> as ObservationBatch>::assign_rows(&mut self.0, range, values.0)
-            }
-
-            fn batch_size(&self) -> usize {
-                <Tensor<2> as ObservationBatch>::batch_size(&self.0)
-            }
-
-            fn item_shape(&self) -> Shape {
-                <Tensor<2> as ObservationBatch>::item_shape(&self.0)
-            }
-
-            fn device(&self) -> Device {
-                <Tensor<2> as ObservationBatch>::device(&self.0)
-            }
-
-            fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
-                <Tensor<2> as ObservationBatch>::item_is_on_device(item, device)
-            }
-
-            fn to_device(self, device: &Device) -> Self {
-                Self(<Tensor<2> as ObservationBatch>::to_device(self.0, device))
-            }
-
-            fn without_autodiff(self) -> Self {
-                Self(<Tensor<2> as ObservationBatch>::without_autodiff(self.0))
-            }
-        }
+        use super::test_support::CustomFloatBatch;
 
         let device = Device::flex();
         let storage_device = device.clone().without_autodiff();
@@ -1995,5 +1964,98 @@ mod tests {
             storage.row(0).unwrap().1.try_to_vec_as::<f64>().unwrap(),
             vec![1.0, 2.0]
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CustomFloatBatch(pub(crate) Tensor<2>);
+
+    impl ObservationBatch for CustomFloatBatch {
+        type Item = Tensor<1>;
+
+        fn stack(items: Vec<Self::Item>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::stack(items).map(Self)
+        }
+
+        fn cat(batches: Vec<Self>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::cat(batches.into_iter().map(|batch| batch.0).collect())
+                .map(Self)
+        }
+
+        /// Selects rows indexed by `[indices_len]`.
+        fn select(self, indices: Tensor<1, Int>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::select(self.0, indices).map(Self)
+        }
+
+        fn slice_rows(&self, range: Range<usize>) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::slice_rows(&self.0, range).map(Self)
+        }
+
+        fn row(&self, index: usize) -> Result<Self::Item, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::row(&self.0, index)
+        }
+
+        fn replace_rows(
+            self,
+            replacements: Vec<(usize, Self::Item)>,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::replace_rows(self.0, replacements).map(Self)
+        }
+
+        fn zeros_like(
+            &self,
+            batch_size: usize,
+            device: &Device,
+        ) -> Result<Self, ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::zeros_like(&self.0, batch_size, device).map(Self)
+        }
+
+        fn validate_assign_rows(
+            &self,
+            range: &Range<usize>,
+            values: &Self,
+        ) -> Result<(), ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::validate_assign_rows(&self.0, range, &values.0)
+        }
+
+        fn validate_dtypes_match(&self, other: &Self) -> Result<(), ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::validate_dtypes_match(&self.0, &other.0)
+        }
+
+        fn assign_rows(
+            &mut self,
+            range: Range<usize>,
+            values: Self,
+        ) -> Result<(), ObservationBatchError> {
+            <Tensor<2> as ObservationBatch>::assign_rows(&mut self.0, range, values.0)
+        }
+
+        fn batch_size(&self) -> usize {
+            <Tensor<2> as ObservationBatch>::batch_size(&self.0)
+        }
+
+        fn item_shape(&self) -> Shape {
+            <Tensor<2> as ObservationBatch>::item_shape(&self.0)
+        }
+
+        fn device(&self) -> Device {
+            <Tensor<2> as ObservationBatch>::device(&self.0)
+        }
+
+        fn item_is_on_device(item: &Self::Item, device: &Device) -> bool {
+            <Tensor<2> as ObservationBatch>::item_is_on_device(item, device)
+        }
+
+        fn to_device(self, device: &Device) -> Self {
+            Self(<Tensor<2> as ObservationBatch>::to_device(self.0, device))
+        }
+
+        fn without_autodiff(self) -> Self {
+            Self(<Tensor<2> as ObservationBatch>::without_autodiff(self.0))
+        }
     }
 }

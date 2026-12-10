@@ -18,16 +18,15 @@ use crate::{
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
-    observation_batch::ObservationBatch,
     parameter_schedule::ParameterSchedule,
     spaces::{ActionMap, ObservationSpace},
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
 use bon::bon;
 use burn::{
     module::Module,
     optim::ModuleOptimizer,
-    tensor::{DType, Device, Float, Tensor, kind::Autodiff},
+    tensor::{DType, Device, Float, Tensor},
 };
 use std::{fmt::Debug, sync::Arc};
 
@@ -110,8 +109,8 @@ impl DeterministicActorCriticStrategy for TD3Strategy {
 /// Trains one deterministic actor and a nonempty critic ensemble with bounded continuous actions.
 /// Targets use the minimum Q value by default; the actor uses the first critic.
 /// Target-policy noise defaults to 0.2 with a 0.5 componentwise clip. Actor and target updates occur every second replay update.
-/// Native observations keep their kind and dtype. Actions and training statistics use the configured floating-point dtype.
-/// Rank O includes observation batch and event axes; rank A includes action batch and event axes.
+/// Native observations keep their structure and dtypes. Actions and training statistics use the configured floating-point dtype.
+/// Rank A includes action batch and event axes.
 pub struct TD3Agent<
     'a,
     G: DeterministicActorCriticModelTypes,
@@ -130,12 +129,12 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
     TD3Agent<'a, G, OS, AS, GE, I, A>
 {
     /// Builds an agent with detached target copies of the online actor and each critic.
-    /// Observations use [batch_size, ...observation_shape]; Float actions use [batch_size, ...action_shape].
+    /// Float actions use [batch_size, ...action_shape].
     /// Models must use the optimization device. Models perform any observation dtype conversion explicitly.
     /// Environment rewards must match the critic output dtype and are never cast by replay.
     /// Returns typed errors for invalid configuration, space shapes, or model devices.
     #[builder]
-    pub fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const O: usize, const C: usize>(
+    pub fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const C: usize>(
         online_actor: M,
         #[builder(into)] actor_optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
@@ -170,21 +169,13 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
         #[builder(default = DType::F32)] dtype: DType,
     ) -> Result<Self, DeterministicActorCriticConfigurationError>
     where
-        OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
-        N::ObservationKind: Autodiff,
-        Tensor<O, N::ObservationKind>: ObservationBatch,
+        OS: ObservationSpace,
         AS: ActionMap<A, A, Kind = Float, Error = SE>,
         Tensor<A>: NextRank<Next = Tensor<C>>,
         M: Module
-            + Forward<Tensor<O, N::ObservationKind>, Output = Tensor<A>, Error = AE>
-            + DeterministicActorCriticModelFor<
-                N,
-                Tensor<O, N::ObservationKind>,
-                Tensor<A>,
-                Tensor<C>,
-                ModelGroup = G,
-            >,
-        N: ActionValueCriticNetwork<O, A, C, ActionKind = Float, Error = CE>,
+            + Forward<OS::Batch, Output = Tensor<A>, Error = AE>
+            + DeterministicActorCriticModelFor<N, OS::Batch, Tensor<A>, Tensor<C>, ModelGroup = G>,
+        N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = Float, Error = CE>,
         G: DeterministicActorCriticModelTypes<Actor = M, Critic = N>,
         GE: Debug,
     {
@@ -222,29 +213,10 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
     }
 }
 
-impl<
-    M,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    AE: Debug,
-    CE: Debug,
-    SE: Debug,
-    const O: usize,
-    const A: usize,
-    const C: usize,
->
+impl<M, N, OS, AS, GE, I, AE: Debug, CE: Debug, SE: Debug, const A: usize, const C: usize>
     TD3Agent<
         '_,
-        DeterministicActorCriticModelGroup<
-            M,
-            N,
-            Tensor<O, N::ObservationKind>,
-            Tensor<A>,
-            Tensor<C>,
-        >,
+        DeterministicActorCriticModelGroup<M, N, OS::Batch, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         GE,
@@ -252,13 +224,11 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
-    Tensor<O, N::ObservationKind>: ObservationBatch,
+    OS: ObservationSpace,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    M: Module + Forward<Tensor<O, N::ObservationKind>, Output = Tensor<A>, Error = AE>,
-    N::ObservationKind: Autodiff,
-    N: ActionValueCriticNetwork<O, A, C, ActionKind = Float, Error = CE>,
+    M: Module + Forward<OS::Batch, Output = Tensor<A>, Error = AE>,
+    N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = Float, Error = CE>,
     GE: Debug,
 {
     /// Returns the bounded action-space contract.
@@ -271,40 +241,21 @@ where
         self.inner.get_observation_space()
     }
 
-    /// Maps native observations [batch_size, ...observation_shape] to Float actions [batch_size, ...action_shape].
+    /// Maps native observations to Float actions [batch_size, ...action_shape].
     /// Preserves the batch axis and actor gradients. Transfers inputs to the optimization device and applies the action transform without noise.
     pub fn act_deterministic(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         self.inner.act_deterministic(observations)
     }
 }
 
-impl<
-    M,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    AE: Debug,
-    CE: Debug,
-    SE: Debug,
-    const O: usize,
-    const A: usize,
-    const C: usize,
-    const U: usize,
-> Agent<I, A>
+impl<M, N, OS, AS, GE, I, AE: Debug, CE: Debug, SE: Debug, const A: usize, const C: usize>
+    Agent<I, A>
     for TD3Agent<
         '_,
-        DeterministicActorCriticModelGroup<
-            M,
-            N,
-            Tensor<O, N::ObservationKind>,
-            Tensor<A>,
-            Tensor<C>,
-        >,
+        DeterministicActorCriticModelGroup<M, N, OS::Batch, Tensor<A>, Tensor<C>>,
         OS,
         AS,
         GE,
@@ -312,15 +263,11 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
+    OS: ObservationSpace,
     AS: ActionMap<A, A, Kind = Float, Error = SE>,
     Tensor<A>: NextRank<Next = Tensor<C>>,
-    Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-        + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-    Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    M: Module + Forward<Tensor<O, N::ObservationKind>, Output = Tensor<A>, Error = AE>,
-    N::ObservationKind: Autodiff,
-    N: ActionValueCriticNetwork<O, A, C, ActionKind = Float, Error = CE>,
+    M: Module + Forward<OS::Batch, Output = Tensor<A>, Error = AE>,
+    N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = Float, Error = CE>,
     GE: Debug,
 {
     type Error = DeterministicActorCriticError<AE, GE, SE, CE>;
@@ -330,27 +277,27 @@ where
     type ActContext<'c> = ();
     type TrainingActions = Tensor<A>;
 
-    /// Maps native observations [batch_size, ...observation_shape] to Float exploration actions [batch_size, ...action_shape].
-    /// Preserves input kind and dtype; returned actions use the configured dtype and optimization device.
+    /// Maps native observations to Float exploration actions [batch_size, ...action_shape].
+    /// Preserves input structure and dtypes; returned actions use the configured dtype and optimization device.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A>, Self::Error> {
         self.inner.training_actions(observations)
     }
 
-    /// Maps observations [batch_size, ...observation_shape] to exploration-noised policy actions [batch_size, ...action_shape]; never uses warmup random actions.
+    /// Maps observations to exploration-noised policy actions [batch_size, ...action_shape]; never uses warmup random actions.
     fn act(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A>, Self::Error> {
         Ok(self.inner.act(observations)?.without_autodiff())
     }
 
     /// Trains from native observation batches, Float action batches, and rewards [num_envs, 1].
-    /// Terminal observations omit the batch axis. Replay and progress persist across calls; truncations bootstrap from terminal observations.
+    /// Replay and progress persist across calls; truncations bootstrap from terminal observations.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -364,12 +311,12 @@ where
         self.inner.learn(env, num_timesteps, &mut self.logging_info)
     }
 
-    /// Stores one caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
+    /// Stores one caller-collected batch of transitions with action shape `[num_envs, ...action_shape]`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: Tensor<A>,
-        step: MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<(), Self::Error> {
         self.inner
             .learn_from_timesteps(observations, actions, step, &mut self.logging_info)

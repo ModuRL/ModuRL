@@ -35,6 +35,16 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Tensor shapes and space traits
 
+- Breaking: generalized `ActionValueCriticNetwork<O: ObservationBatch = Tensor<2>, const A: usize = 2, const C: usize = 3>`,
+  `DiscreteVectorHeadCritic<M>` (dropping its `K` kind parameter), `SACReplay<B, A, L>`, `DeterministicReplay<B, A>`,
+  `SACAgent`, `DDPGAgent`, and `TD3Agent` over any `ObservationBatch` (removing `const O: usize` and `ObservationKind`).
+  `SACAgent`, `DDPGAgent`, and `TD3Agent` now train directly on tuple and custom `ObservationBatch` observations while
+  preserving each field's native dtype in replay. Added `SACPolicy` and `SACPolicyModel` (implemented for `MLP`,
+  `DuelingMLP`, and `MaskedLogits`; custom SAC policy models add an empty `impl SACPolicyModel<O, AS, A> for MyModel {}`)
+  so `LegalActionMaskedObservation` + `MaskedLogits` samples warmup actions uniformly among legal actions and rejects
+  all-masked rows during action selection while keeping unmasked warmup uniform. Added
+  `ObservationBatch::validate_dtypes_match` and `ObservationBatch::validate` to reject mismatched replay dtypes and
+  inconsistent tuple field batch sizes and devices.
 - Breaking: added `ObservationBatch::{zeros_like, assign_rows, validate_assign_rows}`, generalized aligned observation replay over any
   `ObservationBatch`, and removed `const R: usize` from `DQNAgent` and `DDQNAgent`. `DQNAgent` and `DDQNAgent` now
   support tuple, `LegalActionMaskedObservation`, and custom `ObservationBatch` observations directly while preserving
@@ -53,7 +63,6 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   and updated `PPONetwork<O: ObservationBatch, const L: usize>` to accept any `ObservationBatch` directly
   with `type Latent` (removing `const O`, `const H`, `InputKind`, and `LatentKind`). Both `SharedPPONetwork`/`SeparatePPONetwork`
   and `PPOAgent`/`A2CAgent` now train directly on tuple observations with mixed native dtypes.
-  `DiscreteVectorHeadCritic` adds a defaulted `K = Float` kind parameter for non-`Float` tensor observations.
 - Implemented `ObservationBatch` and `ObservationSpace` for 2- to 12-tuples (`(T0, T1)` through `(T0, ..., T11)`).
   Tuple observation spaces return `Shape::Tuple`, validate matching batch sizes and devices across fields in `contains()`,
   and flow through vectorized, multithreaded, stacked, and device gym wrappers as well as `MultiGymStepInfo::transition_next_observations()`.
@@ -111,8 +120,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   no longer implements `Clone`, `Copy`, `PartialEq`, or `Eq` because it can contain
   a tensor read error.
 - Added `SACConfigurationError::NonLeafShape` and
-  `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf observation
-  or action shapes.
+  `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf action shapes only.
 - PPO and A2C use `.logger(...)` instead of `.logging_info(...)` to match the other agents.
 - All agent optimizers accept constant `f64` learning rates or a `ParameterSchedule`.
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
@@ -314,7 +322,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Removed `ReplayDeviceStrategy` and `ReplayStorageConfig`. SAC, DDPG, TD3, DQN and DDQN optimize on the device of their model parameters,
   which must share one device (`ModelDevice` otherwise, now also on `QLearningConfigurationError`).
   Replay is stored on that device unless the builder sets `.replay_device(..)`.
-  Replay preserves incoming observation kind and the first batch's dtype, rejecting later dtype changes.
+  Replay preserves each observation field's native kind and dtype from the first inserted batch,
+  rejecting later dtype changes.
   Environment output mapping, model input conversion, or another explicit caller composition can select the representation.
 - Replay no longer casts rewards for SAC, DDPG, or TD3. Environment rewards must match the configured
   training dtype and critic outputs; use environment output mapping if the environment needs to emit a different dtype.

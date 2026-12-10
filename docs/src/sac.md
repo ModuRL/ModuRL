@@ -5,7 +5,7 @@ The SAC agent uses Burn and is available through `modurl::agents::sac` and the p
 `SACModelGroup` groups the policy, critic, and execution tensor types.
 The builder infers this group from the supplied models and spaces.
 Explicit agent annotations use `SACAgent<'a, G, OS, AS, GE, I, A>`, where `G` is the model group.
-The observation and candidate ranks are inferred; `A` is the environment action batch rank.
+The observation batch type and candidate rank are inferred; `A` is the environment action batch rank.
 
 Soft Actor-Critic (SAC) trains one stochastic actor and two Q-value critics
 from replayed transitions. The algorithm traditionally known as SAC almost
@@ -83,6 +83,8 @@ impl Forward<Tensor<2>> for GaussianModule {
         Ok(Tensor::cat(vec![mean, log_std], 1))
     }
 }
+
+impl SACPolicyModel<Tensor<2>, BoxSpace<2>> for GaussianModule {}
 ```
 
 Build the distribution with the environment's action shape:
@@ -131,11 +133,11 @@ at the current schedule progress and leaves its target unchanged.
 `polyak_update(tau)` blends each floating-point target parameter with its matching online parameter.
 Both target-evaluation methods detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
 
-`ActionValueCriticNetwork<O, A, C>` describes native observation and action kinds.
-Ranks O and A include batch and event axes; rank C adds a candidate axis to rank A.
-The methods retain borrowed tensor inputs. For a scalar critic, use `online_replay_values::<2, 2, 3>(&observations, &actions)` for rank-2 batches.
+`ActionValueCriticNetwork<O, A, C>` describes native `O: ObservationBatch` inputs and rank-`A` action kinds.
+Rank `A` includes batch and event axes; rank `C` adds a candidate axis to rank `A`.
+The methods retain borrowed observation and tensor inputs. For a scalar critic, use `online_replay_values::<Tensor<2>, 2, 3>(&observations, &actions)` for rank-2 batches.
 
-`DiscreteVectorHeadCritic` accepts native observation kinds and a Float model output `[batch_size, action_count]`.
+`DiscreteVectorHeadCritic` accepts any `ObservationBatch` (tensors of any kind/rank, tuples, or `LegalActionMaskedObservation`) and a Float model output `[batch_size, action_count]`.
 It requires Int replay actions `[batch_size, 1]` or Int candidates `[batch_size, candidate_count, 1]`.
 The adapter checks index bounds before gathering values, reading one Boolean result to the host.
 The model must perform any required observation conversion explicitly.
@@ -241,14 +243,16 @@ Important defaults and constraints are:
 | `dtype` | `F32` | Floating-point training statistics; does not cast observations |
 
 Models and automatic log alpha must use the optimization device. Critic outputs must use the configured compute dtype.
-Replay storage is allocated for the first collected transition and retained across `learn` calls.
-Replay preserves native observation kind and first-batch dtype; later observation dtype changes return an error.
+Replay storage is allocated on the first successful transition insert and retained across `learn` calls.
+Replay preserves each observation field's native kind and dtype from that first insert; later observation dtype changes return an error.
 User models or explicit preprocessing perform input conversions. Replay stores rewards without casting them;
 environment rewards must match the configured dtype and critic outputs. Policy statistics are still converted to compute dtype.
 For F64 critics, configure the environment to emit F64 rewards or map them explicitly before passing them to the agent.
 The agent owns concrete native policy and critic models; the builder returns `SACConfigurationError` for invalid construction.
-Both the observation and action spaces must have a `Shape::Leaf` item shape.
-The builder rejects tuple shapes with `SACConfigurationError::NonLeafShape`.
+The observation space may be any `ObservationSpace` (tensors, tuples, `LegalActionMaskedObservationSpace`, or custom `ObservationBatch` types).
+The action space must have a `Shape::Leaf` item shape; the builder rejects non-leaf action shapes with `SACConfigurationError::NonLeafShape`.
+Policy models implement `SACPolicyModel` (implemented for `MLP`, `DuelingMLP`, and `MaskedLogits`; custom actor models add an empty `impl SACPolicyModel<O, AS, A> for MyModel {}`).
+With `LegalActionMaskedObservation` + `MaskedLogits`, warmup samples uniformly among legal actions and action selection rejects rows with no legal actions.
 Runtime failures retain policy, critic, environment, space, tensor-read, and replay causes in `SACError`.
 
 A categorical CPU example is also available:
@@ -278,9 +282,9 @@ output layout. A custom `ActionValueCriticNetwork<O, A, C>` must implement Burn'
 
 | Operation | Inputs | Output |
 | --- | --- | --- |
-| `replay_values` | observations `[B, ...observation_shape]`, actions `[B, ...action]` | `[B, 1]` |
-| `policy_values` | observations `[B, ...observation_shape]`, candidates `[B, K, ...action]` | `[B, K, 1]` |
-| `actor_values` | observations `[B, ...observation_shape]`, candidates `[B, K, ...action]` | `[B, K, 1]` |
+| `replay_values` | observation batch `&O`, actions `[B, ...action]` | `[B, 1]` |
+| `policy_values` | observation batch `&O`, candidates `[B, K, ...action]` | `[B, K, 1]` |
+| `actor_values` | observation batch `&O`, candidates `[B, K, ...action]` | `[B, K, 1]` |
 
 `actor_values` must preserve gradients through differentiable candidate
 actions while excluding gradients to critic parameters.

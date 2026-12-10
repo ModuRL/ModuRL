@@ -5,6 +5,7 @@ use crate::buffers::experience_replay::{
     ReplayStorageError, TensorReplayColumn, replay_index_tensor,
 };
 use crate::observation_batch::ObservationBatch;
+use crate::spaces::Shape;
 use crate::tensor_operations::transfer_bool_tensor;
 
 #[derive(Debug, thiserror::Error)]
@@ -19,21 +20,19 @@ pub enum SACReplayError {
     },
 }
 
-/// Owns SAC's replay ring and aligned observation storage with native observation and action kinds.
-pub struct SACReplay<const O: usize, const A: usize, K: Autodiff, L: Autodiff>
+/// Owns SAC's replay ring and aligned observation storage for any [`ObservationBatch`] and native action kind.
+pub struct SACReplay<B: ObservationBatch, const A: usize, L: Autodiff>
 where
     DType: Cast<A, L, OutputKind = L>,
-    Tensor<O, K>: ObservationBatch,
 {
-    buffer: ExperienceReplay<SACReplayInsert<O, A, K, L>, SACReplayStorage<O, A, K, L>>,
+    buffer: ExperienceReplay<SACReplayInsert<B, A, L>, SACReplayStorage<B, A, L>>,
 }
 
-impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> SACReplay<O, A, K, L>
+impl<B: ObservationBatch, const A: usize, L: Autodiff> SACReplay<B, A, L>
 where
     DType: Cast<A, L, OutputKind = L>,
-    Tensor<O, K>: ObservationBatch,
 {
-    pub(super) fn new(storage: SACReplayStorage<O, A, K, L>, batch_size: usize) -> Self {
+    pub(super) fn new(storage: SACReplayStorage<B, A, L>, batch_size: usize) -> Self {
         Self {
             buffer: ExperienceReplay::with_storage(storage, batch_size),
         }
@@ -57,14 +56,14 @@ where
     /// Inserts native observations, actions, and statistics with one leading environment axis; detaches every stored field.
     pub(super) fn insert(
         &mut self,
-        transitions: SACReplayInsert<O, A, K, L>,
+        transitions: SACReplayInsert<B, A, L>,
     ) -> Result<(), SACReplayError> {
         self.buffer.add(transitions).map_err(replay_error)
     }
 
     /// Samples native observations and actions with a leading batch axis and scalar statistics `[batch_size, 1]`.
-    /// Preserves observation kind and dtype and uses the existing replay RNG. Returned tensors have no gradients.
-    pub(super) fn sample(&self) -> Result<SACOptimizationBatch<O, A, K, L>, SACReplayError> {
+    /// Preserves observation structure and dtypes and uses the existing replay RNG. Returned tensors have no gradients.
+    pub(super) fn sample(&self) -> Result<SACOptimizationBatch<B, A, L>, SACReplayError> {
         self.buffer.sample().map_err(replay_error)
     }
 }
@@ -78,9 +77,9 @@ fn replay_error(error: ExperienceReplayError<SACReplayError>) -> SACReplayError 
     }
 }
 
-pub(super) struct SACReplayInsert<const O: usize, const A: usize, K: Autodiff, L: Autodiff> {
-    pub observations: Tensor<O, K>,
-    pub next_observations: Tensor<O, K>,
+pub(super) struct SACReplayInsert<B: ObservationBatch, const A: usize, L: Autodiff> {
+    pub observations: B,
+    pub next_observations: B,
     pub actions: Tensor<A, L>,
     pub rewards: Tensor<2>,
     pub terminated: Tensor<2, Bool>,
@@ -89,9 +88,9 @@ pub(super) struct SACReplayInsert<const O: usize, const A: usize, K: Autodiff, L
     pub entropy_change_weights: Tensor<2>,
 }
 
-pub(super) struct SACOptimizationBatch<const O: usize, const A: usize, K: Autodiff, L: Autodiff> {
-    pub observations: Tensor<O, K>,
-    pub next_observations: Tensor<O, K>,
+pub(super) struct SACOptimizationBatch<B: ObservationBatch, const A: usize, L: Autodiff> {
+    pub observations: B,
+    pub next_observations: B,
     pub actions: Tensor<A, L>,
     pub rewards: Tensor<2>,
     pub terminated: Tensor<2, Bool>,
@@ -99,11 +98,8 @@ pub(super) struct SACOptimizationBatch<const O: usize, const A: usize, K: Autodi
     pub entropy_change_weights: Tensor<2>,
 }
 
-pub(super) struct SACReplayStorage<const O: usize, const A: usize, K: Autodiff, L: Autodiff>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    observations: AlignedObservationReplay<Tensor<O, K>>,
+pub(super) struct SACReplayStorage<B: ObservationBatch, const A: usize, L: Autodiff> {
+    observations: AlignedObservationReplay<B>,
     actions: TensorReplayColumn<A, L>,
     rewards: TensorReplayColumn<2>,
     terminated: TensorReplayColumn<2, Bool>,
@@ -112,39 +108,40 @@ where
 }
 
 #[bon::bon]
-impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> SACReplayStorage<O, A, K, L>
-where
-    Tensor<O, K>: ObservationBatch,
-{
-    /// Allocates observations `[capacity, ...observation_shape]`, actions `[capacity, ...action_shape]`, and statistics `[capacity, 1]`.
-    /// Observation and action dtypes come from collection tensors. Rewards must match dtype; storage is detached on device.
+impl<B: ObservationBatch, const A: usize, L: Autodiff> SACReplayStorage<B, A, L> {
+    /// Allocates aligned observation storage matching `sample_observation` (and `expected_observation_shape`),
+    /// actions `[capacity, ...action_shape]`, and statistics `[capacity, 1]`.
+    /// Observation dtypes come from `sample_observation`; rewards must match `dtype`; storage is detached on `device`.
     #[builder]
     pub(super) fn new(
-        observation_shape: [usize; O],
+        sample_observation: &B,
+        expected_observation_shape: Shape,
         action_shape: [usize; A],
-        observation_dtype: DType,
         action_dtype: DType,
         environment_count: usize,
         dtype: DType,
         device: Device,
     ) -> Result<Self, SACReplayError> {
         const {
-            assert!(O >= 2 && A >= 2, "replay needs capacity and item axes");
+            assert!(A >= 2, "replay needs capacity and action item axes");
         }
 
-        let capacity = observation_shape[0];
-        if action_shape[0] != capacity {
-            return Err(SACReplayError::Shape {
-                field: "action storage",
-                expected: vec![capacity],
-                actual: vec![action_shape[0]],
-            });
+        let actual_shape = sample_observation.item_shape();
+        if actual_shape != expected_observation_shape {
+            return Err(ReplayStorageError::ShapeTreeMismatch {
+                field: "observations",
+                expected: expected_observation_shape,
+                actual: actual_shape,
+            }
+            .into());
         }
 
-        let observations = AlignedObservationReplay::new(
-            observation_shape,
+        let capacity = action_shape[0];
+        let observations = AlignedObservationReplay::new_like(
+            sample_observation,
+            capacity,
             environment_count,
-            (&device, observation_dtype),
+            &device,
         )?;
 
         Ok(Self {
@@ -161,9 +158,9 @@ where
     /// Observation shape and dtype validation is handled by aligned storage. Returns the number of transitions.
     fn validate_insert(
         &self,
-        transitions: &SACReplayInsert<O, A, K, L>,
+        transitions: &SACReplayInsert<B, A, L>,
     ) -> Result<usize, SACReplayError> {
-        let count = transitions.observations.dims()[0];
+        let count = transitions.observations.batch_size();
         let mut action_shape = self.actions.tensor().dims();
         action_shape[0] = count;
 
@@ -211,14 +208,12 @@ fn validate_shape<const D: usize, K: Autodiff>(
     Ok(())
 }
 
-impl<const O: usize, const A: usize, K: Autodiff, L: Autodiff> ReplayStorage
-    for SACReplayStorage<O, A, K, L>
+impl<B: ObservationBatch, const A: usize, L: Autodiff> ReplayStorage for SACReplayStorage<B, A, L>
 where
     DType: Cast<A, L, OutputKind = L>,
-    Tensor<O, K>: ObservationBatch,
 {
-    type Insert = SACReplayInsert<O, A, K, L>;
-    type Batch = SACOptimizationBatch<O, A, K, L>;
+    type Insert = SACReplayInsert<B, A, L>;
+    type Batch = SACOptimizationBatch<B, A, L>;
     type Error = SACReplayError;
 
     fn capacity(&self) -> usize {
@@ -226,7 +221,7 @@ where
     }
 
     /// Inserts observations `[num_envs, ...observation_shape]`, actions `[num_envs, ...action_shape]`, and statistics `[num_envs, 1]`.
-    /// Preserves observation kind and first-batch dtype and requires rewards to match the compute dtype.
+    /// Preserves observation structure and first-batch dtypes and requires rewards to match the compute dtype.
     /// Validates non-observation fields before writing; aligned storage validates and transfers observations.
     fn insert(&mut self, start: usize, transitions: Self::Insert) -> Result<usize, Self::Error> {
         let count = self.validate_insert(&transitions)?;
@@ -269,7 +264,7 @@ where
     }
 
     /// Gathers host indices `[sample_count]` into detached observations, actions, and statistics with one leading sample axis.
-    /// Observations preserve native dtype and kind; terminal overrides replace reset observations for truncated transitions.
+    /// Observations preserve native dtypes and kinds; terminal overrides replace reset observations for truncated transitions.
     fn gather(&self, indices: &[usize]) -> Result<Self::Batch, Self::Error> {
         let (observations, next_observations) = self.observations.gather(indices)?;
         let rows = replay_index_tensor(indices, &self.rewards.tensor().device())?;
@@ -297,10 +292,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::{Float, Int};
+    use burn::tensor::Int;
 
     /// Creates I64 observations/actions `[2, 1]` and scalar statistics `[2, 1]` with one truncated transition.
-    fn integer_transitions(device: &Device, dtype: DType) -> SACReplayInsert<2, 2, Int, Int> {
+    fn integer_transitions(
+        device: &Device,
+        dtype: DType,
+    ) -> SACReplayInsert<Tensor<2, Int>, 2, Int> {
         SACReplayInsert {
             observations: Tensor::from_data([[1i64], [2]], (device, dtype)),
             next_observations: Tensor::from_data([[10i64], [20]], (device, dtype)),
@@ -317,10 +315,11 @@ mod tests {
     fn environment_count_is_enforced_before_and_after_first_insertion() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let mut storage = SACReplayStorage::<2, 2, Int, Int>::builder()
-            .observation_shape([4, 1])
+        let sample = Tensor::<2, Int>::zeros([2, 1], (&device, DType::I64));
+        let mut storage = SACReplayStorage::<Tensor<2, Int>, 2, Int>::builder()
+            .sample_observation(&sample)
+            .expected_observation_shape(Shape::Leaf(vec![1]))
             .action_shape([4, 1])
-            .observation_dtype(DType::I64)
             .action_dtype(DType::I32)
             .environment_count(2)
             .dtype(DType::F64)
@@ -356,10 +355,11 @@ mod tests {
     fn native_observation_dtype_is_preserved_and_changes_do_not_overwrite_replay() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let mut storage = SACReplayStorage::<2, 2, Int, Int>::builder()
-            .observation_shape([4, 1])
+        let sample = Tensor::<2, Int>::zeros([2, 1], (&device, DType::I64));
+        let mut storage = SACReplayStorage::<Tensor<2, Int>, 2, Int>::builder()
+            .sample_observation(&sample)
+            .expected_observation_shape(Shape::Leaf(vec![1]))
             .action_shape([4, 1])
-            .observation_dtype(DType::I64)
             .action_dtype(DType::I32)
             .environment_count(2)
             .dtype(DType::F64)
@@ -454,10 +454,11 @@ mod tests {
     fn boolean_observations_and_terminal_overrides_keep_native_kind() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex();
-        let mut storage = SACReplayStorage::<2, 2, Bool, Int>::builder()
-            .observation_shape([4, 1])
+        let sample = Tensor::<2, Bool>::zeros([2, 1], &device);
+        let mut storage = SACReplayStorage::<Tensor<2, Bool>, 2, Int>::builder()
+            .sample_observation(&sample)
+            .expected_observation_shape(Shape::Leaf(vec![1]))
             .action_shape([4, 1])
-            .observation_dtype(Tensor::<2, Bool>::zeros([1, 1], &device).dtype())
             .action_dtype(DType::I32)
             .environment_count(2)
             .dtype(DType::F32)
@@ -504,10 +505,11 @@ mod tests {
     fn shape_validation_precedes_writes_and_float_experience_is_detached() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let mut storage = SACReplayStorage::<2, 2, Float, Int>::builder()
-            .observation_shape([4, 1])
+        let sample = Tensor::<2>::zeros([2, 1], (&device, DType::F64));
+        let mut storage = SACReplayStorage::<Tensor<2>, 2, Int>::builder()
+            .sample_observation(&sample)
+            .expected_observation_shape(Shape::Leaf(vec![1]))
             .action_shape([4, 1])
-            .observation_dtype(DType::F64)
             .action_dtype(DType::I32)
             .environment_count(2)
             .dtype(DType::F64)

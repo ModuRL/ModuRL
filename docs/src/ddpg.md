@@ -36,8 +36,8 @@ four parts:
 
 ## Build the Actor and Critic
 
-The actor implements `Module` and `Forward<Tensor<O, K>, Output = Tensor<A>>`.
-Observation rank `O` and action rank `A` include the batch axis.
+The actor implements `Module` and `Forward<OS::Batch, Output = Tensor<A>>`.
+Observations may be any `ObservationBatch` (tensors, tuples, or custom batches); action rank `A` includes the batch axis.
 The agent creates a detached target actor automatically.
 `ActionValueCritic` creates its own detached target network.
 
@@ -59,10 +59,11 @@ let critic = ActionValueCritic::builder()
     .build()?;
 ```
 
-The critic receives observations `[batch_size, ...observation_shape]` and actions `[batch_size, ...action_shape]`.
+The critic receives an observation batch and actions `[batch_size, ...action_shape]`.
 It returns Q values `[batch_size, 1]`.
-`ScalarStateActionCritic` flattens event axes and joins Float observations and actions.
-Its inputs must share dtype and device. Custom critics can accept other native observation kinds.
+`ScalarStateActionCritic` takes Float observation tensors `[batch_size, ...observation_shape]`,
+flattens the event axes, and joins observations and actions. Its inputs must share dtype and device.
+Custom critics can accept tuples or other `ObservationBatch` types.
 
 After each replay update, targets move toward online parameters by `tau`.
 
@@ -141,7 +142,7 @@ evaluation:
 let actions = agent.act_deterministic(&observations)?;
 ```
 
-The observations must be shaped `[batch, ...observation_shape]`. The returned
+The observations must match the configured observation space's item shape. The returned
 actions are shaped `[batch, ...action_shape]` and are clamped to the configured
 `BoxSpace`.
 

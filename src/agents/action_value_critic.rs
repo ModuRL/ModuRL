@@ -3,7 +3,9 @@
 use super::checked_learning_rate;
 use crate::{
     models::Forward,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress},
+    spaces::Shape,
 };
 use bon::bon;
 use burn::{
@@ -14,12 +16,15 @@ use burn::{
 use std::sync::Arc;
 
 /// Estimates action values (Q values) for replay actions and policy candidates.
-/// Ranks O and A include batch and event axes. Rank C adds one candidate axis to A.
-/// Associated kinds specify native inputs; implementations define dtype and device requirements.
-pub trait ActionValueCriticNetwork<const O: usize = 2, const A: usize = 2, const C: usize = 3>:
-    Module
+/// `O` is any [`ObservationBatch`] (tensors, tuples, or custom batches).
+/// Rank A includes batch and action event axes. Rank C adds one candidate axis to A.
+/// Associated action kind specifies native action inputs; implementations define dtype and device requirements.
+pub trait ActionValueCriticNetwork<
+    O: ObservationBatch = Tensor<2>,
+    const A: usize = 2,
+    const C: usize = 3,
+>: Module
 {
-    type ObservationKind: Basic;
     type ActionKind: Basic;
     type Error;
 
@@ -27,7 +32,7 @@ pub trait ActionValueCriticNetwork<const O: usize = 2, const A: usize = 2, const
     /// shaped `[batch, ...action_shape]`, returning Q values shaped `[batch, 1]`.
     fn replay_values(
         &self,
-        observations: &Tensor<O, Self::ObservationKind>,
+        observations: &O,
         actions: &Tensor<A, Self::ActionKind>,
     ) -> Result<Tensor<2>, Self::Error>;
 
@@ -36,7 +41,7 @@ pub trait ActionValueCriticNetwork<const O: usize = 2, const A: usize = 2, const
     /// `[batch, candidates, 1]`.
     fn policy_values(
         &self,
-        observations: &Tensor<O, Self::ObservationKind>,
+        observations: &O,
         candidate_actions: &Tensor<C, Self::ActionKind>,
     ) -> Result<Tensor<3>, Self::Error>;
 
@@ -49,7 +54,7 @@ pub trait ActionValueCriticNetwork<const O: usize = 2, const A: usize = 2, const
     /// result is `[batch, candidates, 1]`.
     fn actor_values(
         &self,
-        observations: &Tensor<O, Self::ObservationKind>,
+        observations: &O,
         candidate_actions: &Tensor<C, Self::ActionKind>,
     ) -> Result<Tensor<3>, Self::Error>;
 }
@@ -94,7 +99,7 @@ pub enum ActionValueCriticError<E = std::convert::Infallible> {
 /// let observations = Tensor::<2>::ones([1, 2], &Device::flex());
 /// let actions = Tensor::<2>::ones([1, 1], &Device::flex());
 /// // Rank-2 replay actions require rank-3 candidates.
-/// let _ = <_ as ActionValueCriticNetwork<2, 2, 2>>::policy_values(&critic, &observations, &actions);
+/// let _ = <_ as ActionValueCriticNetwork<Tensor<2>, 2, 2>>::policy_values(&critic, &observations, &actions);
 /// ```
 #[derive(Clone, Debug)]
 pub struct ScalarStateActionCritic<M: Module> {
@@ -142,39 +147,63 @@ impl<M: Module> ScalarStateActionCritic<M> {
     }
 }
 
-/// Validates rank-O observations `[batch_size, ...observation_shape]` and rank-A actions `[batch_size, ...action_shape]`.
-/// Candidates add an axis after batch. Requires nonempty axes, matching batches, and matching devices; preserves both native tensors.
-fn validate_critic_inputs<E, const O: usize, const A: usize, K: Basic, L: Basic>(
-    observations: &Tensor<O, K>,
+fn shape_has_zero_axis(shape: &Shape) -> bool {
+    match shape {
+        Shape::Leaf(dims) => dims.contains(&0),
+        Shape::Tuple(children) => children.iter().any(shape_has_zero_axis),
+    }
+}
+
+/// Validates observation batch `[batch_size, ...observation_shape]` and rank-A actions `[batch_size, ...action_shape]`.
+/// Candidates add an axis after batch. Requires nonempty axes, matching batches, and matching devices across all fields.
+fn validate_critic_inputs<E, O: ObservationBatch, const A: usize, L: Basic>(
+    observations: &O,
     actions: &Tensor<A, L>,
 ) -> Result<(), ActionValueCriticError<E>> {
     const {
-        assert!(
-            O >= 2 && A >= 2,
-            "critic inputs require batch and event axes"
-        );
+        assert!(A >= 2, "critic action inputs require batch and event axes");
     }
-    if observations.dims().contains(&0) || actions.dims().contains(&0) {
+    if let Err(error) = observations.validate() {
+        return Err(match error {
+            ObservationBatchError::BatchSizeMismatch { expected, actual } => {
+                let mismatched = if actual != actions.dims()[0] {
+                    actual
+                } else {
+                    expected
+                };
+                ActionValueCriticError::BatchMismatch {
+                    observations: mismatched,
+                    actions: actions.dims()[0],
+                }
+            }
+            ObservationBatchError::DeviceMismatch => ActionValueCriticError::DeviceMismatch,
+            _ => ActionValueCriticError::EmptyInput,
+        });
+    }
+    if observations.batch_size() == 0
+        || shape_has_zero_axis(&observations.item_shape())
+        || actions.dims().contains(&0)
+    {
         return Err(ActionValueCriticError::EmptyInput);
     }
-    if observations.dims()[0] != actions.dims()[0] {
+    if observations.batch_size() != actions.dims()[0] {
         return Err(ActionValueCriticError::BatchMismatch {
-            observations: observations.dims()[0],
+            observations: observations.batch_size(),
             actions: actions.dims()[0],
         });
     }
-    if observations.device() != actions.device() {
+    if !observations.is_on_device(&actions.device()) {
         return Err(ActionValueCriticError::DeviceMismatch);
     }
     Ok(())
 }
 
-impl<M, const O: usize, const A: usize, const C: usize> ActionValueCriticNetwork<O, A, C>
+impl<M, const O: usize, const A: usize, const C: usize> ActionValueCriticNetwork<Tensor<O>, A, C>
     for ScalarStateActionCritic<M>
 where
+    Tensor<O>: ObservationBatch,
     M: Module + Forward<Tensor<2>, Output = Tensor<2>>,
 {
-    type ObservationKind = Float;
     type ActionKind = Float;
     type Error = ActionValueCriticError<M::Error>;
 
@@ -188,7 +217,7 @@ where
         const {
             assert!(C == A + 1, "candidate rank must be action rank + 1");
         }
-        <Self as ActionValueCriticNetwork<O, A, C>>::policy_values(
+        <Self as ActionValueCriticNetwork<Tensor<O>, A, C>>::policy_values(
             self,
             observations,
             &actions.clone().unsqueeze_dim::<C>(1),
@@ -262,7 +291,7 @@ where
         candidate_actions: &Tensor<C>,
     ) -> Result<Tensor<3>, Self::Error> {
         let frozen = Self::new(self.module.clone().set_require_grad(false));
-        <Self as ActionValueCriticNetwork<O, A, C>>::policy_values(
+        <Self as ActionValueCriticNetwork<Tensor<O>, A, C>>::policy_values(
             &frozen,
             observations,
             candidate_actions,
@@ -271,14 +300,13 @@ where
 }
 
 /// Adapts a model returning Float `[batch_size, action_count]` to scalar Int replay and candidate actions.
-/// Observations preserve the model's native input kind and dtype. The model performs any required preprocessing.
+/// Works for any [`ObservationBatch`] (tensors, tuples, or custom batches). The model performs any required preprocessing.
 #[derive(Clone, Debug)]
-pub struct DiscreteVectorHeadCritic<M: Module, K: Basic = Float> {
+pub struct DiscreteVectorHeadCritic<M: Module> {
     module: M,
-    _kind: std::marker::PhantomData<K>,
 }
 
-impl<M: Module, K: Basic> Module for DiscreteVectorHeadCritic<M, K> {
+impl<M: Module> Module for DiscreteVectorHeadCritic<M> {
     fn collect_devices(&self, devices: Vec<Device>) -> Vec<Device> {
         self.module.collect_devices(devices)
     }
@@ -312,49 +340,45 @@ impl<M: Module, K: Basic> Module for DiscreteVectorHeadCritic<M, K> {
     }
 }
 
-impl<M: Module, K: Basic> DiscreteVectorHeadCritic<M, K> {
+impl<M: Module> DiscreteVectorHeadCritic<M> {
     /// Owns the model used to evaluate one value per discrete action.
     pub fn new(module: M) -> Self {
-        Self {
-            module,
-            _kind: std::marker::PhantomData,
-        }
+        Self { module }
     }
 }
 
-impl<M, K: Basic, const O: usize> ActionValueCriticNetwork<O, 2, 3>
-    for DiscreteVectorHeadCritic<M, K>
+impl<M, O: ObservationBatch> ActionValueCriticNetwork<O, 2, 3> for DiscreteVectorHeadCritic<M>
 where
-    M: Module + Forward<Tensor<O, K>, Output = Tensor<2>>,
+    M: Module + Forward<O, Output = Tensor<2>>,
 {
-    type ObservationKind = K;
     type ActionKind = Int;
     type Error = ActionValueCriticError<M::Error>;
 
     /// Gathers Int actions `[batch_size, 1]` from Float model values `[batch_size, action_count]`, returning `[batch_size, 1]`.
-    /// Observations `[batch_size, ...observation_shape]` retain their native kind and dtype. Inputs must share a device.
+    /// Observations `[batch_size, ...observation_shape]` retain their native kinds and dtypes. Inputs must share a device.
     fn replay_values(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &O,
         actions: &Tensor<2, Int>,
     ) -> Result<Tensor<2>, Self::Error> {
-        validate_critic_inputs(observations, actions)?;
-        if actions.dims()[1] != 1 {
-            return Err(ActionValueCriticError::ShapeMismatch {
-                expected: vec![actions.dims()[0], 1],
-                actual: actions.dims().to_vec(),
-            });
-        }
-
         self.policy_values(observations, &actions.clone().unsqueeze_dim::<3>(1))
             .map(|values| values.squeeze_dim(1))
+            .map_err(|error| match error {
+                ActionValueCriticError::ShapeMismatch { .. } if actions.dims()[1] != 1 => {
+                    ActionValueCriticError::ShapeMismatch {
+                        expected: vec![actions.dims()[0], 1],
+                        actual: actions.dims().to_vec(),
+                    }
+                }
+                other => other,
+            })
     }
 
     /// Gathers Int candidates `[batch_size, candidate_count, 1]` from Float model values `[batch_size, action_count]`.
     /// Returns `[batch_size, candidate_count, 1]`. Preserves native observations and model gradients; reads one bounds-check Boolean to the host.
     fn policy_values(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &O,
         candidate_actions: &Tensor<3, Int>,
     ) -> Result<Tensor<3>, Self::Error> {
         validate_critic_inputs(observations, candidate_actions)?;
@@ -399,7 +423,7 @@ where
     /// Discrete indices have no action gradients. Policy expectation weights retain their separate gradient paths.
     fn actor_values(
         &self,
-        observations: &Tensor<O, K>,
+        observations: &O,
         candidate_actions: &Tensor<3, Int>,
     ) -> Result<Tensor<3>, Self::Error> {
         self.policy_values(observations, candidate_actions)
@@ -525,9 +549,9 @@ impl<N: Module> ActionValueCritic<N> {
 
     /// Evaluates online observations `[batch_size, ...observation_shape]` and replay actions `[batch_size, ...action_shape]`.
     /// Returns Float `[batch_size, 1]`, retaining critic gradients and the network's input dtype and device requirements.
-    pub fn online_replay_values<const O: usize, const A: usize, const C: usize>(
+    pub fn online_replay_values<O: ObservationBatch, const A: usize, const C: usize>(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &O,
         actions: &Tensor<A, N::ActionKind>,
     ) -> Result<Tensor<2>, N::Error>
     where
@@ -538,9 +562,9 @@ impl<N: Module> ActionValueCritic<N> {
 
     /// Evaluates observations and candidates `[batch_size, candidate_count, ...action_shape]` with the network's native input requirements.
     /// Returns Float `[batch_size, candidate_count, 1]`, preserving action gradients and excluding critic-parameter gradients.
-    pub fn online_actor_values<const O: usize, const A: usize, const C: usize>(
+    pub fn online_actor_values<O: ObservationBatch, const A: usize, const C: usize>(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &O,
         actions: &Tensor<C, N::ActionKind>,
     ) -> Result<Tensor<3>, N::Error>
     where
@@ -551,9 +575,9 @@ impl<N: Module> ActionValueCritic<N> {
 
     /// Evaluates target observations and candidates `[batch_size, candidate_count, ...action_shape]` with the network's native input requirements.
     /// Returns detached Float `[batch_size, candidate_count, 1]`; observations retain their documented batch and event axes.
-    pub fn target_policy_values<const O: usize, const A: usize, const C: usize>(
+    pub fn target_policy_values<O: ObservationBatch, const A: usize, const C: usize>(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &O,
         actions: &Tensor<C, N::ActionKind>,
     ) -> Result<Tensor<3>, N::Error>
     where
@@ -566,9 +590,9 @@ impl<N: Module> ActionValueCritic<N> {
 
     /// Evaluates target observations and replay actions `[batch_size, ...action_shape]` with the network's native input requirements.
     /// Returns detached Float `[batch_size, 1]`; observations retain their documented batch and event axes.
-    pub fn target_replay_values<const O: usize, const A: usize, const C: usize>(
+    pub fn target_replay_values<O: ObservationBatch, const A: usize, const C: usize>(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &O,
         actions: &Tensor<A, N::ActionKind>,
     ) -> Result<Tensor<2>, N::Error>
     where
@@ -753,8 +777,7 @@ mod tests {
         fail: bool,
     }
 
-    impl ActionValueCriticNetwork for CustomNetwork {
-        type ObservationKind = Int;
+    impl ActionValueCriticNetwork<Tensor<2, Int>> for CustomNetwork {
         type ActionKind = Float;
         type Error = CustomError;
 
@@ -836,7 +859,7 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .online_replay_values::<2, 2, 3>(&observations, &actions)
+                    .online_replay_values::<_, 2, 3>(&observations, &actions)
                     .unwrap()
             ),
             [5.0]
@@ -844,13 +867,13 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .target_policy_values::<2, 2, 3>(&observations, &candidates)
+                    .target_policy_values::<_, 2, 3>(&observations, &candidates)
                     .unwrap()
             ),
             [5.0, 6.0]
         );
         let gradients = critic
-            .online_actor_values::<2, 2, 3>(&observations, &candidates)
+            .online_actor_values::<_, 2, 3>(&observations, &candidates)
             .unwrap()
             .sum()
             .backward();
@@ -864,7 +887,7 @@ mod tests {
                 .is_none()
         );
         let loss = critic
-            .online_replay_values::<2, 2, 3>(&observations, &actions)
+            .online_replay_values::<_, 2, 3>(&observations, &actions)
             .unwrap()
             .sum();
         critic
@@ -882,7 +905,7 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            failing.online_replay_values::<2, 2, 3>(&observations, &actions),
+            failing.online_replay_values::<_, 2, 3>(&observations, &actions),
             Err(CustomError)
         ));
     }
@@ -914,7 +937,7 @@ mod tests {
             let observations = Tensor::from_data([[1.0f64, 2.0], [3.0, 4.0]], (&device, dtype));
             let candidates =
                 Tensor::from_data([[[10.0f64], [20.0]], [[30.0], [40.0]]], (&device, dtype));
-            let values = <_ as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+            let values = <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
                 &critic,
                 &observations,
                 &candidates,
@@ -925,7 +948,7 @@ mod tests {
             assert_eq!(values.device(), device);
             assert_eq!(numbers(values), [13.0, 23.0, 37.0, 47.0]);
             let actions = Tensor::from_data([[10.0f64], [30.0]], (&device, dtype));
-            let values = <_ as ActionValueCriticNetwork<2, 2, 3>>::replay_values(
+            let values = <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::replay_values(
                 &critic,
                 &observations,
                 &actions,
@@ -946,7 +969,7 @@ mod tests {
         let candidates = Tensor::ones([2, 2, 2, 2, 2, 2, 2], &device);
         assert_eq!(
             numbers(
-                <_ as ActionValueCriticNetwork<2, 6, 7>>::policy_values(
+                <_ as ActionValueCriticNetwork<Tensor<2>, 6, 7>>::policy_values(
                     &critic,
                     &observations,
                     &candidates
@@ -958,7 +981,7 @@ mod tests {
         let actions = Tensor::ones([2, 2, 2, 2, 2, 2], &device);
         assert_eq!(
             numbers(
-                <_ as ActionValueCriticNetwork<2, 6, 7>>::replay_values(
+                <_ as ActionValueCriticNetwork<Tensor<2>, 6, 7>>::replay_values(
                     &critic,
                     &observations,
                     &actions
@@ -978,7 +1001,7 @@ mod tests {
         let critic = ScalarStateActionCritic::new(model);
         let observations = Tensor::from_data([[1.0f64, 2.0]], (&device, DType::F64)).require_grad();
         let actions = Tensor::from_data([[[3.0f64], [4.0]]], (&device, DType::F64)).require_grad();
-        let gradients = <_ as ActionValueCriticNetwork<2, 2, 3>>::actor_values(
+        let gradients = <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::actor_values(
             &critic,
             &observations,
             &actions,
@@ -990,7 +1013,7 @@ mod tests {
         assert_eq!(numbers(observations.grad(&gradients).unwrap()), [2.0, 2.0]);
         assert!(weight.grad(&gradients).is_none());
         let replay_actions = Tensor::from_data([[3.0f64]], (&device, DType::F64));
-        let gradients = <_ as ActionValueCriticNetwork<2, 2, 3>>::replay_values(
+        let gradients = <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::replay_values(
             &critic,
             &observations,
             &replay_actions,
@@ -1039,7 +1062,7 @@ mod tests {
         let critic = DiscreteVectorHeadCritic::new(SumModel {
             weight: Param::from_tensor(weight.clone()),
         });
-        let observations = Tensor::from_data([[1.0f32, 2.0]], &device);
+        let observations = Tensor::<2>::from_data([[1.0f32, 2.0]], &device);
         let candidates = Tensor::<3, Int>::from_data([[[0i64], [1], [2]]], &device);
         let values = critic.actor_values(&observations, &candidates).unwrap();
         assert!(!values.is_require_grad());
@@ -1065,10 +1088,10 @@ mod tests {
                 .unwrap();
             assert_eq!(critic.target_network.module.weight.id, id);
             assert!(!critic.target_network.module.weight.val().is_require_grad());
-            let observations = Tensor::ones([1, 2], (&device, dtype));
+            let observations = Tensor::<2>::ones([1, 2], (&device, dtype));
             let actions = Tensor::ones([1, 1], (&device, dtype));
             let loss = critic
-                .online_replay_values::<2, 2, 3>(&observations, &actions)
+                .online_replay_values::<_, 2, 3>(&observations, &actions)
                 .unwrap()
                 .sum();
             critic
@@ -1094,17 +1117,17 @@ mod tests {
             assert_eq!(numbers(critic.target_network.module.weight.val()), [0.5; 3]);
             let candidates = Tensor::ones([1, 2, 1], (&device, dtype)).require_grad();
             let values = critic
-                .target_policy_values::<2, 2, 3>(&observations, &candidates)
+                .target_policy_values::<_, 2, 3>(&observations, &candidates)
                 .unwrap();
             assert!(!values.is_require_grad());
             assert_eq!(numbers(values), [1.5; 2]);
             let values = critic
-                .target_replay_values::<2, 2, 3>(&observations, &actions)
+                .target_replay_values::<_, 2, 3>(&observations, &actions)
                 .unwrap();
             assert!(!values.is_require_grad());
             assert_eq!(numbers(values), [1.5]);
             let values = critic
-                .online_actor_values::<2, 2, 3>(&observations, &candidates)
+                .online_actor_values::<_, 2, 3>(&observations, &candidates)
                 .unwrap();
             assert_eq!(
                 numbers(candidates.grad(&values.sum().backward()).unwrap()),
@@ -1175,7 +1198,7 @@ mod tests {
         let critic = ScalarStateActionCritic::new(model);
         let observations = Tensor::ones([2, 2], &device);
         assert!(matches!(
-            <_ as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+            <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
                 &critic,
                 &observations,
                 &Tensor::ones([1, 2, 1], &device)
@@ -1183,7 +1206,7 @@ mod tests {
             Err(ActionValueCriticError::BatchMismatch { .. })
         ));
         assert!(matches!(
-            <_ as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+            <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
                 &critic,
                 &observations,
                 &Tensor::zeros([2, 0, 1], &device)
@@ -1191,7 +1214,7 @@ mod tests {
             Err(ActionValueCriticError::EmptyInput)
         ));
         assert!(matches!(
-            <_ as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+            <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
                 &critic,
                 &observations,
                 &Tensor::ones([2, 2, 1], (&device, DType::F64))
@@ -1200,7 +1223,7 @@ mod tests {
         ));
         let wrong_output = ScalarStateActionCritic::new(burn::nn::Relu);
         assert!(matches!(
-            <_ as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+            <_ as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
                 &wrong_output,
                 &observations,
                 &Tensor::ones([2, 2, 1], &device)
@@ -1228,15 +1251,15 @@ mod tests {
             .learning_rate(0.01)
             .build()
             .unwrap();
-        let observations = Tensor::from_data([[1.0f32, 2.0]], &device);
+        let observations = Tensor::<2>::from_data([[1.0f32, 2.0]], &device);
         let actions = Tensor::from_data([[3.0f32]], &device);
         let initial_target = numbers(
             critic
-                .target_replay_values::<2, 2, 3>(&observations, &actions)
+                .target_replay_values::<_, 2, 3>(&observations, &actions)
                 .unwrap(),
         );
         let online = critic
-            .online_replay_values::<2, 2, 3>(&observations, &actions)
+            .online_replay_values::<_, 2, 3>(&observations, &actions)
             .unwrap();
         assert_eq!(numbers(online.clone()), initial_target);
         critic
@@ -1245,7 +1268,7 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .target_replay_values::<2, 2, 3>(&observations, &actions)
+                    .target_replay_values::<_, 2, 3>(&observations, &actions)
                     .unwrap()
             ),
             initial_target
@@ -1254,12 +1277,12 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .target_replay_values::<2, 2, 3>(&observations, &actions)
+                    .target_replay_values::<_, 2, 3>(&observations, &actions)
                     .unwrap()
             ),
             numbers(
                 critic
-                    .online_replay_values::<2, 2, 3>(&observations, &actions)
+                    .online_replay_values::<_, 2, 3>(&observations, &actions)
                     .unwrap()
             )
         );
@@ -1339,5 +1362,22 @@ mod tests {
                     | ActionValueCriticError::DTypeMismatch { .. })
             ));
         }
+    }
+
+    #[test]
+    fn critic_validation_rejects_mismatched_tuple_field_batch_sizes() {
+        let device = Device::flex();
+        let mismatched = (
+            Tensor::<2>::ones([2, 1], &device),
+            Tensor::<2>::ones([3, 1], &device),
+        );
+        let actions = Tensor::<2>::ones([2, 1], &device);
+        assert!(matches!(
+            validate_critic_inputs::<(), _, 2, Float>(&mismatched, &actions),
+            Err(ActionValueCriticError::BatchMismatch {
+                observations: 3,
+                actions: 2,
+            })
+        ));
     }
 }

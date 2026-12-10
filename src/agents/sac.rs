@@ -5,7 +5,7 @@ mod replay;
 pub use replay::SACReplayError;
 
 use bon::bon;
-use burn::tensor::kind::{Basic, TensorKind};
+use burn::tensor::kind::TensorKind;
 use burn::{
     module::{Module, Param},
     optim::{GradientsParams, ModuleOptimizer},
@@ -26,15 +26,204 @@ use crate::{
     buffers::experience_replay::{
         ExperienceReplayError, ReplayStorageError, validate_replay_alignment,
     },
+    distributions::DifferentiableExpectation,
     gym::{MultiGym, MultiGymStepInfo},
-    models::probabilistic_model::ExpectationPolicy,
+    models::{
+        DuelingMLP, Forward, MLP, MaskedLogits,
+        probabilistic_model::{ExpectationPolicy, ProbabilisticPolicyModel},
+    },
     objectives::{bellman_targets, clipped_value_loss},
-    observation_batch::{ObservationBatch, ObservationBatchError},
+    observation_batch::{LegalActionMaskedObservation, ObservationBatch, ObservationBatchError},
     parameter_schedule::{ParameterSchedule, ScheduleProgress, ScheduleProgressError},
-    spaces::{ActionMap, ObservationSpace, Shape},
+    spaces::{ActionMap, ActionSpace, Discrete, ObservationSpace, Shape, SpaceError},
     tensor_operations::transfer_bool_tensor,
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
+
+/// Supplies warmup action sampling and action-selection validation for a SAC policy model.
+///
+/// The default implementation samples uniformly from `action_space` and accepts all valid
+/// observations. Built-in [`MLP`] and [`DuelingMLP`] implement this trait automatically;
+/// [`MaskedLogits`] overrides it for [`Discrete`] action spaces to sample uniformly among legal
+/// actions and reject rows with no legal actions during action selection.
+pub trait SACPolicyModel<O: ObservationBatch, AS: ActionSpace<A>, const A: usize = 2> {
+    /// Samples warmup actions `[batch_size, ...action_shape]` before optimization starts.
+    fn sample_warmup_actions(
+        &self,
+        observations: &O,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        action_space.sample_batch(observations.batch_size(), device)
+    }
+
+    /// Validates that `observations` permit selecting an environment action.
+    fn validate_action_selection(&self, _observations: &O) -> Result<(), AS::Error> {
+        Ok(())
+    }
+
+    /// Returns an optional Bool candidate validity mask `[batch_size, candidate_count, 1]` where
+    /// `true` marks legal candidates and `false` marks candidates excluded from expectation arithmetic.
+    fn candidate_mask(&self, _observations: &O) -> Option<Tensor<3, Bool>> {
+        None
+    }
+
+    /// Returns an optional observation-dependent default target entropy for automatic SAC tuning.
+    /// Returning `Ok(None)` falls back to [`ExpectationPolicy::default_target_entropy`].
+    fn default_target_entropy(&self, _observations: &O) -> Result<Option<f64>, AS::Error> {
+        Ok(None)
+    }
+}
+
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for MLP {}
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for DuelingMLP {}
+
+/// Validates that every row in Bool legal-action mask `[batch_size, action_count]` has at least one legal action.
+fn validate_non_empty_legal_action_mask(mask: &Tensor<2, Bool>) -> Result<(), SpaceError> {
+    let flags = mask
+        .clone()
+        .any_dim(1)
+        .into_data()
+        .convert::<bool>()
+        .try_to_vec::<bool>()
+        .unwrap_or_default();
+    if let Some((row, _)) = flags.iter().enumerate().find(|(_, legal)| !**legal) {
+        return Err(SpaceError::EmptyLegalActionMask { row });
+    }
+    Ok(())
+}
+
+impl<M, O: ObservationBatch> SACPolicyModel<LegalActionMaskedObservation<O>, Discrete, 2>
+    for MaskedLogits<M>
+{
+    fn sample_warmup_actions(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+        action_space: &Discrete,
+        device: &Device,
+    ) -> Result<Tensor<2, burn::tensor::Int>, SpaceError> {
+        self.validate_action_selection(observations)?;
+        let mask = transfer_bool_tensor(observations.legal_action_mask.clone(), device);
+        action_space.sample_batch_masked(&mask)
+    }
+
+    fn validate_action_selection(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Result<(), SpaceError> {
+        validate_non_empty_legal_action_mask(&observations.legal_action_mask)
+    }
+
+    fn candidate_mask(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Option<Tensor<3, Bool>> {
+        Some(observations.legal_action_mask.clone().unsqueeze_dim::<3>(2))
+    }
+
+    fn default_target_entropy(
+        &self,
+        observations: &LegalActionMaskedObservation<O>,
+    ) -> Result<Option<f64>, SpaceError> {
+        self.validate_action_selection(observations)?;
+        let counts = observations
+            .legal_action_mask
+            .clone()
+            .int()
+            .sum_dim(1)
+            .into_data()
+            .convert::<i64>()
+            .try_to_vec::<i64>()
+            .unwrap_or_default();
+        if counts.is_empty() {
+            return Ok(None);
+        }
+        let sum: f64 = counts.iter().map(|&k| 0.98 * (k as f64).ln()).sum();
+        Ok(Some(sum / counts.len() as f64))
+    }
+}
+
+/// Zeroes illegal candidate entries in `[batch_size, candidate_count, 1]` before casts,
+/// critic aggregation, or entropy scaling can produce nonfinite intermediates.
+fn mask_illegal_candidates(tensor: Tensor<3>, illegal: Option<&Tensor<3, Bool>>) -> Tensor<3> {
+    match illegal {
+        Some(mask) if mask.dims() == tensor.dims() => {
+            let mask = transfer_bool_tensor(mask.clone(), &tensor.device());
+            tensor.mask_fill(mask, 0.0)
+        }
+        _ => tensor,
+    }
+}
+
+/// Expectation policy extended with SAC warmup action sampling and action-selection validation.
+pub trait SACPolicy<AS: ActionSpace<A>, const A: usize = 2, const L: usize = 2, const C: usize = 3>:
+    ExpectationPolicy<L, C>
+{
+    /// Samples warmup actions `[batch_size, ...action_shape]` before optimization starts.
+    fn sample_warmup_actions(
+        &self,
+        observations: &Self::Observation,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        action_space.sample_batch(observations.batch_size(), device)
+    }
+
+    /// Validates that `observations` permit selecting an environment action.
+    fn validate_action_selection(
+        &self,
+        _observations: &Self::Observation,
+    ) -> Result<(), AS::Error> {
+        Ok(())
+    }
+
+    /// Returns an optional Bool candidate validity mask `[batch_size, candidate_count, 1]`.
+    fn candidate_mask(&self, _observations: &Self::Observation) -> Option<Tensor<3, Bool>> {
+        None
+    }
+
+    /// Returns an optional observation-dependent default target entropy for automatic SAC tuning.
+    fn sac_default_target_entropy(
+        &self,
+        _observations: &Self::Observation,
+    ) -> Result<Option<f64>, AS::Error> {
+        Ok(None)
+    }
+}
+
+impl<M, D, O, AS, const P: usize, const A: usize, const L: usize, const C: usize>
+    SACPolicy<AS, A, L, C> for ProbabilisticPolicyModel<(M, D, (O, Tensor<P>, Tensor<L>))>
+where
+    O: ObservationBatch,
+    AS: ActionSpace<A>,
+    M: Module + Forward<O, Output = Tensor<P>> + SACPolicyModel<O, AS, A>,
+    D: DifferentiableExpectation<P, L, C> + Debug,
+{
+    fn sample_warmup_actions(
+        &self,
+        observations: &Self::Observation,
+        action_space: &AS,
+        device: &Device,
+    ) -> Result<Tensor<A, AS::Kind>, AS::Error> {
+        self.module()
+            .sample_warmup_actions(observations, action_space, device)
+    }
+
+    fn validate_action_selection(&self, observations: &Self::Observation) -> Result<(), AS::Error> {
+        self.module().validate_action_selection(observations)
+    }
+
+    fn candidate_mask(&self, observations: &Self::Observation) -> Option<Tensor<3, Bool>> {
+        self.module().candidate_mask(observations)
+    }
+
+    fn sac_default_target_entropy(
+        &self,
+        observations: &Self::Observation,
+    ) -> Result<Option<f64>, AS::Error> {
+        self.module().default_target_entropy(observations)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SACConfigurationError {
@@ -292,8 +481,8 @@ struct SACCollectionEntropy {
     change_weight: f64,
 }
 
-struct SACStoredTimestep<I, const O: usize, K: Basic> {
-    next_observations: Tensor<O, K>,
+struct SACStoredTimestep<I, O: ObservationBatch> {
+    next_observations: O,
     log_entry: SACCollectionLogEntry<I>,
 }
 
@@ -417,27 +606,25 @@ pub struct SACModelGroup<P, N, O = Tensor<2>, A = Tensor<2>, L = Tensor<2>, C = 
 impl<
     P: Module,
     N: Module,
-    K: Autodiff,
+    O: ObservationBatch,
     H: Autodiff,
-    const O: usize,
     const A: usize,
     const L: usize,
     const C: usize,
-> SACModelTypes for SACModelGroup<P, N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>>
+> SACModelTypes for SACModelGroup<P, N, O, Tensor<A, H>, Tensor<L>, Tensor<C, H>>
 where
-    Tensor<O, K>: ObservationBatch,
     DType: Cast<A, H, OutputKind = H>,
 {
     type Policy = P;
     type Critic = N;
-    type Observation = Tensor<O, K>;
+    type Observation = O;
     type Action = Tensor<A, H>;
     type PolicyAction = Tensor<L>;
     type Candidates = Tensor<C, H>;
-    type Replay = SACReplay<O, A, K, H>;
+    type Replay = SACReplay<O, A, H>;
 }
 
-/// Infers a SAC model group from a concrete policy, critic, and native execution tensors supplied to the builder.
+/// Infers a SAC model group from a concrete policy, critic, and native execution types supplied to the builder.
 pub trait SACPolicyModelTypes<N: Module, O, A, L, C>: Module {
     type ModelGroup: SACModelTypes<Policy = Self, Critic = N>;
 }
@@ -445,18 +632,16 @@ pub trait SACPolicyModelTypes<N: Module, O, A, L, C>: Module {
 impl<
     P: Module,
     N: Module,
-    K: Autodiff,
+    O: ObservationBatch,
     H: Autodiff,
-    const O: usize,
     const A: usize,
     const L: usize,
     const C: usize,
-> SACPolicyModelTypes<N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>> for P
+> SACPolicyModelTypes<N, O, Tensor<A, H>, Tensor<L>, Tensor<C, H>> for P
 where
-    Tensor<O, K>: ObservationBatch,
     DType: Cast<A, H, OutputKind = H>,
 {
-    type ModelGroup = SACModelGroup<P, N, Tensor<O, K>, Tensor<A, H>, Tensor<L>, Tensor<C, H>>;
+    type ModelGroup = SACModelGroup<P, N, O, Tensor<A, H>, Tensor<L>, Tensor<C, H>>;
 }
 
 /// Owns SAC models through an associated-type group; environment spaces and action rank remain explicit.
@@ -495,16 +680,7 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
     /// Models and automatic log alpha must use the optimization device. Critic outputs and environment rewards must use dtype.
     /// Rejects invalid sizes, ranks, dtypes, devices, learning rates, and parameter ranges.
     #[builder]
-    pub fn new<
-        P,
-        N,
-        PE: Debug,
-        CE: Debug,
-        SE: Debug,
-        const O: usize,
-        const L: usize,
-        const C: usize,
-    >(
+    pub fn new<P, N, PE: Debug, CE: Debug, SE: Debug, const L: usize, const C: usize>(
         policy: P,
         #[builder(into)] actor_optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
@@ -528,26 +704,18 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
         #[builder(default = DType::F32)] dtype: DType,
     ) -> Result<Self, SACConfigurationError>
     where
-        OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
+        OS: ObservationSpace,
         AS: ActionMap<L, A, Error = SE>,
-        N::ObservationKind: Autodiff,
-        Tensor<O, N::ObservationKind>: ObservationBatch,
         AS::Kind: Autodiff,
         Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
         DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
         P: Module
-            + ExpectationPolicy<
-                L,
-                C,
-                Observation = Tensor<O, N::ObservationKind>,
-                CandidateKind = AS::Kind,
-                Error = PE,
-            >,
-        N: ActionValueCriticNetwork<O, A, C, ActionKind = AS::Kind, Error = CE>,
+            + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
+        N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind, Error = CE>,
         GE: Debug,
         P: SACPolicyModelTypes<
                 N,
-                Tensor<O, N::ObservationKind>,
+                OS::Batch,
                 Tensor<A, AS::Kind>,
                 Tensor<L>,
                 Tensor<C, AS::Kind>,
@@ -557,7 +725,7 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
     {
         const {
             assert!(
-                O >= 2 && A >= 2 && L >= 2 && C == A + 1,
+                A >= 2 && L >= 2 && C == A + 1,
                 "SAC requires batch and event axes; candidates add one axis to actions"
             );
         }
@@ -602,7 +770,7 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
             }
         }
 
-        space_storage_shape::<O>("observation", observation_space.shape(), replay_capacity)?;
+        validate_observation_shape(&observation_space.shape())?;
         space_storage_shape::<A>("action", action_space.shape(), replay_capacity)?;
         space_storage_shape::<L>(
             "policy action",
@@ -654,21 +822,13 @@ impl<
     PE: Debug,
     CE: Debug,
     SE: Debug,
-    const O: usize,
     const A: usize,
     const L: usize,
     const C: usize,
 >
     SACAgent<
         'a,
-        SACModelGroup<
-            P,
-            N,
-            Tensor<O, N::ObservationKind>,
-            Tensor<A, AS::Kind>,
-            Tensor<L>,
-            Tensor<C, AS::Kind>,
-        >,
+        SACModelGroup<P, N, OS::Batch, Tensor<A, AS::Kind>, Tensor<L>, Tensor<C, AS::Kind>>,
         OS,
         AS,
         GE,
@@ -676,22 +836,14 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A, Error = SE>,
-    Tensor<O, N::ObservationKind>: ObservationBatch,
     AS::Kind: Autodiff,
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
     P: Module
-        + ExpectationPolicy<
-            L,
-            C,
-            Observation = Tensor<O, N::ObservationKind>,
-            CandidateKind = AS::Kind,
-            Error = PE,
-        >,
-    N::ObservationKind: Autodiff,
-    N: ActionValueCriticNetwork<O, A, C, ActionKind = AS::Kind, Error = CE>,
+        + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind, Error = PE>,
+    N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind, Error = CE>,
     GE: Debug,
 {
     pub fn get_action_space(&self) -> &AS {
@@ -712,13 +864,16 @@ where
         &self.critics
     }
 
-    /// Selects modal environment actions `[batch_size, ...action_shape]` from observations `[batch_size, ...observation_shape]`.
-    /// Preserves observation kind and dtype, transfers to the optimization device, and detaches returned actions. Models perform conversions.
+    /// Selects modal environment actions `[batch_size, ...action_shape]` from observations.
+    /// Preserves observation structure and dtypes, transfers to the optimization device, and detaches returned actions. Models perform conversions.
     pub fn act_deterministic(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
+        self.policy
+            .validate_action_selection(observations)
+            .map_err(SACError::SpaceError)?;
 
         let latent = self
             .policy
@@ -729,30 +884,48 @@ where
             )
             .map_err(SACError::PolicyError)?;
 
-        self.decode_actions(latent, observations.dims()[0])
+        self.decode_actions(latent, observations.batch_size())
     }
 
-    /// Validates rank-O observations `[batch_size, ...observation_shape]`, preserving native kind, dtype, and device.
+    /// Validates observations against the observation space shape, preserving native dtypes and devices.
     fn validate_observations(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<(), SACError<PE, GE, SE, CE>> {
-        let mut expected = vec![observations.dims()[0]];
-        expected.extend(
-            self.observation_space
-                .shape()
-                .as_leaf()
-                .ok_or(SACConfigurationError::NonLeafShape)?,
-        );
-        if observations.dims()[0] == 0 {
+        observations.validate().map_err(|error| match error {
+            ObservationBatchError::DeviceMismatch => SACError::Device {
+                field: "observations",
+            },
+            other => SACError::ObservationBatchError(other),
+        })?;
+        let batch_size = observations.batch_size();
+        if batch_size == 0 {
             return Err(SACError::EmptyBatch);
         }
-        if observations.dims().to_vec() != expected {
-            return Err(SACError::Shape {
-                field: "observations",
-                expected,
-                actual: observations.dims().to_vec(),
-            });
+        let expected_shape = self.observation_space.shape();
+        let actual_shape = observations.item_shape();
+        if actual_shape != expected_shape {
+            if let (Some(expected_leaf), Some(actual_leaf)) =
+                (expected_shape.as_leaf(), actual_shape.as_leaf())
+            {
+                let mut expected = vec![batch_size];
+                expected.extend(expected_leaf);
+                let mut actual = vec![batch_size];
+                actual.extend(actual_leaf);
+                return Err(SACError::Shape {
+                    field: "observations",
+                    expected,
+                    actual,
+                });
+            }
+            return Err(
+                SACReplayError::Storage(ReplayStorageError::ShapeTreeMismatch {
+                    field: "observations",
+                    expected: expected_shape,
+                    actual: actual_shape,
+                })
+                .into(),
+            );
         }
         Ok(())
     }
@@ -799,13 +972,16 @@ where
         Ok(actions.without_autodiff())
     }
 
-    /// Samples detached environment actions `[batch_size, ...action_shape]` from rank-O observations `[batch_size, ...observation_shape]`.
-    /// Preserves observation kind and dtype while transferring to the optimization device; models perform input conversions.
+    /// Samples detached environment actions `[batch_size, ...action_shape]` from observations.
+    /// Preserves observation structure and dtypes while transferring to the optimization device; models perform input conversions.
     fn stochastic_action(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         self.validate_observations(observations)?;
+        self.policy
+            .validate_action_selection(observations)
+            .map_err(SACError::SpaceError)?;
 
         let latent = self
             .policy
@@ -816,20 +992,23 @@ where
             )
             .map_err(SACError::PolicyError)?;
 
-        self.decode_actions(latent, observations.dims()[0])
+        self.decode_actions(latent, observations.batch_size())
     }
 
-    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise policy samples.
+    /// Selects collection actions `[batch_size, ...action_shape]`: uniform random (or masked
+    /// uniform random for policies such as `MaskedLogits`) before `training_start`, otherwise
+    /// policy samples.
     fn training_actions(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         if self.schedule_progress.elapsed_steps() < self.training_start {
             self.validate_observations(observations)?;
             let actions = self
-                .action_space
-                .sample_batch(
-                    observations.dims()[0],
+                .policy
+                .sample_warmup_actions(
+                    observations,
+                    &self.action_space,
                     &self.replay_storage_config.optimization_device(),
                 )
                 .map_err(SACError::SpaceError)?;
@@ -849,22 +1028,30 @@ where
     /// Reduces policy candidates after critic aggregation; truncation alone retains bootstrapping. All statistics use dtype and the optimization device.
     fn compute_bellman_targets(
         &self,
-        batch: &SACOptimizationBatch<O, A, N::ObservationKind, AS::Kind>,
+        batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
     ) -> Result<Tensor<2>, SACError<PE, GE, SE, CE>> {
         let terms = self
             .policy
             .expectation(batch.next_observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
+        let illegal = self
+            .policy
+            .candidate_mask(&batch.next_observations)
+            .map(Tensor::bool_not);
         let actions = terms.actions().clone().without_autodiff();
-        let logs = terms.log_probabilities().clone().detach().cast(self.dtype);
-        let weights = terms.weights().clone().detach().cast(self.dtype);
+        let logs =
+            mask_illegal_candidates(terms.log_probabilities().clone().detach(), illegal.as_ref())
+                .cast(self.dtype);
+        let weights = mask_illegal_candidates(terms.weights().clone().detach(), illegal.as_ref())
+            .cast(self.dtype);
 
         let values = self
             .critics
             .iter()
             .map(|critic| {
                 critic
-                    .target_policy_values::<O, A, C>(&batch.next_observations, &actions)
+                    .target_policy_values::<OS::Batch, A, C>(&batch.next_observations, &actions)
+                    .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -902,7 +1089,7 @@ where
     /// Preserves half mean-squared-error and optional clipping around target-network replay values; all statistics use dtype and the optimization device.
     fn optimize_critics(
         &mut self,
-        batch: &SACOptimizationBatch<O, A, N::ObservationKind, AS::Kind>,
+        batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<Vec<Tensor<1>>, SACError<PE, GE, SE, CE>> {
@@ -910,14 +1097,17 @@ where
 
         for critic in &mut self.critics {
             let predicted = critic
-                .online_replay_values::<O, A, C>(&batch.observations, &batch.actions)
+                .online_replay_values::<OS::Batch, A, C>(&batch.observations, &batch.actions)
                 .map_err(SACError::CriticError)?;
             validate_critic_dtype(&predicted, self.dtype)?;
 
             let loss = match self.q_value_clip {
                 Some(epsilon) => {
                     let anchor = critic
-                        .target_replay_values::<O, A, C>(&batch.observations, &batch.actions)
+                        .target_replay_values::<OS::Batch, A, C>(
+                            &batch.observations,
+                            &batch.actions,
+                        )
                         .map_err(SACError::CriticError)?;
                     validate_critic_dtype(&anchor, self.dtype)?;
                     clipped_value_loss(
@@ -950,7 +1140,7 @@ where
     /// Reduces candidates `[batch_size, candidate_count, 1]` to loss `[1]`; preserves policy/action gradients and excludes critic-parameter gradients.
     fn optimize_actor(
         &mut self,
-        batch: &SACOptimizationBatch<O, A, N::ObservationKind, AS::Kind>,
+        batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
         progress: &ScheduleProgress,
     ) -> Result<SACActorUpdate, SACError<PE, GE, SE, CE>> {
         let learning_rate =
@@ -961,18 +1151,25 @@ where
             .expectation(batch.observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
 
+        let illegal = self
+            .policy
+            .candidate_mask(&batch.observations)
+            .map(Tensor::bool_not);
         let values = self
             .critics
             .iter()
             .map(|critic| {
                 critic
-                    .online_actor_values::<O, A, C>(&batch.observations, terms.actions())
+                    .online_actor_values::<OS::Batch, A, C>(&batch.observations, terms.actions())
+                    .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let values = aggregate_critic_values::<3, 4>(&values, self.aggregation_mode)?;
-        let logs = terms.log_probabilities().clone().cast(self.dtype);
-        let weights = terms.weights().clone().cast(self.dtype);
+        let logs = mask_illegal_candidates(terms.log_probabilities().clone(), illegal.as_ref())
+            .cast(self.dtype);
+        let weights =
+            mask_illegal_candidates(terms.weights().clone(), illegal.as_ref()).cast(self.dtype);
         validate_critic_dtype(&values, self.dtype)?;
 
         let alpha = self
@@ -1025,7 +1222,7 @@ where
     /// Reduces candidates to the entropy constraint `[batch_size, 1]` and loss `[1]`; only log alpha receives gradients.
     fn optimize_temperature(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         log_probabilities: &Tensor<3>,
         weights: &Tensor<3>,
         progress: &ScheduleProgress,
@@ -1047,10 +1244,17 @@ where
 
                 let target = match target_entropy_schedule {
                     Some(schedule) => self.schedule_progress.parameter(schedule.as_ref()),
-                    None => self
+                    None => match self
                         .policy
-                        .default_target_entropy(observations.clone())
-                        .map_err(SACError::PolicyError)?,
+                        .sac_default_target_entropy(observations)
+                        .map_err(SACError::SpaceError)?
+                    {
+                        Some(target) => target,
+                        None => self
+                            .policy
+                            .default_target_entropy(observations.clone())
+                            .map_err(SACError::PolicyError)?,
+                    },
                 };
                 if !target.is_finite() {
                     return Err(SACConfigurationError::InvalidTargetEntropySchedule.into());
@@ -1139,11 +1343,11 @@ where
         Ok(())
     }
 
-    /// Computes detached collection entropy `[environment_count, 1]` from rank-O native observation batches.
-    /// Random warmup actions receive zero entropy and zero penalty weight. Statistics use compute dtype; observations retain native dtype and kind.
+    /// Computes detached collection entropy `[environment_count, 1]` from native observation batches.
+    /// Random warmup actions receive zero entropy and zero penalty weight. Statistics use compute dtype; observations retain native structure and dtypes.
     fn collection_entropy_metadata(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         environment_count: usize,
         random_actions: bool,
     ) -> Result<SACCollectionEntropy, SACError<PE, GE, SE, CE>> {
@@ -1166,11 +1370,15 @@ where
                 self.samples,
             )
             .map_err(SACError::PolicyError)?;
-        let values = -(terms.log_probabilities().clone().cast(self.dtype)
-            * terms.weights().clone().cast(self.dtype))
-        .sum_dim(1)
-        .squeeze_dim::<2>(1)
-        .detach();
+        let illegal = self
+            .policy
+            .candidate_mask(observations)
+            .map(Tensor::bool_not);
+        let logs = mask_illegal_candidates(terms.log_probabilities().clone(), illegal.as_ref())
+            .cast(self.dtype);
+        let weights =
+            mask_illegal_candidates(terms.weights().clone(), illegal.as_ref()).cast(self.dtype);
+        let values = -(logs * weights).sum_dim(1).squeeze_dim::<2>(1).detach();
 
         Ok(SACCollectionEntropy {
             values,
@@ -1178,21 +1386,21 @@ where
         })
     }
 
-    /// Resets the environment and validates rank-O observations `[num_envs, ...observation_shape]`.
-    /// Preserves native observation kind, dtype, and device. Each learn call starts a new collection sequence.
+    /// Resets the environment and validates observations.
+    /// Preserves native observation structure, dtypes, and devices. Each learn call starts a new collection sequence.
     fn prepare_replay_collection(
         &mut self,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
-    ) -> Result<Tensor<O, N::ObservationKind>, SACError<PE, GE, SE, CE>> {
+    ) -> Result<OS::Batch, SACError<PE, GE, SE, CE>> {
         let count = env.num_envs();
         self.validate_replay_environment_count(count)?;
         let observations = env.reset().map_err(SACError::GymError)?;
         self.validate_observations(&observations)?;
-        if observations.dims()[0] != count {
+        if observations.batch_size() != count {
             return Err(SACError::Shape {
                 field: "environment observations",
                 expected: vec![count],
-                actual: vec![observations.dims()[0]],
+                actual: vec![observations.batch_size()],
             });
         }
 
@@ -1220,26 +1428,14 @@ where
             skip_all
         )
     )]
-    /// Collects one environment batch into replay and replaces observations `[num_envs, ...observation_shape]` with the next collection batch.
+    /// Collects one environment batch into replay and replaces observations with the next collection batch.
     /// Preserves native observations and terminal targets. Returns detached collection rewards `[num_envs, 1]` and episode statistics.
-    fn collect_transitions<const U: usize>(
+    fn collect_transitions(
         &mut self,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
-        observations: &mut Tensor<O, N::ObservationKind>,
+        observations: &mut OS::Batch,
         episodes: &mut SACEpisodeTracker,
-    ) -> Result<SACCollectionLogEntry<I>, SACError<PE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-            + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
-        const {
-            assert!(
-                O == U + 1,
-                "terminal observation rank must omit the batch axis"
-            );
-        }
-
+    ) -> Result<SACCollectionLogEntry<I>, SACError<PE, GE, SE, CE>> {
         let actions = self.training_actions(observations)?;
 
         let step = env.step(actions.clone()).map_err(SACError::GymError)?;
@@ -1250,32 +1446,21 @@ where
     }
 
     /// Validates observation, action, and step shapes before collection.
-    fn validate_timestep<const U: usize>(
+    fn validate_timestep(
         &self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: &Tensor<A, AS::Kind>,
-        step: &MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
-    ) -> Result<usize, SACError<PE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
-        const {
-            assert!(
-                O == U + 1,
-                "terminal observation rank must omit the batch axis"
-            );
-        }
-
-        let count = observations.dims()[0];
+        step: &MultiGymStepInfo<I, OS::Batch>,
+    ) -> Result<usize, SACError<PE, GE, SE, CE>> {
+        let count = observations.batch_size();
         for (field, actual) in [
-            ("observations", observations.dims()[0]),
+            ("observations", observations.batch_size()),
             ("training actions", actions.dims()[0]),
             ("termination flags", step.terminated.len()),
             ("truncation flags", step.truncated.len()),
             ("terminal observations", step.terminal_observations.len()),
             ("environment infos", step.infos.len()),
-            ("environment observations", step.observations.dims()[0]),
+            ("environment observations", step.observations.batch_size()),
             ("environment rewards", step.rewards.dims()[0]),
         ] {
             if actual != count {
@@ -1300,65 +1485,47 @@ where
             });
         }
 
-        for terminal in step.terminal_observations.iter().flatten() {
-            let expected_tree = self.observation_space.shape();
-            let expected = expected_tree
-                .as_leaf()
-                .ok_or(SACConfigurationError::NonLeafShape)?
-                .to_vec();
-            if terminal.dims().to_vec() != expected {
-                return Err(SACError::Shape {
-                    field: "terminal observations",
-                    expected,
-                    actual: terminal.dims().to_vec(),
-                });
-            }
-            if terminal.dtype() != step.observations.dtype() {
-                return Err(SACError::DType {
-                    field: "terminal observations",
-                    expected: step.observations.dtype(),
-                    actual: terminal.dtype(),
-                });
-            }
-            if terminal.device() != step.observations.device() {
-                return Err(SACError::Device {
-                    field: "terminal observations",
-                });
-            }
-        }
-
         Ok(count)
     }
 
-    /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
+    /// Stores one already-validated transition with action shape `[num_envs, ...action_shape]`.
     #[allow(clippy::type_complexity)]
-    fn store_timestep<const U: usize>(
+    fn store_timestep(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: Tensor<A, AS::Kind>,
-        step: MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
         episodes: &mut SACEpisodeTracker,
-    ) -> Result<SACStoredTimestep<I, O, N::ObservationKind>, SACError<PE, GE, SE, CE>>
-    where
-        Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-            + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-        Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    {
-        const {
-            assert!(
-                O == U + 1,
-                "terminal observation rank must omit the batch axis"
-            );
-        }
-
-        let count = observations.dims()[0];
+    ) -> Result<SACStoredTimestep<I, OS::Batch>, SACError<PE, GE, SE, CE>> {
+        let count = observations.batch_size();
         let first_timestep = self.schedule_progress.elapsed_steps();
+        let transition_next_observations =
+            step.transition_next_observations()
+                .map_err(|error| match error {
+                    ObservationBatchError::ShapeMismatch {
+                        expected, actual, ..
+                    } => SACError::Shape {
+                        field: "terminal observations",
+                        expected,
+                        actual,
+                    },
+                    ObservationBatchError::DTypeMismatch {
+                        expected, actual, ..
+                    } => SACError::DType {
+                        field: "terminal observations",
+                        expected,
+                        actual,
+                    },
+                    ObservationBatchError::DeviceMismatch => SACError::Device {
+                        field: "terminal observations",
+                    },
+                    other => SACError::ObservationBatchError(other),
+                })?;
         let entropy = self.collection_entropy_metadata(
             observations,
             count,
             first_timestep < self.training_start,
         )?;
-        let transition_next_observations = step.transition_next_observations()?;
         let MultiGymStepInfo {
             observations: next_observations,
             rewards,
@@ -1380,51 +1547,47 @@ where
             None
         };
         let storage_device = self.replay_storage_config.storage_device();
-        if self.replay.is_none() {
+        let action_dtype = actions.dtype();
+        let insert = SACReplayInsert {
+            observations: observations.clone(),
+            next_observations: transition_next_observations,
+            actions,
+            rewards: rewards.clone(),
+            terminated: Tensor::<2, Bool>::from_data(
+                TensorData::new(terminated.clone(), [count, 1]),
+                &storage_device,
+            ),
+            collection_policy_entropies: entropy.values,
+            entropy_change_weights: Tensor::full(
+                [count, 1],
+                entropy.change_weight,
+                (&storage_device, self.dtype),
+            ),
+            truncated: Tensor::from_data(
+                TensorData::new(truncated.clone(), [count, 1]),
+                &storage_device,
+            ),
+        };
+        if let Some(replay) = self.replay.as_mut() {
+            replay.insert(insert)?;
+        } else {
             let storage = SACReplayStorage::builder()
-                .observation_shape(space_storage_shape::<O>(
-                    "observation",
-                    self.observation_space.shape(),
-                    self.replay_capacity,
-                )?)
+                .sample_observation(observations)
+                .expected_observation_shape(self.observation_space.shape())
                 .action_shape(space_storage_shape::<A>(
                     "action",
                     self.action_space.shape(),
                     self.replay_capacity,
                 )?)
-                .observation_dtype(observations.dtype())
-                .action_dtype(actions.dtype())
+                .action_dtype(action_dtype)
                 .environment_count(count)
                 .dtype(self.dtype)
-                .device(storage_device.clone())
+                .device(storage_device)
                 .build()?;
-            self.replay = Some(SACReplay::new(storage, self.batch_size));
+            let mut replay = SACReplay::new(storage, self.batch_size);
+            replay.insert(insert)?;
+            self.replay = Some(replay);
         }
-
-        self.replay
-            .as_mut()
-            .ok_or(ReplayStorageError::EnvironmentCountNotSet)
-            .map_err(SACReplayError::from)?
-            .insert(SACReplayInsert {
-                observations: observations.clone(),
-                next_observations: transition_next_observations,
-                actions,
-                rewards: rewards.clone(),
-                terminated: Tensor::<2, Bool>::from_data(
-                    TensorData::new(terminated.clone(), [count, 1]),
-                    &storage_device,
-                ),
-                collection_policy_entropies: entropy.values,
-                entropy_change_weights: Tensor::full(
-                    [count, 1],
-                    entropy.change_weight,
-                    (&storage_device, self.dtype),
-                ),
-                truncated: Tensor::from_data(
-                    TensorData::new(truncated.clone(), [count, 1]),
-                    &storage_device,
-                ),
-            })?;
 
         let mut completed_episodes = Vec::new();
         if let Some(reward_values) = reward_values {
@@ -1472,29 +1635,10 @@ where
     }
 }
 
-impl<
-    P,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    const O: usize,
-    const A: usize,
-    const L: usize,
-    const C: usize,
-    const U: usize,
-> Agent<I, A>
+impl<P, N, OS, AS, GE, I, const A: usize, const L: usize, const C: usize> Agent<I, A>
     for SACAgent<
         '_,
-        SACModelGroup<
-            P,
-            N,
-            Tensor<O, N::ObservationKind>,
-            Tensor<A, AS::Kind>,
-            Tensor<L>,
-            Tensor<C, AS::Kind>,
-        >,
+        SACModelGroup<P, N, OS::Batch, Tensor<A, AS::Kind>, Tensor<L>, Tensor<C, AS::Kind>>,
         OS,
         AS,
         GE,
@@ -1502,23 +1646,13 @@ impl<
         A,
     >
 where
-    OS: ObservationSpace<Batch = Tensor<O, N::ObservationKind>>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A>,
     AS::Kind: Autodiff,
     Tensor<A, AS::Kind>: NextRank<Next = Tensor<C, AS::Kind>>,
     DType: Cast<A, AS::Kind, OutputKind = AS::Kind>,
-    Tensor<O, N::ObservationKind>: ObservationBatch<Item = Tensor<U, N::ObservationKind>>
-        + PrevRank<Prev = Tensor<U, N::ObservationKind>>,
-    Tensor<U, N::ObservationKind>: NextRank<Next = Tensor<O, N::ObservationKind>>,
-    P: Module
-        + ExpectationPolicy<
-            L,
-            C,
-            Observation = Tensor<O, N::ObservationKind>,
-            CandidateKind = AS::Kind,
-        >,
-    N::ObservationKind: Autodiff,
-    N: ActionValueCriticNetwork<O, A, C, ActionKind = AS::Kind>,
+    P: Module + SACPolicy<AS, A, L, C, Observation = OS::Batch, CandidateKind = AS::Kind>,
+    N: ActionValueCriticNetwork<OS::Batch, A, C, ActionKind = AS::Kind>,
     P::Error: Debug,
     N::Error: Debug,
     AS::Error: Debug,
@@ -1531,20 +1665,20 @@ where
     type ActContext<'c> = ();
     type TrainingActions = Tensor<A, AS::Kind>;
 
-    /// Selects detached rank-A collection actions `[batch_size, ...action_shape]` from native rank-O observations `[batch_size, ...observation_shape]`.
-    /// Uses uniform random actions before `training_start`, then policy samples; preserves observation kind and dtype.
+    /// Selects detached rank-A collection actions `[batch_size, ...action_shape]` from native observations.
+    /// Uses uniform random actions before `training_start`, then policy samples; preserves observation structure and dtypes.
     fn act_for_training(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
         self.training_actions(observations)
     }
 
-    /// Maps observations `[batch_size, ...observation_shape]` to stochastic policy actions `[batch_size, ...action_shape]`; never uses warmup random actions.
+    /// Maps observations to stochastic policy actions `[batch_size, ...action_shape]`; never uses warmup random actions.
     fn act(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
     ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
         self.stochastic_action(observations)
@@ -1559,8 +1693,8 @@ where
             fields(num_timesteps)
         )
     )]
-    /// Trains with rank-O native observation batches, rank-A environment action batches, and rewards `[num_envs, 1]`.
-    /// Unbatched terminal observations have rank U, with O = U + 1. Preserves terminal targets and native observation kind and dtype.
+    /// Trains with native observation batches, rank-A environment action batches, and rewards `[num_envs, 1]`.
+    /// Preserves terminal targets and native observation structure and dtypes.
     /// Resets the environment for each call, retains replay, and attempts one update per eligible collected transition.
     fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error> {
         self.timestep_episodes = None;
@@ -1580,15 +1714,15 @@ where
         Ok(())
     }
 
-    /// Stores a caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
+    /// Stores a caller-collected batch of transitions with action shape `[num_envs, ...action_shape]`.
     /// Schedules need `training_horizon`.
     fn learn_from_timesteps(
         &mut self,
-        observations: &Tensor<O, N::ObservationKind>,
+        observations: &OS::Batch,
         actions: Tensor<A, AS::Kind>,
-        step: MultiGymStepInfo<I, Tensor<O, N::ObservationKind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<(), Self::Error> {
-        self.validate_replay_environment_count(observations.dims()[0])?;
+        self.validate_replay_environment_count(observations.batch_size())?;
         let count = self.validate_timestep(observations, &actions, &step)?;
         let mut episodes = match self.timestep_episodes.take() {
             Some(episodes) if episodes.returns.len() == count => episodes,
@@ -1672,6 +1806,28 @@ fn validate_sac_configuration(
     }
 
     Ok(())
+}
+
+/// Validates that every leaf in an observation shape tree has nonempty dimensions.
+fn validate_observation_shape(shape: &Shape) -> Result<(), SACConfigurationError> {
+    match shape {
+        Shape::Leaf(dims) => {
+            if dims.contains(&0) {
+                Err(SACConfigurationError::EmptySpace)
+            } else {
+                Ok(())
+            }
+        }
+        Shape::Tuple(children) => {
+            if children.is_empty() {
+                return Err(SACConfigurationError::EmptySpace);
+            }
+            for child in children {
+                validate_observation_shape(child)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Adds a capacity axis to an event shape, returning `[capacity, ...event_shape]` of rank R.

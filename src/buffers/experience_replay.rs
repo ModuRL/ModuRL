@@ -193,6 +193,7 @@ pub(crate) struct AlignedObservationReplay<B: ObservationBatch> {
     inserted: usize,
 }
 
+#[cfg(test)]
 impl<const R: usize, K: Autodiff> AlignedObservationReplay<Tensor<R, K>>
 where
     Tensor<R, K>: ObservationBatch,
@@ -282,6 +283,14 @@ impl<B: ObservationBatch> AlignedObservationReplay<B> {
             });
         }
         Ok(())
+    }
+
+    /// Validates that `observations` match the stored per-field dtypes without transferring devices or checking write ranges.
+    pub(crate) fn validate_observation_dtypes(
+        &self,
+        observations: &B,
+    ) -> Result<(), ObservationBatchError> {
+        self.observations.validate_dtypes_match(observations)
     }
 
     /// Validates and stores `states` and `next_states` shaped `[environment_count, ...item_shape]`.
@@ -515,6 +524,10 @@ where
 
     pub fn get_batch_size(&self) -> usize {
         self.batch_size
+    }
+
+    pub(crate) fn storage(&self) -> &S {
+        &self.storage
     }
 
     pub(crate) fn storage_mut(&mut self) -> &mut S {
@@ -993,6 +1006,58 @@ mod tests {
         let bad_next: Pair = (
             Tensor::<2, Int>::from_data([[97u8], [96]], (&device, DType::U8)),
             Tensor::<2>::from_data([[7.0f32], [6.0]], (&device, DType::F32)),
+        );
+        assert!(matches!(
+            replay.insert(0, bad_states, bad_next, &not_truncated),
+            Err(ReplayStorageError::DTypeMismatch {
+                field: "observations",
+                expected: DType::F64,
+                actual: DType::F32,
+            })
+        ));
+        let (states, next) = replay.gather(&[0, 1]).unwrap();
+        assert_eq!(states.0.try_to_vec_as::<u8>().unwrap(), vec![10, 20]);
+        assert_eq!(next.0.try_to_vec_as::<u8>().unwrap(), vec![30, 40]);
+    }
+
+    #[test]
+    fn aligned_replay_custom_field_tuple_insert_error_is_atomic() {
+        use crate::observation_batch::test_support::CustomFloatBatch;
+
+        let device = Device::flex();
+        let initial: (Tensor<2, Int>, CustomFloatBatch) = (
+            Tensor::<2, Int>::from_data([[10u8], [20]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[1.0f64], [2.0]],
+                (&device, DType::F64),
+            )),
+        );
+        let initial_next: (Tensor<2, Int>, CustomFloatBatch) = (
+            Tensor::<2, Int>::from_data([[30u8], [40]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[3.0f64], [4.0]],
+                (&device, DType::F64),
+            )),
+        );
+        let mut replay = AlignedObservationReplay::new_like(&initial, 4, 2, &device).unwrap();
+        let not_truncated = Tensor::<2, Bool>::from_data([[false], [false]], &device);
+        replay
+            .insert(0, initial, initial_next, &not_truncated)
+            .unwrap();
+
+        let bad_states = (
+            Tensor::<2, Int>::from_data([[99u8], [98]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[9.0f32], [8.0]],
+                (&device, DType::F32),
+            )),
+        );
+        let bad_next = (
+            Tensor::<2, Int>::from_data([[97u8], [96]], (&device, DType::U8)),
+            CustomFloatBatch(Tensor::<2>::from_data(
+                [[7.0f32], [6.0]],
+                (&device, DType::F32),
+            )),
         );
         assert!(matches!(
             replay.insert(0, bad_states, bad_next, &not_truncated),
