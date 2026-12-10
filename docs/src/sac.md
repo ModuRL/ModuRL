@@ -282,9 +282,9 @@ output layout. A custom `ActionValueCriticNetwork<O, A, C>` must implement Burn'
 
 | Operation | Inputs | Output |
 | --- | --- | --- |
-| `replay_values` | observations `[B, ...observation_shape]`, actions `[B, ...action]` | `[B, 1]` |
-| `policy_values` | observations `[B, ...observation_shape]`, candidates `[B, K, ...action]` | `[B, K, 1]` |
-| `actor_values` | observations `[B, ...observation_shape]`, candidates `[B, K, ...action]` | `[B, K, 1]` |
+| `replay_values` | observation batch `&O`, actions `[B, ...action]` | `[B, 1]` |
+| `policy_values` | observation batch `&O`, candidates `[B, K, ...action]` | `[B, K, 1]` |
+| `actor_values` | observation batch `&O`, candidates `[B, K, ...action]` | `[B, K, 1]` |
 
 `actor_values` must preserve gradients through differentiable candidate
 actions while excluding gradients to critic parameters.

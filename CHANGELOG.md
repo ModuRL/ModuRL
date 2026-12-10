@@ -120,8 +120,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   no longer implements `Clone`, `Copy`, `PartialEq`, or `Eq` because it can contain
   a tensor read error.
 - Added `SACConfigurationError::NonLeafShape` and
-  `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf observation
-  or action shapes.
+  `DeterministicActorCriticConfigurationError::NonLeafShape` for non-leaf action shapes only.
 - PPO and A2C use `.logger(...)` instead of `.logging_info(...)` to match the other agents.
 - All agent optimizers accept constant `f64` learning rates or a `ParameterSchedule`.
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
@@ -323,7 +322,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Removed `ReplayDeviceStrategy` and `ReplayStorageConfig`. SAC, DDPG, TD3, DQN and DDQN optimize on the device of their model parameters,
   which must share one device (`ModelDevice` otherwise, now also on `QLearningConfigurationError`).
   Replay is stored on that device unless the builder sets `.replay_device(..)`.
-  Replay preserves incoming observation kind and the first batch's dtype, rejecting later dtype changes.
+  Replay preserves each observation field's native kind and dtype from the first inserted batch,
+  rejecting later dtype changes.
   Environment output mapping, model input conversion, or another explicit caller composition can select the representation.
 - Replay no longer casts rewards for SAC, DDPG, or TD3. Environment rewards must match the configured
   training dtype and critic outputs; use environment output mapping if the environment needs to emit a different dtype.
