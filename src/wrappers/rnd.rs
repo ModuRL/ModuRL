@@ -137,6 +137,11 @@ impl BatchedRunningStats {
 
 /// Wraps a [`MultiGym`] to add Random Network Distillation (RND) intrinsic exploration rewards.
 ///
+/// Note: this wrapper does not normalize observations internally. Supply normalized observations
+/// (for example by wrapping inner environments with [`crate::wrappers::NormalizeObservationGym`]
+/// or normalizing inside `target_network` and `predictor_network`) so prediction error reflects
+/// state novelty rather than observation scale.
+///
 /// On each `step`, the wrapper:
 /// 1. Runs a pending predictor optimizer update before stepping the inner gym if `training` is
 ///    enabled and `update_interval` steps have been buffered.

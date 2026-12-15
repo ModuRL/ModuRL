@@ -157,7 +157,10 @@ computed as the per-environment MSE between a frozen random target network
 `extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`. Place it outside
 `DeviceMultiGymWrapper` on the agent's autodiff device, and keep
 `RecordEpisodeStatisticsGym` and `RecordRawRewardGym` inside it so logged
-metrics track unmodified extrinsic returns.
+metrics track unmodified extrinsic returns. Observations should be normalized
+before reaching the RND networks (via `NormalizeObservationGym` on the inner
+environments or inside the target and predictor models), since the wrapper does
+not normalize observations internally.
 
 On each `step`, the wrapper runs any pending predictor update before stepping
 the inner gym, then passes `transition_next_observations()` directly to both
