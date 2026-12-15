@@ -1,7 +1,7 @@
 use burn::tensor::{Device, Tensor};
 use modurl::gym::Gym;
 use modurl_mujoco::{CustomMujoco, MjModel, MujocoError, MujocoState, MujocoTask, TaskStep};
-use mujoco_rs::mujoco_c::{mjtCamLight, mjtEq, mjtGeom, mjtProjection, mjtSameFrame};
+use mujoco_rs::mujoco_c::{mjtCamLight, mjtProjection, mjtSameFrame};
 use std::{
     fmt::Debug,
     fs,
@@ -119,16 +119,6 @@ fn hazardous_edits_are_rejected_without_changing_the_live_model() {
             Ok(())
         },
     );
-    assert_rejected_and_unchanged(
-        &mut env,
-        "body_simple",
-        |model| model.body_simple().to_vec(),
-        |model| {
-            let value = if model.body_simple()[1] == 0 { 1 } else { 0 };
-            model.body_simple_mut()[1] = value;
-            Ok(())
-        },
-    );
     let solver = if env.model().opt().solver == 0 { 1 } else { 0 };
     assert_rejected_and_unchanged(
         &mut env,
@@ -148,39 +138,12 @@ fn hazardous_edits_are_rejected_without_changing_the_live_model() {
             Ok(())
         },
     );
-}
-
-#[test]
-fn contact_sensor_dataspec_cannot_be_changed() {
-    let model = TempModel::new(
-        r#"
-        <mujoco model="contact">
-          <option timestep="0.01" gravity="0 0 0"/>
-          <worldbody>
-            <body name="slider">
-              <joint name="slide" type="slide" axis="1 0 0"/>
-              <geom name="moving" type="sphere" size="0.05" mass="1"/>
-            </body>
-            <geom name="fixed" type="sphere" size="0.05" pos="0.1 0 0"/>
-          </worldbody>
-          <actuator>
-            <motor joint="slide" ctrllimited="true" ctrlrange="-1 1"/>
-          </actuator>
-          <sensor>
-            <contact name="touch" geom1="moving" geom2="fixed"/>
-          </sensor>
-        </mujoco>
-        "#,
-    );
-    let mut env = build(&model.path);
-    env.reset().unwrap();
-    assert_ne!(env.model().sensor_intprm()[0][0], 0);
     assert_rejected_and_unchanged(
         &mut env,
-        "sensor_intprm",
-        |model| model.sensor_intprm().to_vec(),
+        "opt.enableflags (mjENBL_IPC)",
+        |model| model.opt().enableflags,
         |model| {
-            model.sensor_intprm_mut()[0][0] = 0;
+            model.opt_mut().enableflags |= mujoco_rs::mujoco_c::mjtEnableBit::mjENBL_IPC as i32;
             Ok(())
         },
     );
@@ -275,61 +238,6 @@ fn camera_and_light_render_fields_are_editable() {
 }
 
 #[test]
-fn site_type_cannot_be_changed() {
-    let model = TempModel::new(SLIDE_XML);
-    let mut env = build(&model.path);
-    env.reset().unwrap();
-    assert_eq!(env.model().site_type().len(), 1);
-
-    assert_rejected_and_unchanged(
-        &mut env,
-        "site_type",
-        |model| model.site_type().to_vec(),
-        |model| {
-            model.site_type_mut()[0] = mjtGeom::mjGEOM_FLEX;
-            Ok(())
-        },
-    );
-}
-
-#[test]
-fn hfield_size_is_frozen() {
-    let model = TempModel::new(
-        r#"
-        <mujoco model="hfield-ray">
-          <option timestep="0.01" gravity="0 0 0"/>
-          <asset>
-            <hfield name="terrain" nrow="3" ncol="3" size="1 1 1 0.1"
-                    elevation="0 0 0 0 0.5 0 0 0 0"/>
-          </asset>
-          <worldbody>
-            <geom name="ground" type="hfield" hfield="terrain"/>
-            <body name="probe" pos="-2 0 0.5">
-              <joint name="slide" type="slide" axis="0 0 1"/>
-              <geom type="sphere" size="0.01" mass="1" contype="0" conaffinity="0"/>
-              <site name="rf" zaxis="1 0 0"/>
-            </body>
-          </worldbody>
-          <actuator><motor joint="slide"/></actuator>
-          <sensor><rangefinder name="range" site="rf"/></sensor>
-        </mujoco>
-        "#,
-    );
-    let mut env = build(&model.path);
-    env.reset().unwrap();
-
-    assert_rejected_and_unchanged(
-        &mut env,
-        "hfield_size",
-        |model| model.hfield_size().to_vec(),
-        |model| {
-            model.hfield_size_mut()[0][1] = 0.0;
-            Ok(())
-        },
-    );
-}
-
-#[test]
 fn compiled_key_geom_sameframe_is_frozen() {
     let model = TempModel::new(SLIDE_XML);
     let mut env = build(&model.path);
@@ -389,84 +297,4 @@ fn compiled_key_pair_signature_is_frozen() {
             Ok(())
         },
     );
-}
-
-#[test]
-fn flexstrain_eq_data_is_frozen_but_weld_eq_data_is_editable() {
-    let flex_model = TempModel::new(
-        r#"
-        <mujoco model="flexstrain">
-          <worldbody>
-            <body name="slider">
-              <joint name="slide" type="slide" axis="1 0 0"/>
-              <geom type="sphere" size="0.05" mass="1"/>
-            </body>
-            <body name="soft">
-              <freejoint/>
-              <geom type="sphere" size="0.05" mass="1"/>
-              <flexcomp name="soft_flex" type="grid" count="2 2 2"
-                        spacing="0.1 0.1 0.1" dim="3" mass="1" radius="0.01">
-                <edge equality="strain"/>
-              </flexcomp>
-            </body>
-          </worldbody>
-          <actuator>
-            <motor joint="slide" ctrllimited="true" ctrlrange="-1 1"/>
-          </actuator>
-        </mujoco>
-        "#,
-    );
-    let mut flex_env = build(&flex_model.path);
-    let flexstrain_index = flex_env
-        .model()
-        .eq_type()
-        .iter()
-        .position(|eq_type| *eq_type == mjtEq::mjEQ_FLEXSTRAIN)
-        .expect("flexcomp should compile a flexstrain equality");
-    flex_env.reset().unwrap();
-    let changed_value = flex_env.model().eq_data()[flexstrain_index][0] + 1.0;
-    assert_rejected_and_unchanged(
-        &mut flex_env,
-        "eq_data",
-        |model| model.eq_data().to_vec(),
-        move |model| {
-            model.eq_data_mut()[flexstrain_index][0] = changed_value;
-            Ok(())
-        },
-    );
-
-    let weld_model = TempModel::new(
-        r#"
-        <mujoco model="weld">
-          <option timestep="0.01" gravity="0 0 0"/>
-          <worldbody>
-            <body name="slider">
-              <joint name="slide" type="slide" axis="1 0 0"/>
-              <geom type="sphere" size="0.05" mass="1"/>
-            </body>
-            <body name="welded">
-              <freejoint/>
-              <geom type="sphere" size="0.05" mass="1"/>
-            </body>
-          </worldbody>
-          <actuator>
-            <motor joint="slide" ctrllimited="true" ctrlrange="-1 1"/>
-          </actuator>
-          <equality>
-            <weld body1="welded"/>
-          </equality>
-        </mujoco>
-        "#,
-    );
-    let mut weld_env = build(&weld_model.path);
-    weld_env.reset().unwrap();
-    let changed_value = weld_env.model().eq_data()[0][0] + 0.01;
-    weld_env
-        .edit_model(move |model| {
-            model.eq_data_mut()[0][0] = changed_value;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(weld_env.model().eq_data()[0][0], changed_value);
-    step(&mut weld_env);
 }

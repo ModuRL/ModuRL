@@ -16,18 +16,7 @@ Implemented Gymnasium v5 environments:
 
 ## Installation
 
-MuJoCo 3.9 is automatically downloaded by `mujoco-rs` on Windows and Linux. A clone of this repository uses a project-local cache supplied by [`.cargo/config.toml`](../../.cargo/config.toml).
-
-On Windows, `cargo run` and `cargo test` need no runtime configuration. The build script stages `mujoco.dll` in its own `OUT_DIR` and emits a library search path that Cargo adds to the runtime environment, independently of Cargo's executable layout. Standalone executables run outside Cargo need `mujoco.dll` and its license and third-party notices next to them.
-
-When adding `modurl_mujoco` as a dependency, Cargo does not read configuration files from dependencies. Add this to the consuming project's `.cargo/config.toml`:
-
-```toml
-[env]
-MUJOCO_DOWNLOAD_DIR = { value = "target/mujoco", relative = true, force = false }
-```
-
-That limitation comes from `mujoco-rs`, which requires an absolute `MUJOCO_DOWNLOAD_DIR` while its dependency build script is running. macOS requires a manual MuJoCo installation; see the [`mujoco-rs` installation guide](https://mujoco-rs.readthedocs.io/en/latest/installation.html).
+MuJoCo 3.17 is statically linked and automatically downloaded by `mujoco-rs` on Linux, Windows, and macOS (no `MUJOCO_DOWNLOAD_DIR` or runtime DLL/shared-library configuration is required). On Windows, linking the prebuilt static library requires MSVC `link.exe` 14.44 or newer (Visual Studio 2022 17.14+). See the [`mujoco-rs` installation guide](https://mujoco-rs.readthedocs.io/en/latest/installation.html) for details or custom linking overrides.
 
 ## Usage
 
@@ -105,11 +94,8 @@ viewers should be created on the application's main thread. Without the
 ## License
 
 `modurl_mujoco` is MIT-licensed and does not depend on GPL-licensed ALE code.
-MuJoCo is Apache-2.0, `mujoco-rs` is used under its MIT option, and the
-Gymnasium-derived XML models retain their upstream MIT notice in
-[`assets/LICENSE`](assets/LICENSE). When available, the build places MuJoCo's
-license and third-party notice files in the crate's `OUT_DIR` automatically. Copy
-those files with any binary distribution that includes the MuJoCo library.
+MuJoCo is Apache-2.0, and the Gymnasium-derived XML models retain their upstream
+MIT notice in [`assets/LICENSE`](assets/LICENSE).
 
 ## Parity tests
 
@@ -139,7 +125,7 @@ python python_tests/parity.py
 Install the pinned reference dependencies before regenerating fixtures:
 
 ```powershell
-python -m pip install gymnasium==1.2.1 mujoco==3.9.0
+python -m pip install gymnasium==1.2.1 mujoco==3.17.0
 ```
 
 Use `--generate-only` when you only want to refresh fixture JSON. Ordinary
@@ -219,7 +205,7 @@ candidate of that model. Use MuJoCo's numerical parameter API directly:
 environment.edit_model(|model| {
     model.opt_mut().gravity = [0.0, 0.0, -3.0];
     model.opt_mut().timestep = 0.005;
-    let body = model.name_to_id(MjtObj::mjOBJ_BODY, "my_body")
+    let body = model.name_to_id(MjtObjBase::mjOBJ_BODY, "my_body")
         .ok_or_else(|| MujocoError::InvalidInput("unknown body".into()))?;
     model.body_mass_mut()[body] *= 1.1;
     model.body_inertia_mut()[body] = model.body_inertia()[body].map(|v| v * 1.1);
@@ -230,12 +216,11 @@ environment.edit_model(|model| {
 Call this whenever your application needs a physics change, including during an
 episode. Integer, flag, and enum edits are allowed only for fields MuJoCo reads
 safely at runtime (contact filtering, groups, priorities, limit/active flags,
-camera/light modes, and rendering options); structural flags, heightfield sizes,
-solver/integrator selection, SDF/CCD settings, and flex-strain equality data are
-rejected.
+camera/light modes, and rendering options); structural flags, solver/integrator
+selection, and SDF/CCD settings are rejected.
 Sampling, curriculum schedules, and restoration of baseline values are ordinary
 application code.
-`MjModel` and `MjtObj` are re-exported in the prelude.
+`MjModel` and `MjtObjBase` are re-exported in the prelude.
 
 Successful edits persist across resets. Changes to `qpos0` update the pose used
 by subsequent resets, without moving the current episode to that pose. An open
@@ -247,7 +232,7 @@ shared model. Each edit clones the model so errors or panics in the closure leav
 the live model unchanged; batch related changes in one call.
 
 Edits must use MuJoCo's runtime-editable numerical parameters with valid values
-and combinations. A changed compiled model signature is rejected. Rebuild the
+and combinations. A changed compiled model layout is rejected. Rebuild the
 environment for structural changes or render-asset changes. Model editing does
 not reset application-owned task state or automatically refresh a previously
 returned observation.

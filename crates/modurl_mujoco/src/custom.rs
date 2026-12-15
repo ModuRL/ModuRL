@@ -162,13 +162,12 @@ impl<T: MujocoTask> CustomMujoco<T> {
     /// viewer reloads the edited model without replacing its window; a closed
     /// viewer stays closed.
     ///
-    /// Structural changes (a different compiled signature) are rejected. Integer,
+    /// Structural changes (a different compiled model layout) are rejected. Integer,
     /// flag, and enum edits are allowed only for fields MuJoCo reads safely at
     /// runtime (contact filtering, groups, priorities, limit/active flags,
     /// camera/light modes, and rendering options); structural flags,
-    /// heightfield sizes, solver/integrator selection, SDF/CCD settings, and
-    /// flex-strain equality data are rejected. Randomness, scheduling, and
-    /// baselines belong to the caller.
+    /// solver/integrator selection, and SDF/CCD settings are rejected. Randomness,
+    /// scheduling, and baselines belong to the caller.
     /// Rebuild the environment to change model structure or render assets.
     pub fn edit_model(
         &mut self,

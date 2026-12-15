@@ -2,7 +2,6 @@
 name = "modurl_mujoco"
 version = "0.1.0"
 edition = "2024"
-build = "build.rs"
 rust-version.workspace = true
 authors.workspace = true
 description = "Gymnasium-compatible MuJoCo environments for ModuRL"
@@ -21,20 +20,7 @@ burn = { version = "=0.22.0", default-features = false, features = ["std", "flex
 rand = "0.10.2"
 rand_distr = "0.6.0"
 thiserror = "2.0.20"
-
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-mujoco-rs = { version = "5.0.0", features = ["auto-download-mujoco"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-mujoco-rs = "5.0.0"
-
-# A build dependency guarantees mujoco-rs's downloader finishes before this
-# package's build script places the runtime DLL beside Windows executables.
-[target.'cfg(not(target_os = "macos"))'.build-dependencies]
-mujoco-rs = { version = "5.0.0", features = ["auto-download-mujoco"] }
-
-[target.'cfg(target_os = "macos")'.build-dependencies]
-mujoco-rs = "5.0.0"
+mujoco-rs = { version = "7.2.0", features = ["download-static-mujoco"] }
 
 [dev-dependencies]
 burn = { version = "=0.22.0", default-features = false, features = ["std", "flex", "autodiff", "optim"] }

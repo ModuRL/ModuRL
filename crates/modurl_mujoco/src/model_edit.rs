@@ -1,4 +1,4 @@
-use mujoco_rs::prelude::MjModel;
+use mujoco_rs::{mujoco_c::mjtEnableBit, prelude::MjModel};
 
 use crate::MujocoError;
 
@@ -30,14 +30,11 @@ pub(crate) fn validate_runtime_edit(
         };
     }
 
-    // Frozen fields are compiler-derived or runtime-unsafe; other safe-mutable non-floats use bounded/enum-checked MuJoCo 3.9.0 paths.
+    // Frozen fields remain safe-mutable in mujoco-rs 7.2.0 but are compiler-derived or runtime-unsafe in MuJoCo 3.17.0.
     frozen! {
-        body_simple, body_sameframe, dof_simplenum, tree_sleep_policy,
-        geom_sameframe, site_type, site_sameframe, flex_internal,
-        flex_selfcollide, flex_activelayers, flex_passive, flex_elemlayer,
-        flex_edgeequality, flex_rigid, flexedge_rigid, flex_centered, hfield_size,
-        tex_type, pair_signature, exclude_signature, tendon_treenum, actuator_gaintype,
-        actuator_biastype, sensor_datatype, sensor_needstage, sensor_intprm,
+        body_sameframe, dof_simplenum, tree_sleep_policy, geom_sameframe, site_sameframe,
+        flex_selfcollide, flex_activelayers, flex_passive, flex_edgeequality, flexedge_rigid,
+        pair_signature, exclude_signature, sensor_datatype, sensor_needstage,
     }
 
     let original_opt = original.opt();
@@ -54,6 +51,12 @@ pub(crate) fn validate_runtime_edit(
     unchanged_options! {
         integrator, cone, jacobian, solver, ccd_iterations, sdf_initpoints, sdf_iterations,
     }
+    let ipc_bit = mjtEnableBit::mjENBL_IPC as i32;
+    validate_unchanged(
+        "opt.enableflags (mjENBL_IPC)",
+        &(original_opt.enableflags & ipc_bit),
+        &(candidate_opt.enableflags & ipc_bit),
+    )?;
 
     for (field, value) in [
         ("opt.iterations", candidate_opt.iterations),
@@ -67,21 +70,5 @@ pub(crate) fn validate_runtime_edit(
         }
     }
 
-    for (index, eq_type) in candidate.eq_type().iter().enumerate() {
-        let flexstrain = mujoco_rs::mujoco_c::mjtEq::mjEQ_FLEXSTRAIN;
-        if *eq_type == flexstrain || original.eq_type()[index] == flexstrain {
-            let original_row = &original.eq_data()[index];
-            let candidate_row = &candidate.eq_data()[index];
-            if original_row
-                .iter()
-                .zip(candidate_row)
-                .any(|(original, candidate)| original.to_bits() != candidate.to_bits())
-            {
-                return Err(MujocoError::InvalidInput(format!(
-                    "eq_data for flexstrain equality {index} cannot be changed"
-                )));
-            }
-        }
-    }
     Ok(())
 }

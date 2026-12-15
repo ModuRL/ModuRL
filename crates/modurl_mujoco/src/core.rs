@@ -1,6 +1,6 @@
 use burn::tensor::{DType, Device, Tensor, TensorData, TensorReadError};
 use modurl::spaces::BoxSpace;
-use mujoco_rs::prelude::{MjData, MjModel, MjtObj};
+use mujoco_rs::prelude::{MjData, MjModel, MjtObjBase};
 #[cfg(feature = "rendering")]
 use mujoco_rs::viewer::MjViewer;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -120,9 +120,9 @@ impl MujocoCore {
         // or any other environment sharing it.
         let mut candidate = self.data.model().clone();
         edit(&mut candidate)?;
-        if candidate.signature() != self.data.model().signature() {
+        if !self.data.model().is_compatible_with_model(&candidate) {
             return Err(MujocoError::InvalidInput(
-                "runtime model edits must preserve the compiled model signature".into(),
+                "runtime model edits must preserve the compiled model layout".into(),
             ));
         }
         model_edit::validate_runtime_edit(self.data.model(), &candidate)?;
@@ -327,7 +327,7 @@ impl MujocoCore {
     pub(crate) fn site_linear_velocities(&self) -> Vec<[f64; 3]> {
         (0..self.data.site_xpos().len())
             .map(|id| {
-                let velocity = self.data.object_velocity(MjtObj::mjOBJ_SITE, id, false);
+                let velocity = self.data.object_velocity(MjtObjBase::mjOBJ_SITE, id, false);
                 [velocity[3], velocity[4], velocity[5]]
             })
             .collect()
