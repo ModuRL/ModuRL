@@ -78,7 +78,7 @@ pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{
     ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
     EpisodeStatisticsInfo, FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError,
-    InputMapMultiGymWrapper, LegalActionMaskGym, LegalActionMaskGymError, MaxAndSkipGym,
+    InputMapMultiGymWrapper, MaxAndSkipGym,
     MaxAndSkipGymConfigurationError, MaxAndSkipGymError, NormalizeObservationGym,
     NormalizeObservationGymConfigurationError, NormalizeObservationGymError,
     NormalizeObservationGymState, NormalizeRewardGym, NormalizeRewardGymConfigurationError,
