@@ -3,6 +3,8 @@
 use burn::tensor::{Device, Int, Tensor, TensorData, TensorReadError};
 use modurl::{
     gym::{Gym, PerfectStateGym},
+    observation_batch::ObservationBatch,
+    spaces::ObservationSpace,
     tensor_rank::TensorBatchTypes,
 };
 
@@ -20,9 +22,10 @@ pub(crate) fn check_perfect_state_replay<G>(
     prefix_actions: &[<G::ActionSpace as TensorBatchTypes>::Item],
     replay_actions: &[<G::ActionSpace as TensorBatchTypes>::Item],
 ) where
-    G: PerfectStateGym<(), 2, 2>,
+    G: PerfectStateGym<(), 2>,
     G::ActionSpace: TensorBatchTypes,
-    G::ObservationSpace: TensorBatchTypes<Item = Tensor<1>>,
+    G::ObservationSpace: ObservationSpace,
+    <G::ObservationSpace as ObservationSpace>::Batch: ObservationBatch<Item = Tensor<1>>,
     G::Error: std::fmt::Debug,
 {
     environment.reset().expect("Failed to reset environment.");
@@ -49,9 +52,10 @@ fn record_replay<G>(
     actions: &[<G::ActionSpace as TensorBatchTypes>::Item],
 ) -> Vec<(TensorData, u32, bool, bool)>
 where
-    G: PerfectStateGym<(), 2, 2>,
+    G: PerfectStateGym<(), 2>,
     G::ActionSpace: TensorBatchTypes,
-    G::ObservationSpace: TensorBatchTypes<Item = Tensor<1>>,
+    G::ObservationSpace: ObservationSpace,
+    <G::ObservationSpace as ObservationSpace>::Batch: ObservationBatch<Item = Tensor<1>>,
     G::Error: std::fmt::Debug,
 {
     let mut transitions = Vec::with_capacity(actions.len());

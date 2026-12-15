@@ -1,5 +1,8 @@
 use burn::tensor::{Device, Tensor, TensorData};
-use modurl::{gym::Gym, prelude::TensorBatchTypes};
+use modurl::{
+    gym::Gym, observation_batch::ObservationBatch, prelude::TensorBatchTypes,
+    spaces::ObservationSpace,
+};
 use modurl_mujoco::{CustomMujoco, HalfCheetahV5, HopperV5, MujocoState, MujocoTask, TaskStep};
 use std::{
     fmt::Debug,
@@ -83,7 +86,8 @@ fn trajectory<G: Gym>(env: &mut G, seed: u64, action_dim: usize) -> Vec<Transiti
 where
     G::Error: Debug,
     G::ActionSpace: TensorBatchTypes<Item = Tensor<1>>,
-    G::ObservationSpace: TensorBatchTypes<Item = Tensor<1>>,
+    G::ObservationSpace: ObservationSpace,
+    <G::ObservationSpace as ObservationSpace>::Batch: ObservationBatch<Item = Tensor<1>>,
 {
     let mut result = Vec::with_capacity(STEPS + 1);
     let reset = env.reset().unwrap();

@@ -7,10 +7,7 @@ pub use network::*;
 mod tests;
 
 use bon::bon;
-use burn::tensor::{
-    DType, Int, Tensor, TensorData, TensorReadError,
-    kind::{Autodiff, Basic},
-};
+use burn::tensor::{DType, Int, Tensor, TensorData, TensorReadError};
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
@@ -18,13 +15,14 @@ use crate::{
     buffers::experience::{self, Experience, ExperienceBatchError},
     gym::{MultiGym, MultiGymStepInfo},
     objectives::clipped_value_loss,
+    observation_batch::{ObservationBatch, ObservationBatchError},
     parameter_schedule::{
         ConstantSchedule, ParameterSchedule, ScheduleProgress, ScheduleProgressError,
     },
     sampling::{SamplingError, shuffle_with_device_rng},
     spaces::{ActionMap, ActionSpace, ObservationSpace},
     tensor_operations::{clamp_with_boundary_gradients, normalize_tensor},
-    tensor_rank::{NextRank, PrevRank},
+    tensor_rank::NextRank,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -74,6 +72,8 @@ where
     TensorError(#[from] TensorReadError),
     #[error("rollout batching failed: {0}")]
     ExperienceBatch(#[from] ExperienceBatchError),
+    #[error("observation batching failed: {0}")]
+    ObservationBatch(#[from] ObservationBatchError),
     #[error("minibatch sampling failed: {0}")]
     Sampling(#[from] SamplingError),
     #[error("space operation failed: {0}")]
@@ -189,7 +189,7 @@ struct PPOPreparedExperience {
 }
 
 #[derive(Debug, Clone)]
-struct PPOExperience<O: NextRank = Tensor<2>, A: NextRank = Tensor<2>> {
+struct PPOExperience<O: ObservationBatch = Tensor<2>, A: NextRank = Tensor<2>> {
     observations: O,
     next_observations: O,
     actions: A,
@@ -215,19 +215,41 @@ struct PPOPreparedRolloutBatch {
     old_values: Option<Tensor<3>>,
 }
 
-struct PPORolloutBatch<O: NextRank, A: NextRank> {
-    observations: O::Next,
+struct PPORolloutBatch<O: ObservationBatch, A: NextRank> {
+    observations: O,
     actions: A::Next,
     rewards: Tensor<3>,
     log_probs: Tensor<3>,
     prepared: Option<PPOPreparedRolloutBatch>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum PPORolloutBatchError {
+    #[error(transparent)]
+    Experience(#[from] ExperienceBatchError),
+    #[error(transparent)]
+    Observation(#[from] ObservationBatchError),
+}
+
+impl<AE, GE, SE> From<PPORolloutBatchError> for PPOError<AE, GE, SE>
+where
+    AE: std::fmt::Debug,
+    GE: std::fmt::Debug,
+    SE: std::fmt::Debug,
+{
+    fn from(error: PPORolloutBatchError) -> Self {
+        match error {
+            PPORolloutBatchError::Experience(error) => Self::ExperienceBatch(error),
+            PPORolloutBatchError::Observation(error) => Self::ObservationBatch(error),
+        }
+    }
+}
+
 impl PPOPreparedRolloutBatch {
     /// Stacks prepared Float statistics `[environment_count, 1]` into `[time, environment_count, 1]`.
     /// Each field must share shape, dtype, and device across time. Retains gradient connections.
     /// Returns `None` if no transition has prepared statistics; mixed preparation violates an internal invariant.
-    fn batch<O: NextRank, A: NextRank>(
+    fn batch<O: ObservationBatch, A: NextRank>(
         experiences: &[PPOExperience<O, A>],
     ) -> Result<Option<Self>, ExperienceBatchError> {
         let prepared = experiences
@@ -260,7 +282,7 @@ impl PPOPreparedRolloutBatch {
 }
 
 #[bon]
-impl<O: NextRank, A: NextRank> PPOExperience<O, A> {
+impl<O: ObservationBatch, A: NextRank> PPOExperience<O, A> {
     /// Creates one vectorized rollout transition.
     ///
     /// `observations` and `next_observations` are `[env_count, ...observation_shape]`.
@@ -296,23 +318,40 @@ impl<O: NextRank, A: NextRank> PPOExperience<O, A> {
     }
 }
 
-impl<const O: usize, const A: usize, const BO: usize, const BA: usize, K: Basic>
-    experience::Experience for PPOExperience<Tensor<O, K>, Tensor<A>>
+impl<O: ObservationBatch, const A: usize, const BA: usize> experience::Experience
+    for PPOExperience<O, Tensor<A>>
 where
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
     Tensor<A>: NextRank<Next = Tensor<BA>>,
 {
-    type Batch = PPORolloutBatch<Tensor<O, K>, Tensor<A>>;
-    type Error = ExperienceBatchError;
+    type Batch = PPORolloutBatch<O, Tensor<A>>;
+    type Error = PPORolloutBatchError;
 
-    /// Adds a leading time axis to rank-O observations and rank-A actions, producing tensors with one additional axis.
+    /// Concatenates observations into `[time * environment_count, ...item_shape]` and stacks actions and statistics across time.
     /// Training statistics become `[time, environment_count, 1]` without changing environment order.
-    /// Each tensor field must share shape, dtype, and device across time. Preserves gradient connections.
+    /// Each field must share shape, dtype, and device across time. Preserves gradient connections.
     fn batch(experiences: &[Self]) -> Result<Self::Batch, Self::Error> {
+        let first = experiences
+            .first()
+            .ok_or(ExperienceBatchError::EmptyBatch)?;
+        let expected_env_count = first.observations.batch_size();
+        for (index, item) in experiences.iter().enumerate().skip(1) {
+            let actual_env_count = item.observations.batch_size();
+            if actual_env_count != expected_env_count {
+                return Err(ExperienceBatchError::ShapeMismatch {
+                    index,
+                    expected: vec![expected_env_count],
+                    actual: vec![actual_env_count],
+                }
+                .into());
+            }
+        }
         Ok(PPORolloutBatch {
-            observations: experience::stack_tensor_field(experiences, |experience| {
-                experience.observations.clone()
-            })?,
+            observations: O::cat(
+                experiences
+                    .iter()
+                    .map(|experience| experience.observations.clone())
+                    .collect(),
+            )?,
             actions: experience::stack_tensor_field(experiences, |experience| {
                 experience.actions.clone()
             })?,
@@ -510,12 +549,11 @@ impl<G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'_, G, OS, AS, GE
 
 #[bon]
 impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS, GE, I, A> {
-    /// Builds PPO for rank-O observation batches and rank-A environment-action batches.
-    /// Preserves observation kind and dtype. Policy inputs have rank H; original policy actions have rank L.
-    /// Shared trunks produce Float features for Float-input heads. Separate models receive observations directly and require H = O.
+    /// Builds PPO for observation batches from `OS` and rank-A environment-action batches.
+    /// Preserves observation kind and dtype. Policy actions have rank L.
     /// Models own input conversions and must share a device. Critic outputs must match reward dtype; tensor kinds must agree at compile time.
     #[builder]
-    pub fn new<N, const O: usize, const H: usize, const L: usize>(
+    pub fn new<N, const L: usize>(
         action_space: AS,
         observation_space: OS,
         network_info: N,
@@ -547,19 +585,18 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
         logger: Option<&'a mut dyn PPOLogger<I>>,
     ) -> Result<Self, PPOConfigurationError>
     where
-        N: PPONetwork<O, H, L, InputKind = OS::Kind, ModelGroup = G>,
+        N: PPONetwork<OS::Batch, L, ModelGroup = G>,
         G: PPOModelTypes<Network = N, Observation = OS::Batch, Action = Tensor<L>>,
-        OS: ObservationSpace<O>,
+        OS: ObservationSpace,
         AS: ActionMap<L, A>,
         AS::Error: std::fmt::Debug,
-        Tensor<O, OS::Kind>: NextRank,
         Tensor<L>: NextRank,
         GE: std::fmt::Debug,
     {
         const {
             assert!(
-                O >= 2 && A >= 2,
-                "observation and environment-action ranks require batch and item axes"
+                A >= 2,
+                "environment-action rank requires batch and item axes"
             );
         }
         if batch_size == 0 {
@@ -619,23 +656,13 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
 }
 
 #[bon]
-impl<'a, N, OS, AS, GE, I, const O: usize, const H: usize, const L: usize, const A: usize>
-    PPOAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize>
+    PPOAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A>,
     AS::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank + NextRank,
     Tensor<L>: NextRank,
     GE: std::fmt::Debug,
 {
@@ -645,16 +672,15 @@ where
     )]
     /// Updates training models from prepared rollout statistics and explained variance `[1]`.
     /// Rollout tensors preserve their native observation kind, reward dtype, and device.
-    fn optimize<const BO: usize, const BL: usize>(
+    fn optimize<const BL: usize>(
         &mut self,
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         let batch = PPOExperience::<OS::Batch, Tensor<L>>::batch(&self.rollout_buffer)?;
-        let all_observations = batch.observations.flatten::<O>(0, 1);
+        let all_observations = batch.observations;
         let all_actions = batch.actions.flatten::<L>(0, 1);
         let all_log_probs = batch.log_probs.flatten::<2>(0, 1);
         let prepared = batch.prepared.ok_or(PPOError::MissingPreparedRollout)?;
@@ -665,7 +691,7 @@ where
             .old_values
             .map(|old_values| old_values.flatten::<2>(0, 1));
 
-        let total_samples = all_observations.dims()[0];
+        let total_samples = all_observations.batch_size();
         let device = all_observations.device();
         let clip_range = self.schedule_progress.parameter(&*self.clip_range);
 
@@ -685,7 +711,8 @@ where
                 let end = (start + self.mini_batch_size).min(total_samples);
                 let batch_indices = indices_tensor.clone().slice_dim(0, start..end);
 
-                let batch_observations = all_observations.clone().select(0, batch_indices.clone());
+                let batch_observations =
+                    ObservationBatch::select(all_observations.clone(), batch_indices.clone())?;
                 let batch_actions = all_actions.clone().select(0, batch_indices.clone());
                 let batch_log_probs = all_log_probs.clone().select(0, batch_indices.clone());
                 let batch_advantages = all_advantages.clone().select(0, batch_indices.clone());
@@ -818,22 +845,18 @@ where
         Ok(rollout_explained_variance)
     }
 
-    /// Maps rank-O observations `[batch, ...observation_shape]` to rank-H model inputs, preserving the batch axis.
-    /// Shared models compute latent features; separate models preserve every axis, dtype, and device because O = H.
-    fn latent_observations(
-        &self,
-        observations: OS::Batch,
-    ) -> Result<Tensor<H, N::LatentKind>, N::Error> {
+    /// Maps observation batches `OS::Batch` to `N::Latent` model inputs, preserving the batch axis.
+    /// Shared models compute latent features; separate models pass observations through with `N::Latent = OS::Batch`.
+    fn latent_observations(&self, observations: OS::Batch) -> Result<N::Latent, N::Error> {
         self.network_info.forward_observations(observations)
     }
 
-    /// Forwards latent or raw `observations` shaped `[batch, ...model_input_shape]` of rank H and
-    /// returns critic values shaped `[batch, 1]`.
-    /// Accepts the policy's input kind and rejects outputs that differ from the environment reward dtype; all tensors share a device.
+    /// Forwards `N::Latent` model inputs and returns critic values shaped `[batch, 1]`.
+    /// Rejects outputs that differ from the environment reward dtype; all tensors share a device.
     fn critic_network_forward(
         &self,
         network: &N,
-        observations: &Tensor<H, N::LatentKind>,
+        observations: &N::Latent,
         reward_dtype: DType,
     ) -> Result<Tensor<2>, PPOError<N::Error, GE, AS::Error>> {
         let values = network
@@ -892,9 +915,10 @@ where
             TensorData::new(truncated_indices, [truncation_count]),
             (&transition_next_observations.device(), DType::I64),
         );
-        let truncated_next_observations = transition_next_observations
-            .clone()
-            .select(0, truncated_indices.clone());
+        let truncated_next_observations = ObservationBatch::select(
+            transition_next_observations.clone(),
+            truncated_indices.clone(),
+        )?;
         let latent_observations = validation
             .forward_observations(truncated_next_observations.without_autodiff())
             .map_err(PPOError::NetworkError)?;
@@ -914,7 +938,7 @@ where
     /// Inputs share the model's Float dtype and device; evaluation retains parameter gradients.
     fn actor_network_log_prob_and_entropy(
         &mut self,
-        observations: &Tensor<H, N::LatentKind>,
+        observations: &N::Latent,
         actions: &Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), N::Error> {
         self.network_info
@@ -1095,7 +1119,7 @@ where
     fn collection_action(
         &self,
         validation: &N,
-        latent_observations: &Tensor<H, N::LatentKind>,
+        latent_observations: &N::Latent,
         policy_actions: Tensor<L>,
         environment_actions: AS::Batch,
     ) -> Result<PPOCollectionAction<AS, L>, PPOError<N::Error, GE, AS::Error>> {
@@ -1198,7 +1222,7 @@ where
     /// which collection should resume.
     fn prepare_rollout_collection(
         &mut self,
-        env: &mut dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
+        env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
     ) -> Result<OS::Batch, PPOError<N::Error, GE, AS::Error>> {
         let observations = if let Some(observations) = self.current_observations.take() {
             observations
@@ -1246,16 +1270,12 @@ where
     /// Fills the rollout buffer, updating `next_observations` shaped
     /// `[environment_count, ...observation_shape]` after each environment step.
     /// Uses the supplied validation view without changing the training models, including on errors.
-    fn collect_rollout<const U: usize>(
+    fn collect_rollout(
         &mut self,
         validation: &N,
-        env: &mut dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
+        env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         next_observations: &mut OS::Batch,
-    ) -> Result<usize, PPOError<N::Error, GE, AS::Error>>
-    where
-        OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
-    {
+    ) -> Result<usize, PPOError<N::Error, GE, AS::Error>> {
         let environment_count = env.num_envs();
         while self.rollout_buffer.len() * environment_count < self.batch_size {
             let observations = next_observations.clone();
@@ -1275,12 +1295,11 @@ where
         Ok(self.rollout_buffer.len() * environment_count)
     }
 
-    fn train_if_rollout_full<const BO: usize, const BL: usize>(
+    fn train_if_rollout_full<const BL: usize>(
         &mut self,
         environment_count: usize,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         let collected = self.rollout_buffer.len() * environment_count;
@@ -1302,18 +1321,18 @@ where
 
     /// Checks leading environment batch shape across observations, actions, and step values.
     fn validate_timestep_batch(
-        observations: &Tensor<O, OS::Kind>,
+        observations: &OS::Batch,
         training_actions: &Tensor<L>,
-        step: &MultiGymStepInfo<I, <OS as TensorBatchTypes>::Item>,
+        step: &MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<usize, PPOError<N::Error, GE, AS::Error>> {
-        let count = observations.dims()[0];
+        let count = observations.batch_size();
         for (field, actual) in [
             ("training actions", training_actions.dims()[0]),
             ("termination flags", step.terminated.len()),
             ("truncation flags", step.truncated.len()),
             ("terminal observations", step.terminal_observations.len()),
             ("environment infos", step.infos.len()),
-            ("next observations", step.observations.dims()[0]),
+            ("next observations", step.observations.batch_size()),
             ("rewards", step.rewards.dims()[0]),
         ] {
             if actual != count {
@@ -1335,24 +1354,20 @@ where
     }
 
     /// Stores one already-validated caller or environment transition with batch shape `[num_envs, ...]`.
-    fn store_timestep<const U: usize>(
+    fn store_timestep(
         &mut self,
         validation: &N,
-        observations: &Tensor<O, OS::Kind>,
+        observations: &OS::Batch,
         collection_action: PPOCollectionAction<AS, L>,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
-    ) -> Result<OS::Batch, PPOError<N::Error, GE, AS::Error>>
-    where
-        OS: ObservationSpace<O, Item = Tensor<U, <OS as TensorBatchTypes>::Kind>>,
-        Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
-    {
+        step: MultiGymStepInfo<I, OS::Batch>,
+    ) -> Result<OS::Batch, PPOError<N::Error, GE, AS::Error>> {
         Self::check_critic_dtype(&collection_action.values, step.rewards.dtype())?;
-        let environment_count = observations.dims()[0];
+        let environment_count = observations.batch_size();
         let first_collection_timestep = self
             .schedule_progress
             .elapsed_steps()
             .saturating_add(self.rollout_buffer.len() * environment_count);
-        let training_next_observations = step.transition_next_observations();
+        let training_next_observations = step.transition_next_observations()?;
         let MultiGymStepInfo {
             observations: next_observations,
             rewards,
@@ -1392,13 +1407,12 @@ where
     }
 
     /// Advances collection progress and trains with explained variance `[1]` from detached rollout values.
-    fn train_on_collected_rollout<const BO: usize, const BL: usize>(
+    fn train_on_collected_rollout<const BL: usize>(
         &mut self,
         collected_timesteps: usize,
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
-        Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         self.schedule_progress.advance_steps(collected_timesteps);
@@ -1410,44 +1424,18 @@ where
     }
 }
 
-impl<
-    'a,
-    N,
-    OS,
-    AS,
-    GE,
-    I,
-    const O: usize,
-    const H: usize,
-    const L: usize,
-    const A: usize,
-    const BO: usize,
-    const BL: usize,
-    const U: usize,
-> Agent<I, O, A>
-    for PPOAgent<
-        'a,
-        PPOModelGroup<N, Tensor<O, OS::Kind>, Tensor<H, N::LatentKind>, Tensor<L>>,
-        OS,
-        AS,
-        GE,
-        I,
-        A,
-    >
+impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize, const BL: usize> Agent<I, A>
+    for PPOAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
-    N: PPONetwork<O, H, L, InputKind = OS::Kind>,
-    OS: ObservationSpace<O, Item = Tensor<U, <OS as crate::tensor_rank::TensorBatchTypes>::Kind>>,
+    N: PPONetwork<OS::Batch, L>,
+    OS: ObservationSpace,
     AS: ActionMap<L, A> + Clone,
     <AS as ActionSpace<A>>::Error: std::fmt::Debug,
-    OS::Kind: Autodiff,
-    Tensor<O, OS::Kind>: PrevRank,
-    Tensor<O, OS::Kind>: NextRank<Next = Tensor<BO, OS::Kind>>,
     Tensor<L>: NextRank<Next = Tensor<BL>>,
-    Tensor<U, OS::Kind>: NextRank<Next = Tensor<O, OS::Kind>>,
     GE: std::fmt::Debug,
 {
     type Error = PPOError<N::Error, GE, AS::Error>;
-    type Env<'e> = dyn MultiGym<I, O, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
+    type Env<'e> = dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS> + 'e;
     type ActionSpace = AS;
     type ObservationSpace = OS;
     type ActContext<'c> = ();
@@ -1519,13 +1507,13 @@ where
         &mut self,
         observations: &OS::Batch,
         training_actions: Self::TrainingActions,
-        step: MultiGymStepInfo<I, Tensor<U, OS::Kind>>,
+        step: MultiGymStepInfo<I, OS::Batch>,
     ) -> Result<(), Self::Error> {
         let environment_count =
             Self::validate_timestep_batch(observations, &training_actions.neurons, &step)?;
         self.validate_environment_count(environment_count)?;
         if !self.rollout_buffer.is_empty() {
-            let expected = self.rollout_buffer[0].observations.dims()[0];
+            let expected = self.rollout_buffer[0].observations.batch_size();
             if expected != environment_count {
                 return Err(PPOError::BatchLengthMismatch {
                     field: "environment count",

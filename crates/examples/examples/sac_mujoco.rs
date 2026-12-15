@@ -1,7 +1,4 @@
-use burn::{
-    module::{Module, Param},
-    tensor::Float,
-};
+use burn::module::{Module, Param};
 use burn::{
     nn::{Initializer, Tanh},
     optim::AdamWConfig,
@@ -43,9 +40,8 @@ struct GaussianModule {
     log_std: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for GaussianModule {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for GaussianModule {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Broadcasts learned log standard deviations `[1, action_size]` over the batch axis and joins them with the means.
@@ -56,6 +52,8 @@ impl Forward<2, 2> for GaussianModule {
         Ok(Tensor::cat(vec![mean, log_std], 1))
     }
 }
+
+impl SACPolicyModel<Tensor<2>, BoxSpace<2>> for GaussianModule {}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_timesteps = std::env::var("MODURL_SAC_TIMESTEPS")

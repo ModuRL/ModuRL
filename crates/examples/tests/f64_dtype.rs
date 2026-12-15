@@ -13,9 +13,8 @@ struct Float64Model {
     model: MLP,
 }
 
-impl Forward<2, 2> for Float64Model {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for Float64Model {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Explicitly casts native F32 observations [batch_size, features] to F64 and returns F64 predictions [batch_size, outputs].
@@ -23,6 +22,9 @@ impl Forward<2, 2> for Float64Model {
         self.model.forward(observations.cast(DType::F64))
     }
 }
+
+impl QNetwork<Tensor<2>> for Float64Model {}
+impl<AS: ActionSpace<A>, const A: usize> SACPolicyModel<Tensor<2>, AS, A> for Float64Model {}
 
 static RNG_LOCK: Mutex<()> = Mutex::new(());
 
@@ -217,7 +219,6 @@ struct Float64ContinuousCritic {
 }
 
 impl ActionValueCriticNetwork for Float64ContinuousCritic {
-    type ObservationKind = Float;
     type ActionKind = Float;
     type Error = ActionValueCriticError<ModelError>;
 
@@ -227,7 +228,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<2>,
     ) -> Result<Tensor<2>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::replay_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::replay_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 
@@ -237,7 +238,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<3>,
     ) -> Result<Tensor<3>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::policy_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::policy_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 
@@ -247,7 +248,7 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
         observations: &Tensor<2>,
         actions: &Tensor<3>,
     ) -> Result<Tensor<3>, Self::Error> {
-        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<2, 2, 3>>::actor_values(
+        <modurl::agents::action_value_critic::ScalarStateActionCritic<MLP> as ActionValueCriticNetwork<Tensor<2>, 2, 3>>::actor_values(
             &modurl::agents::action_value_critic::ScalarStateActionCritic::new(self.model.clone()), &observations.clone().cast(DType::F64), actions)
     }
 }

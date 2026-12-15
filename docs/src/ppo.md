@@ -27,16 +27,17 @@ Use `GAE::new(0.95)?.with_value_lambda(1.0)?` to use a separate lambda for value
 The built-in `UPGO::new(GAE::new(0.95)?)` estimator is also available for upgoing policy updates.
 
 The agent infers its model group from `PPONetwork::ModelGroup`.
-Custom `PPONetwork<O, H, L>` implementations must set `ModelGroup` to
-`PPOModelGroup<Self, Tensor<O, Self::InputKind>, Tensor<H, Self::LatentKind>, Tensor<L>>`.
+Custom `PPONetwork<O, L>` implementations must set `ModelGroup` to
+`PPOModelGroup<Self, O, Self::Latent, Tensor<L>>`.
 The network must implement `Module`. Its module operations must traverse model parameters and training flags.
 PPO calls `Module::valid()` and removes autodiff from inference observations without changing their kind or dtype.
 It reuses one validation network for collection and fixed value estimates, then releases it before optimizer updates.
 The built-in networks supply these implementations directly. Their learning-rate schedules must implement `Send + Sync`.
 Schedules are shared through `Arc` when a validation network is created.
-Observations keep `[batch_size, ...observation_shape]`, their native kind, and their dtype.
-Models perform any required conversions. Separate models accept observations directly;
-shared trunks produce Float features, and shared heads accept Float inputs. The compiler rejects incompatible kind connections.
+Observations can be a single native tensor or a composite `ObservationBatch` such as a 2- to 12-tuple of tensors;
+each field keeps its native kind and dtype.
+Models perform any required conversions. Separate models accept `O` directly;
+shared trunks map `O` into the latent type expected by the actor and critic heads. The compiler rejects incompatible types.
 PPO has no `dtype` setting: critic outputs must match the environment reward dtype.
 Training rejects mismatches without casting rewards or critic outputs. Returns and advantages share the reward dtype.
 Values, log probabilities, and advantages use `[batch_size, 1]`.

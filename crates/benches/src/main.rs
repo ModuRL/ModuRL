@@ -2,7 +2,7 @@ use burn::{
     module::Module,
     nn::Initializer,
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Int, Tensor},
+    tensor::{DType, Device, Int, Tensor},
 };
 use modurl::prelude::*;
 use serde_json::{Value, json};
@@ -210,9 +210,8 @@ impl AtariQNetwork {
     }
 }
 
-impl Forward<4, 2> for AtariQNetwork {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<4, Int>> for AtariQNetwork {
+    type Output = Tensor<2>;
     type Error = NatureCnnError;
 
     /// Maps U8 [batch_size, 4, 84, 84] to F32 Q values [batch_size, 4] on the model device.
@@ -221,6 +220,8 @@ impl Forward<4, 2> for AtariQNetwork {
         Ok(self.head.forward(self.encoder.forward(observations)?)?)
     }
 }
+
+impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
 
 fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
     let action_space = Discrete::new(4)?;
@@ -480,7 +481,7 @@ mod tests {
     struct ByteGym;
 
     #[cfg(feature = "cuda")]
-    impl Gym<(), 4, 2> for ByteGym {
+    impl Gym<(), 2> for ByteGym {
         type Error = std::convert::Infallible;
         type ActionSpace = Discrete;
         type ObservationSpace = atari::FrameObservationSpace;

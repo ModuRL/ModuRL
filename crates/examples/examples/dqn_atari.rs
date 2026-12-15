@@ -14,7 +14,7 @@ use burn::{
     module::Module,
     nn::Initializer,
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Int, Tensor},
+    tensor::{DType, Device, Int, Tensor},
 };
 use modurl::prelude::*;
 use std::{env, path::PathBuf};
@@ -67,9 +67,8 @@ impl AtariQNetwork {
     }
 }
 
-impl Forward<4, 2> for AtariQNetwork {
-    type InputKind = Int;
-    type OutputKind = Float;
+impl Forward<Tensor<4, Int>> for AtariQNetwork {
+    type Output = Tensor<2>;
     type Error = NatureCnnError;
 
     /// Converts U8 observations [batch_size, 4, 84, 84] explicitly to normalized F32 features and returns [batch_size, action_count].
@@ -78,6 +77,8 @@ impl Forward<4, 2> for AtariQNetwork {
         Ok(self.q_values.forward(self.encoder.forward(observations)?)?)
     }
 }
+
+impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
 
 fn main() {
     let rom_path = env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| {

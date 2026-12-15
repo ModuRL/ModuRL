@@ -1,10 +1,11 @@
 //! Episode time-limit wrapper.
 
+use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
-use burn::tensor::{Int, kind::Basic};
+use burn::tensor::kind::Basic;
 
 use crate::{
-    gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+    gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
     spaces::{ActionSpace, ObservationSpace},
 };
 
@@ -35,32 +36,43 @@ impl<G> TimeLimitGym<G> {
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BO, BA> for TimeLimitGym<G>
+impl<G, I, const BA: usize, AK: Basic> Gym<I, BA> for TimeLimitGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type Error = G::Error;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Resets the step count and returns the inner gym's unbatched rank-`BO - 1` observation and metadata.
-    /// Preserves the observation kind, dtype, device, and item axes; scalar observations use `[1]`.
+    /// Resets the step count and returns the inner gym's unbatched observation and metadata.
+    /// Preserves the observation kind, dtype, device, and item axes.
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         self.elapsed_steps = 0;
         self.gym.reset()
     }
 
-    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched rank-`BO - 1` observation; scalars use `[1]`.
+    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched observation; scalar actions use `[1]`.
     /// Preserves tensor shapes, kinds, dtypes, and devices. The inner gym's input requirements still apply.
     /// Marks truncation at the step limit unless the inner gym reports termination.
     fn step(
         &mut self,
         action: <Self::ActionSpace as TensorBatchTypes>::Item,
-    ) -> Result<StepInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         let mut info = self.gym.step(action)?;
         self.elapsed_steps += 1;
         if self.elapsed_steps >= self.max_episode_steps && !info.terminated {
@@ -78,11 +90,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> PerfectStateGym<I, BO, BA>
-    for TimeLimitGym<G>
+impl<G, I, const BA: usize, AK: Basic> PerfectStateGym<I, BA> for TimeLimitGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type State = (G::State, usize);
@@ -98,21 +108,10 @@ where
     }
 }
 
-impl<G, I, const BO: usize, K: Basic> LegalActionsGym<I, BO> for TimeLimitGym<G>
-where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym.legal_actions()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{
-        gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+        gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
         spaces::{BoxSpace, Discrete},
     };
     use burn::tensor::{DType, Device, Int, Tensor};
@@ -260,14 +259,5 @@ mod tests {
 
         assert!(wrapper.step(state_action()).unwrap().truncated);
         assert_eq!(wrapper.save_state().unwrap().1, usize::MAX);
-    }
-
-    #[test]
-    fn forwards_legal_actions_from_inner_gym() {
-        let mut wrapper = TimeLimitGym::new(StateTestGym::new(13), 4).unwrap();
-
-        assert_eq!(wrapper.legal_actions().unwrap(), vec![0, 1]);
-        wrapper.step(state_action()).unwrap();
-        assert_eq!(wrapper.legal_actions().unwrap(), vec![1]);
     }
 }

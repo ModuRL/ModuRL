@@ -2,7 +2,7 @@ use burn::{
     module::{Module, Param},
     nn::{Initializer, Tanh},
     optim::AdamWConfig,
-    tensor::{DType, Device, Float, Tensor},
+    tensor::{DType, Device, Tensor},
 };
 use modurl::prelude::*;
 
@@ -28,9 +28,8 @@ struct GaussianParameterModule {
     log_std: Param<Tensor<2>>,
 }
 
-impl Forward<2, 2> for GaussianParameterModule {
-    type InputKind = Float;
-    type OutputKind = Float;
+impl Forward<Tensor<2>> for GaussianParameterModule {
+    type Output = Tensor<2>;
     type Error = ModelError;
 
     /// Maps observations `[batch, observation_size]` to Gaussian parameters `[batch, 2 * action_size]`.

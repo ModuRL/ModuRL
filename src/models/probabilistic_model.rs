@@ -2,7 +2,7 @@ use std::{fmt, num::NonZeroUsize};
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor},
-    tensor::{Device, Float, Tensor, kind::Basic},
+    tensor::{Device, Tensor, kind::Basic},
 };
 
 use crate::{
@@ -10,67 +10,59 @@ use crate::{
         DifferentiableExpectation, Distribution, DistributionTensorError, ExpectationTerms,
     },
     models::Forward,
+    observation_batch::ObservationBatch,
 };
 
 /// Samples and evaluates policy actions from batched observations.
-/// Rank `O` counts observation axes, including the batch axis. Rank `A` counts sampled action axes.
-/// Implementations define the observation kind and the dtype and device requirements of their model.
+/// Rank `A` counts sampled action axes. `Observation` is any [`ObservationBatch`] (single tensor or tuple).
+/// Implementations define the observation type and the dtype and device requirements of their model.
 /// Actions use the `Float` kind; an action map converts policy actions to environment actions when needed.
-pub trait ProbabilisticPolicy<const O: usize = 2, const A: usize = 2> {
+pub trait ProbabilisticPolicy<const A: usize = 2> {
     type Error;
-    type ObservationKind: Basic;
+    type Observation: ObservationBatch;
 
-    /// Samples `[batch_size, ...action_shape]` from observations `[batch_size, ...observation_shape]`.
+    /// Samples `[batch_size, ...action_shape]` from batched observations.
     /// Keeps the batch axis. The model defines observation conversions; the distribution defines the action dtype and device.
-    fn sample(
-        &self,
-        observations: Tensor<O, Self::ObservationKind>,
-    ) -> Result<Tensor<A>, Self::Error>;
+    fn sample(&self, observations: Self::Observation) -> Result<Tensor<A>, Self::Error>;
 
-    /// Returns the distribution's modal actions `[batch_size, ...action_shape]` for observations `[batch_size, ...observation_shape]`.
+    /// Returns the distribution's modal actions `[batch_size, ...action_shape]` for batched observations.
     /// Keeps the batch axis. The model defines observation conversions; the distribution defines the action dtype and device.
-    fn mode(
-        &self,
-        observations: Tensor<O, Self::ObservationKind>,
-    ) -> Result<Tensor<A>, Self::Error>;
+    fn mode(&self, observations: Self::Observation) -> Result<Tensor<A>, Self::Error>;
 
-    /// Evaluates actions `[batch_size, ...action_shape]` for observations `[batch_size, ...observation_shape]`.
+    /// Evaluates actions `[batch_size, ...action_shape]` for batched observations.
     /// Both returned float tensors have shape `[batch_size, 1]`, with one log probability and entropy statistic per item.
     /// Action batch size, dtype, and device must match the model's distribution parameters. The calculation retains gradient paths.
     fn log_prob_and_entropy(
         &self,
-        observations: Tensor<O, Self::ObservationKind>,
+        observations: Self::Observation,
         actions: Tensor<A>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>;
 }
 
 /// Supplies candidate actions for an exact or sampled policy expectation, such as the objective used by SAC.
 /// Rank `C` includes batch and candidate axes. Candidate kind is independent of observation and sampled action kinds.
-pub trait ExpectationPolicy<const O: usize = 2, const A: usize = 2, const C: usize = 3>:
-    ProbabilisticPolicy<O, A>
+pub trait ExpectationPolicy<const A: usize = 2, const C: usize = 3>:
+    ProbabilisticPolicy<A>
 {
     type CandidateKind: Basic;
 
-    /// Builds rank-`C` candidates `[batch_size, candidate_count, ...action_shape]` from rank-`O` batched observations.
+    /// Builds rank-`C` candidates `[batch_size, candidate_count, ...action_shape]` from batched observations.
     /// Log probabilities and weights have shape `[batch_size, candidate_count, 1]`.
     /// The distribution determines candidate count and kind. The calculation preserves available gradient paths.
     fn expectation(
         &self,
-        observations: Tensor<O, Self::ObservationKind>,
+        observations: Self::Observation,
         samples: NonZeroUsize,
     ) -> Result<ExpectationTerms<C, Self::CandidateKind>, Self::Error>;
 
-    /// Returns scalar target entropy from observations `[batch_size, ...observation_shape]`.
+    /// Returns scalar target entropy from batched observations.
     /// Detaches model outputs before computing the target. The target has no batch or action axes.
-    fn default_target_entropy(
-        &self,
-        observations: Tensor<O, Self::ObservationKind>,
-    ) -> Result<f64, Self::Error>;
+    fn default_target_entropy(&self, observations: Self::Observation) -> Result<f64, Self::Error>;
 }
 
 /// Groups component and native tensor types without supplying execution behavior.
 /// Observation and parameter types describe `[batch_size, ...observation_shape]` and `[batch_size, ...parameter_shape]`.
-/// Action types describe `[batch_size, ...action_shape]`. Policy implementations constrain these types to native Burn tensors.
+/// Action types describe `[batch_size, ...action_shape]`.
 pub trait PolicyTypes: fmt::Debug {
     type Model: fmt::Debug;
     type Distribution: fmt::Debug;
@@ -79,12 +71,12 @@ pub trait PolicyTypes: fmt::Debug {
     type Action;
 }
 
-impl<M: fmt::Debug, D: fmt::Debug, const O: usize, const P: usize, const A: usize, K: Basic>
-    PolicyTypes for (M, D, (Tensor<O, K>, Tensor<P>, Tensor<A>))
+impl<M: fmt::Debug, D: fmt::Debug, O: fmt::Debug, const P: usize, const A: usize> PolicyTypes
+    for (M, D, (O, Tensor<P>, Tensor<A>))
 {
     type Model = M;
     type Distribution = D;
-    type Observation = Tensor<O, K>;
+    type Observation = O;
     type Parameters = Tensor<P>;
     type Action = Tensor<A>;
 }
@@ -125,19 +117,19 @@ impl<T: PolicyTypes> ProbabilisticPolicyModel<T> {
     }
 }
 
-impl<M, D, const O: usize, const P: usize, const A: usize, K: Basic>
-    ProbabilisticPolicyModel<(M, D, (Tensor<O, K>, Tensor<P>, Tensor<A>))>
+impl<M, D, O, const P: usize, const A: usize>
+    ProbabilisticPolicyModel<(M, D, (O, Tensor<P>, Tensor<A>))>
 where
-    M: Module + Forward<O, P, InputKind = K, OutputKind = Float>,
+    O: ObservationBatch,
+    M: Module + Forward<O, Output = Tensor<P>>,
     D: Distribution<P, A> + fmt::Debug,
 {
-    /// Connects an owned native model with input kind `K` and Float output to a distribution.
-    /// Maps `[batch_size, ...observation_shape]` to float `[batch_size, ...parameter_shape]`, preserving batch size.
-    /// The distribution produces `[batch_size, ...action_shape]` of rank A. Ranks O, P, and A each include the batch axis.
+    /// Connects an owned native model accepting observation batch `O` and producing Float parameters to a distribution.
+    /// Maps batched observations to float `[batch_size, ...parameter_shape]`, preserving batch size.
+    /// The distribution produces `[batch_size, ...action_shape]` of rank A. Ranks P and A each include the batch axis.
     /// The model defines observation conversions and owns all parameters visited by Burn.
     pub fn new(module: M, distribution: D) -> Self {
         const {
-            assert!(O >= 1, "policy observations require a batch axis");
             assert!(P >= 1, "policy parameters require a batch axis");
             assert!(A >= 1, "policy actions require a batch axis");
         }
@@ -148,29 +140,24 @@ where
     }
 }
 
-impl<T, D, E, const O: usize, const P: usize, const A: usize, K: Basic> ProbabilisticPolicyModel<T>
+impl<T, D, E, O, const P: usize, const A: usize> ProbabilisticPolicyModel<T>
 where
-    T: PolicyTypes<
-            Distribution = D,
-            Observation = Tensor<O, K>,
-            Parameters = Tensor<P>,
-            Action = Tensor<A>,
-        >,
-    T::Model: Module + Forward<O, P, InputKind = K, OutputKind = Float, Error = E>,
+    O: ObservationBatch,
+    T: PolicyTypes<Distribution = D, Observation = O, Parameters = Tensor<P>, Action = Tensor<A>>,
+    T::Model: Module + Forward<O, Output = Tensor<P>, Error = E>,
     D: Distribution<P, A>,
 {
-    /// Maps rank-`O` observations `[batch_size, ...observation_shape]` to rank-`P` float parameters.
+    /// Maps batched observations to rank-`P` float parameters.
     /// Checks that the model preserves batch size; dtype, device, and gradient behavior remain under its control.
     fn outputs(
         &self,
-        observations: Tensor<O, K>,
+        observations: O,
     ) -> Result<Tensor<P>, ProbabilisticPolicyModelError<E, D::Error>> {
         const {
-            assert!(O >= 1, "policy observations require a batch axis");
             assert!(P >= 1, "policy parameters require a batch axis");
             assert!(A >= 1, "policy actions require a batch axis");
         }
-        let batch_size = observations.dims()[0];
+        let batch_size = observations.batch_size();
         let outputs = self
             .module
             .forward(observations)
@@ -294,25 +281,21 @@ fn validate_policy_values<const R: usize, const P: usize>(
     Ok(())
 }
 
-impl<T, D, E, const O: usize, const P: usize, const A: usize, K: Basic> ProbabilisticPolicy<O, A>
+impl<T, D, E, O, const P: usize, const A: usize> ProbabilisticPolicy<A>
     for ProbabilisticPolicyModel<T>
 where
-    T: PolicyTypes<
-            Distribution = D,
-            Observation = Tensor<O, K>,
-            Parameters = Tensor<P>,
-            Action = Tensor<A>,
-        >,
-    T::Model: Module + Forward<O, P, InputKind = K, OutputKind = Float, Error = E>,
+    O: ObservationBatch,
+    T: PolicyTypes<Distribution = D, Observation = O, Parameters = Tensor<P>, Action = Tensor<A>>,
+    T::Model: Module + Forward<O, Output = Tensor<P>, Error = E>,
     D: Distribution<P, A>,
 {
     type Error = ProbabilisticPolicyModelError<E, D::Error>;
-    type ObservationKind = K;
+    type Observation = O;
 
-    /// Samples rank-`A` actions `[batch_size, ...action_shape]` from rank-`O` observations `[batch_size, ...observation_shape]`.
+    /// Samples rank-`A` actions `[batch_size, ...action_shape]` from batched observations.
     /// The model must preserve batch size. Returned actions share the parameter batch size, floating-point dtype, and device.
     /// The calculation retains gradient paths supplied by the model and distribution.
-    fn sample(&self, observations: Tensor<O, K>) -> Result<Tensor<A>, Self::Error> {
+    fn sample(&self, observations: O) -> Result<Tensor<A>, Self::Error> {
         let outputs = self.outputs(observations)?;
         let actions = self
             .distribution
@@ -322,9 +305,9 @@ where
         Ok(actions)
     }
 
-    /// Returns rank-`A` transformed modes `[batch_size, ...action_shape]` from rank-`O` observations `[batch_size, ...observation_shape]`.
+    /// Returns rank-`A` transformed modes `[batch_size, ...action_shape]` from batched observations.
     /// The result preserves batch size and uses the distribution parameters' floating-point dtype and device.
-    fn mode(&self, observations: Tensor<O, K>) -> Result<Tensor<A>, Self::Error> {
+    fn mode(&self, observations: O) -> Result<Tensor<A>, Self::Error> {
         let outputs = self.outputs(observations)?;
         let actions = self
             .distribution
@@ -334,12 +317,12 @@ where
         Ok(actions)
     }
 
-    /// Evaluates rank-`A` actions `[batch_size, ...action_shape]` under parameters produced from rank-`O` batched observations.
+    /// Evaluates rank-`A` actions `[batch_size, ...action_shape]` under parameters produced from batched observations.
     /// Actions must share parameter batch size, dtype, and device. Returns two `[batch_size, 1]` float tensors with those properties.
     /// Preserves model and distribution gradient paths; the distribution determines whether entropy is analytic or estimated.
     fn log_prob_and_entropy(
         &self,
-        observations: Tensor<O, K>,
+        observations: O,
         actions: Tensor<A>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error> {
         let outputs = self.outputs(observations)?;
@@ -354,26 +337,22 @@ where
     }
 }
 
-impl<T, D, E, const O: usize, const P: usize, const A: usize, const C: usize, K: Basic>
-    ExpectationPolicy<O, A, C> for ProbabilisticPolicyModel<T>
+impl<T, D, E, O, const P: usize, const A: usize, const C: usize> ExpectationPolicy<A, C>
+    for ProbabilisticPolicyModel<T>
 where
-    T: PolicyTypes<
-            Distribution = D,
-            Observation = Tensor<O, K>,
-            Parameters = Tensor<P>,
-            Action = Tensor<A>,
-        >,
-    T::Model: Module + Forward<O, P, InputKind = K, OutputKind = Float, Error = E>,
+    O: ObservationBatch,
+    T: PolicyTypes<Distribution = D, Observation = O, Parameters = Tensor<P>, Action = Tensor<A>>,
+    T::Model: Module + Forward<O, Output = Tensor<P>, Error = E>,
     D: DifferentiableExpectation<P, A, C>,
 {
     type CandidateKind = D::CandidateKind;
 
-    /// Produces rank-`C` candidates `[batch_size, candidate_count, ...action_shape]` from rank-`O` batched observations.
+    /// Produces rank-`C` candidates `[batch_size, candidate_count, ...action_shape]` from batched observations.
     /// Log probabilities and weights are `[batch_size, candidate_count, 1]` with the parameters' floating-point dtype and device.
     /// Candidate kind comes from the distribution. Candidate device and batch size match the parameters; gradient paths remain available.
     fn expectation(
         &self,
-        observations: Tensor<O, K>,
+        observations: O,
         samples: NonZeroUsize,
     ) -> Result<ExpectationTerms<C, Self::CandidateKind>, Self::Error> {
         const {
@@ -400,9 +379,9 @@ where
         Ok(terms)
     }
 
-    /// Returns scalar target entropy for rank-`O` observations `[batch_size, ...observation_shape]`.
+    /// Returns scalar target entropy for batched observations.
     /// Detaches rank-`P` distribution parameters before calculating the fixed target; no tensor axes remain in the result.
-    fn default_target_entropy(&self, observations: Tensor<O, K>) -> Result<f64, Self::Error> {
+    fn default_target_entropy(&self, observations: O) -> Result<f64, Self::Error> {
         let outputs = self.outputs(observations)?.detach();
         self.distribution
             .default_target_entropy(&outputs)
@@ -451,9 +430,8 @@ mod tests {
         layer: Linear,
     }
 
-    impl Forward<4, 2> for ObservationModel {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<4>> for ObservationModel {
+        type Output = Tensor<2>;
         type Error = ModelError;
 
         /// Maps image observations `[batch_size, 1, 2, 2]` to float parameters `[batch_size, 2]`.
@@ -469,9 +447,8 @@ mod tests {
         }
     }
 
-    impl Forward<2, 2> for ObservationModel {
-        type InputKind = Int;
-        type OutputKind = Float;
+    impl Forward<Tensor<2, Int>> for ObservationModel {
+        type Output = Tensor<2>;
         type Error = ModelError;
 
         /// Casts integer observations `[batch_size, 2]` to the layer's float dtype and returns `[batch_size, 2]`.
@@ -486,9 +463,8 @@ mod tests {
         layer: Linear,
     }
 
-    impl Forward<2, 2> for BooleanObservationModel {
-        type InputKind = burn::tensor::Bool;
-        type OutputKind = Float;
+    impl Forward<Tensor<2, burn::tensor::Bool>> for BooleanObservationModel {
+        type Output = Tensor<2>;
         type Error = ModelError;
 
         /// Casts boolean observations `[batch_size, 2]` to the layer's float dtype and returns `[batch_size, 2]`.
@@ -507,9 +483,8 @@ mod tests {
         offset: f64,
     }
 
-    impl Forward<2, 2> for OffsetModel {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<2>> for OffsetModel {
+        type Output = Tensor<2>;
         type Error = ModelError;
 
         /// Maps `[batch_size, 2]` observations to `[batch_size, 2]` parameters and adds a fixed offset.
@@ -524,9 +499,8 @@ mod tests {
         layer: Linear,
     }
 
-    impl Forward<2, 2> for WrongBatchModel {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<2>> for WrongBatchModel {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Returns `[1, 2]` parameters for `[batch_size, 2]` observations to test invalid batch handling.
@@ -985,5 +959,51 @@ mod tests {
             .sum()
             .backward();
         assert!(parameter.grad(&gradients).is_some());
+    }
+
+    #[test]
+    fn probabilistic_policy_accepts_tuple_observations_directly() {
+        #[derive(Module, Debug)]
+        struct TuplePolicyModel {
+            layer: Linear,
+        }
+
+        impl Forward<(Tensor<2>, Tensor<2, Int>)> for TuplePolicyModel {
+            type Output = Tensor<2>;
+            type Error = ModelError;
+
+            /// Encodes `(Float [batch, 2], Int [batch, 1])` into logits `[batch, 2]`.
+            fn forward(
+                &self,
+                (state, flag): (Tensor<2>, Tensor<2, Int>),
+            ) -> Result<Tensor<2>, Self::Error> {
+                let dtype = self.layer.weight.val().dtype();
+                let combined = Tensor::cat(vec![state, flag.float().cast(dtype)], 1);
+                Forward::forward(&self.layer, combined)
+            }
+        }
+
+        let device = Device::flex().autodiff();
+        let model = TuplePolicyModel {
+            layer: Linear {
+                weight: Initializer::Constant { value: 0.25 }.init([3, 2], &device),
+                bias: Some(Initializer::Zeros.init([2], &device)),
+            },
+        };
+        let policy = ProbabilisticPolicyModel::new(model, CategoricalDistribution);
+        let obs = (
+            Tensor::<2>::ones([2, 2], &device),
+            Tensor::<2, Int>::from_data([[1i64], [0]], &device),
+        );
+
+        let sampled = policy.sample(obs.clone()).unwrap();
+        assert_eq!(sampled.dims(), [2, 2]);
+        let modal = policy.mode(obs.clone()).unwrap();
+        assert_eq!(modal.dims(), [2, 2]);
+        let (log_prob, entropy) = policy.log_prob_and_entropy(obs, sampled).unwrap();
+        assert_eq!(log_prob.dims(), [2, 1]);
+        assert_eq!(entropy.dims(), [2, 1]);
+        let gradients = log_prob.sum().backward();
+        assert!(policy.module().layer.weight.grad(&gradients).is_some());
     }
 }

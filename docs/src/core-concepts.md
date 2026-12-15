@@ -21,11 +21,13 @@ DQN, and `DDQNAgent` implements Double DQN.
 An agent coordinates the pieces needed for training: model modules, optimizers,
 schedules, buffers, distributions, and update logic.
 
-Action and observation spaces share `TensorBatchTypes` from `modurl::tensor_rank`.
-This contract declares `Kind`, `Item`, and `Batch`. `Item` omits the batch axis;
-`Batch` adds one leading batch axis. The types must agree with `NextRank` and
-`PrevRank`. `ActionSpace<A>` and `ObservationSpace<O>` bind the batch type to a
-native Burn tensor with the declared rank and kind.
+Action spaces inherit `TensorBatchTypes` from `modurl::tensor_rank`, which
+declares `Kind`, `Item`, and `Batch` (`Item` omits the batch axis; `Batch` adds
+one leading batch axis, agreeing with `NextRank` and `PrevRank`).
+`ActionSpace<A>` binds the action batch type to a native Burn tensor with rank
+`A` and the declared kind. `ObservationSpace` declares an associated
+`Batch: ObservationBatch`, whose unbatched item type is
+`<Batch as ObservationBatch>::Item`.
 
 For `BoxSpace<2>`, `Item` is `Tensor<1>` and `Batch` is `Tensor<2>`.
 For `Discrete`, those types are `Tensor<1, Int>` and `Tensor<2, Int>`.
@@ -33,10 +35,12 @@ For `Discrete`, those types are `Tensor<1, Int>` and `Tensor<2, Int>`.
 agent inputs use each space's `Batch`. Dtype and device requirements still
 follow the environment and model contracts.
 
-Custom spaces implement `TensorBatchTypes` once, then implement the observation
-or action space methods. Space trait objects must specify `Kind`, `Item`, and
-`Batch`. Original policy samples retain their own layout; `ActionMap` converts
-them into environment action batches.
+Custom observation spaces implement `ObservationSpace` directly by choosing
+`type Batch`. Custom action spaces implement `TensorBatchTypes` first, then
+`ActionSpace<A>`. Observation space trait objects specify `Batch`; action space
+trait objects specify `Kind`, `Item`, and `Batch`. Original policy samples
+retain their own layout; `ActionMap` converts them into environment action
+batches.
 
 ## Environments and Spaces
 
@@ -72,7 +76,8 @@ and `Shape::Tuple(Vec<Shape>)` stores child shapes, which can themselves be
 tuples. Import `Shape` from `modurl::spaces` or `modurl::prelude`. Use
 `as_leaf()` to borrow the dimensions or `as_tuple()` to borrow the children;
 each returns `None` on the other variant. Built-in `BoxSpace` and `Discrete`
-return leaves. `ActionMap::policy_shape()` still returns a `Vec<usize>` for
+return leaves, and 2- to 12-tuples of observation spaces implement
+`ObservationSpace` returning `Shape::Tuple`. `ActionMap::policy_shape()` still returns a `Vec<usize>` for
 the policy output, which can differ from the environment action shape.
 
 CartPole has a discrete action space. That is why the PPO example uses

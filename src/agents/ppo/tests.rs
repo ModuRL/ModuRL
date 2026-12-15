@@ -1,5 +1,4 @@
 use super::*;
-use crate::tensor_rank::TensorBatchTypes;
 use crate::{
     gym::{Gym, ResetInfo, StepInfo},
     models::{Forward, MLP},
@@ -9,7 +8,7 @@ use burn::{
     module::{Module, ModuleVisitor, Param},
     nn::{Initializer, Tanh},
     optim::GradientsParams,
-    tensor::{Bool, DType, Device, Float},
+    tensor::{Bool, DType, Device, Float, kind::Basic},
 };
 use std::convert::Infallible;
 use std::sync::{
@@ -104,8 +103,9 @@ impl Gym<usize> for TwoStepTestGym {
 mod rollout_batch_tests {
     use burn::tensor::{DType, Device, Tensor};
 
-    use super::{PPOExperience, PPOPreparedExperience};
+    use super::{PPOExperience, PPOPreparedExperience, PPORolloutBatchError};
     use crate::buffers::experience::{Experience, ExperienceBatchError};
+    use crate::observation_batch::ObservationBatchError;
 
     /// Creates Float rank-3 observations `[2, 1, 2]`, rank-2 actions `[2, 1]`, and scalar statistics `[2, 1]`.
     /// Uses F64 on the supplied device and retains observation gradients.
@@ -144,9 +144,9 @@ mod rollout_batch_tests {
             });
         }
         let batch = PPOExperience::batch(&experiences).unwrap();
-        let observations: Tensor<4> = batch.observations;
+        let observations: Tensor<3> = batch.observations;
         let actions: Tensor<3> = batch.actions;
-        assert_eq!(observations.dims(), [2, 2, 1, 2]);
+        assert_eq!(observations.dims(), [4, 1, 2]);
         assert_eq!(actions.dims(), [2, 2, 1]);
         assert_eq!(observations.dtype(), DType::F64);
         assert_eq!(observations.device(), device);
@@ -184,14 +184,34 @@ mod rollout_batch_tests {
     fn rollout_batch_reports_empty_and_mismatched_columns() {
         assert!(matches!(
             <PPOExperience as Experience>::batch(&[]),
-            Err(ExperienceBatchError::EmptyBatch)
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::EmptyBatch
+            ))
         ));
         let device = Device::flex().autodiff();
         let mut experiences = [transition(1.0, &device), transition(10.0, &device)];
         experiences[1].rewards = experiences[1].rewards.clone().cast(DType::F32);
         assert!(matches!(
             PPOExperience::batch(&experiences),
-            Err(ExperienceBatchError::DTypeMismatch { index: 1, .. })
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::DTypeMismatch { index: 1, .. }
+            ))
+        ));
+        let mut bad_obs = [transition(1.0, &device), transition(10.0, &device)];
+        bad_obs[1].observations = bad_obs[1].observations.clone().cast(DType::F32);
+        assert!(matches!(
+            PPOExperience::batch(&bad_obs),
+            Err(PPORolloutBatchError::Observation(
+                ObservationBatchError::DTypeMismatch { index: 1, .. }
+            ))
+        ));
+        let mut bad_env_count = [transition(1.0, &device), transition(10.0, &device)];
+        bad_env_count[1].observations = Tensor::zeros([1, 1, 2], (&device, DType::F64));
+        assert!(matches!(
+            PPOExperience::batch(&bad_env_count),
+            Err(PPORolloutBatchError::Experience(
+                ExperienceBatchError::ShapeMismatch { index: 1, .. }
+            ))
         ));
     }
 
@@ -250,9 +270,8 @@ mod schedule_tests {
         dropout: Dropout,
     }
 
-    impl Forward<2, 2> for DropoutTrunk {
-        type InputKind = Float;
-        type OutputKind = Float;
+    impl Forward<Tensor<2>> for DropoutTrunk {
+        type Output = Tensor<2>;
         type Error = Infallible;
 
         /// Applies dropout to `[batch_size, features]`, preserving shape, dtype, and device.
@@ -269,12 +288,11 @@ mod schedule_tests {
         kind: PhantomData<K>,
     }
 
-    impl<K: Basic> Forward<2, 2> for ObservationModel<K>
+    impl<K: Basic> Forward<Tensor<2, K>> for ObservationModel<K>
     where
         burn::tensor::FloatDType: burn::tensor::Cast<2, K, OutputKind = Float>,
     {
-        type InputKind = K;
-        type OutputKind = Float;
+        type Output = Tensor<2>;
         type Error = crate::models::ModelError;
 
         /// Converts native observations [batch_size, input_features] inside the model and returns Float outputs [batch_size, output_features].
@@ -420,9 +438,8 @@ mod schedule_tests {
             calls: Arc<AtomicUsize>,
         }
 
-        impl Forward<2, 2> for CountingTrunk {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<2>> for CountingTrunk {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Returns observations `[batch, 4]` unchanged and counts encoder calls.
@@ -437,9 +454,8 @@ mod schedule_tests {
             value: Param<Tensor<1>>,
         }
 
-        impl Forward<2, 2> for ConstantCritic {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<2>> for ConstantCritic {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Expands the learned value `[1]` to `[batch, 1]` for observations `[batch, 4]`.
@@ -621,9 +637,8 @@ mod schedule_tests {
         #[derive(Module, Debug)]
         struct FlattenModel;
 
-        impl Forward<3, 2> for FlattenModel {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<3>> for FlattenModel {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Combines matrix item axes in [batch_size, 2, 2] into features [batch_size, 4].
@@ -637,7 +652,7 @@ mod schedule_tests {
             device: Device,
         }
 
-        impl Gym<(), 3> for MatrixGym {
+        impl Gym for MatrixGym {
             type Error = Infallible;
             type ActionSpace = Discrete;
             type ObservationSpace = BoxSpace<3>;
@@ -674,7 +689,7 @@ mod schedule_tests {
         }
 
         let device = Device::flex().autodiff();
-        let mut env: VectorizedGymWrapper<MatrixGym, (), 3> = MatrixGym {
+        let mut env: VectorizedGymWrapper<MatrixGym> = MatrixGym {
             device: device.clone(),
         }
         .into();
@@ -718,13 +733,9 @@ mod schedule_tests {
     fn integer_and_boolean_observations_reach_native_models() {
         struct BoolSpace;
 
-        impl TensorBatchTypes for BoolSpace {
-            type Kind = Bool;
-            type Item = Tensor<1, Bool>;
+        impl ObservationSpace for BoolSpace {
             type Batch = Tensor<2, Bool>;
-        }
 
-        impl ObservationSpace<2> for BoolSpace {
             /// Accepts Bool observations [batch_size, 1] without changing their dtype, device, or axes.
             fn contains(&self, values: &Tensor<2, Bool>) -> bool {
                 values.dims()[1] == 1
@@ -814,9 +825,8 @@ mod schedule_tests {
         #[derive(Module, Debug)]
         struct BooleanTrunk;
 
-        impl Forward<2, 2> for BooleanTrunk {
-            type InputKind = Bool;
-            type OutputKind = Float;
+        impl Forward<Tensor<2, Bool>> for BooleanTrunk {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Converts Bool observations [batch_size, 1] into F64 features of the same shape inside the model.
@@ -830,9 +840,8 @@ mod schedule_tests {
             weight: Param<Tensor<2>>,
         }
 
-        impl Forward<2, 2> for FloatHead {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<2>> for FloatHead {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Maps F64 features [batch_size, 1] to F64 outputs [batch_size, output_features].
@@ -844,13 +853,9 @@ mod schedule_tests {
 
         struct BooleanSpace;
 
-        impl TensorBatchTypes for BooleanSpace {
-            type Kind = Bool;
-            type Item = Tensor<1, Bool>;
+        impl ObservationSpace for BooleanSpace {
             type Batch = Tensor<2, Bool>;
-        }
 
-        impl ObservationSpace<2> for BooleanSpace {
             /// Checks Bool observations [batch_size, 1] without changing their layout, dtype, or device.
             fn contains(&self, values: &Tensor<2, Bool>) -> bool {
                 values.dims()[1] == 1
@@ -1237,9 +1242,8 @@ mod schedule_tests {
             weight: Param<Tensor<1>>,
         }
 
-        impl Forward<2, 2> for ObservationCritic {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<2>> for ObservationCritic {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Returns the first feature times the learned weight, mapping [batch_size, 4] to [batch_size, 1].
@@ -1463,9 +1467,8 @@ mod schedule_tests {
         #[derive(Module, Debug)]
         struct UnitCritic;
 
-        impl Forward<2, 2> for UnitCritic {
-            type InputKind = Float;
-            type OutputKind = Float;
+        impl Forward<Tensor<2>> for UnitCritic {
+            type Output = Tensor<2>;
             type Error = Infallible;
 
             /// Returns Float values [batch_size, 1] for observations [batch_size, 4], preserving dtype and device.
@@ -2198,5 +2201,314 @@ mod schedule_tests {
                 }
             }
         }
+    }
+
+    #[derive(Clone)]
+    struct ImageAndLivesGym {
+        device: Device,
+        step: usize,
+        lives: i64,
+        truncate_at: usize,
+    }
+
+    impl ImageAndLivesGym {
+        fn new(device: Device, truncate_at: usize) -> Self {
+            Self {
+                device,
+                step: 0,
+                lives: 3,
+                truncate_at,
+            }
+        }
+
+        /// Builds one unbatched `(U8 image [2, 2, 2], I64 lives [1], F32 velocity [2])` observation.
+        fn observation(&self) -> (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>) {
+            let pixel = ((self.step * 17 + self.lives as usize * 11) % 256) as u8;
+            let image = Tensor::<3, Int>::from_data(
+                TensorData::new(vec![pixel; 8], [2, 2, 2]),
+                (&self.device, DType::U8),
+            );
+            let lives = Tensor::<1, Int>::from_data(
+                TensorData::new(vec![self.lives], [1]),
+                (&self.device, DType::I64),
+            );
+            let velocity = Tensor::<1>::from_data(
+                TensorData::new(
+                    vec![self.step as f32 * 0.1, -(self.lives as f32) * 0.2],
+                    [2],
+                ),
+                (&self.device, DType::F32),
+            );
+            (image, lives, velocity)
+        }
+    }
+
+    #[derive(Clone)]
+    struct U8ImageSpace {
+        shape: [usize; 3],
+    }
+
+    impl ObservationSpace for U8ImageSpace {
+        type Batch = Tensor<4, Int>;
+
+        /// Checks that U8 image batches `[batch_size, channels, height, width]` match `self.shape`.
+        fn contains(&self, values: &Tensor<4, Int>) -> bool {
+            values.dtype() == DType::U8 && values.dims()[1..] == self.shape
+        }
+
+        fn shape(&self) -> crate::spaces::Shape {
+            crate::spaces::Shape::Leaf(self.shape.to_vec())
+        }
+    }
+
+    impl Gym<(), 2> for ImageAndLivesGym {
+        type Error = Infallible;
+        type ActionSpace = Discrete;
+        type ObservationSpace = (U8ImageSpace, Discrete, BoxSpace<2>);
+
+        fn reset(
+            &mut self,
+        ) -> Result<ResetInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Infallible>
+        {
+            self.step = 0;
+            self.lives = 3;
+            Ok(ResetInfo {
+                observation: self.observation(),
+                info: (),
+            })
+        }
+
+        /// Steps the mixed-dtype tuple gym with discrete action `[1]`, alternating termination and truncation.
+        fn step(
+            &mut self,
+            action: Tensor<1, Int>,
+        ) -> Result<StepInfo<(), (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>)>, Infallible> {
+            self.step += 1;
+            let chosen = action
+                .into_data()
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .unwrap()[0];
+            if chosen == 0 {
+                self.lives = (self.lives - 1).max(0);
+            }
+            let terminated = self.lives == 0;
+            let truncated = !terminated && self.step >= self.truncate_at;
+            let reward = if chosen == 1 { 1.0f32 } else { 0.25f32 };
+            let observation = self.observation();
+            Ok(StepInfo {
+                observation,
+                reward,
+                terminated,
+                truncated,
+                info: (),
+            })
+        }
+
+        fn action_space(&self) -> Self::ActionSpace {
+            Discrete::new(2).unwrap()
+        }
+
+        fn observation_space(&self) -> Self::ObservationSpace {
+            (
+                U8ImageSpace { shape: [2, 2, 2] },
+                Discrete::new(4).unwrap(),
+                BoxSpace::<2>::new_with_universal_bounds([1, 2], -10.0, 10.0, &self.device),
+            )
+        }
+    }
+
+    #[derive(Module, Debug)]
+    struct ImageAndLivesModel {
+        layer: burn::nn::Linear,
+    }
+
+    impl ImageAndLivesModel {
+        fn new(output_size: usize, device: &Device) -> Self {
+            Self {
+                layer: LinearConfig::new(11, output_size)
+                    .with_initializer(Initializer::Constant { value: 0.1 })
+                    .init(device),
+            }
+        }
+    }
+
+    impl Forward<(Tensor<4, Int>, Tensor<2, Int>, Tensor<2>)> for ImageAndLivesModel {
+        type Output = Tensor<2>;
+        type Error = crate::models::ModelError;
+
+        /// Encodes `(U8 image [batch, 2, 2, 2], I64 lives [batch, 1], F32 velocity [batch, 2])` into F32 `[batch, output_size]`.
+        /// Asserts native dtypes are preserved through rollout storage and minibatching.
+        fn forward(
+            &self,
+            (image, lives, velocity): (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>),
+        ) -> Result<Tensor<2>, Self::Error> {
+            assert_eq!(image.dtype(), DType::U8);
+            assert_eq!(lives.dtype(), DType::I64);
+            assert_eq!(velocity.dtype(), DType::F32);
+            let image_features = image.float().cast(DType::F32).flatten::<2>(1, 3) / 255.0;
+            let lives_features = lives.float().cast(DType::F32) / 3.0;
+            let combined = Tensor::cat(vec![image_features, lives_features, velocity], 1);
+            Forward::forward(&self.layer, combined)
+        }
+    }
+
+    #[test]
+    fn ppo_shared_network_trains_on_mixed_dtype_tuple_observations() {
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let device = Device::flex().autodiff();
+        device.seed(41);
+
+        let mut env = VectorizedGymWrapper::new(vec![
+            ImageAndLivesGym::new(device.clone(), 3),
+            ImageAndLivesGym::new(device.clone(), 4),
+        ])
+        .unwrap();
+
+        let trunk = ImageAndLivesModel::new(4, &device);
+        let initial_trunk = trunk.layer.weight.val().into_data();
+        let network = SharedPPONetwork::builder()
+            .shared_network(trunk)
+            .actor_head(ProbabilisticPolicyModel::new(
+                mlp(4, 2, &device),
+                CategoricalDistribution,
+            ))
+            .critic_head(mlp(4, 1, &device))
+            .optimizer(SgdConfig::new().init())
+            .learning_rate(1e-2)
+            .build()
+            .unwrap();
+
+        let mut agent = PPOAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .network_info(network)
+            .batch_size(8)
+            .mini_batch_size(4)
+            .num_epochs(2)
+            .training_horizon(16)
+            .build()
+            .unwrap();
+
+        agent.learn(&mut env, 16).unwrap();
+
+        let updated_trunk = agent.network_info.models().0.layer.weight.val().into_data();
+        assert_ne!(initial_trunk, updated_trunk);
+
+        let reset = env.reset().unwrap();
+        let deterministic = agent.act_deterministic(&reset).unwrap();
+        assert_eq!(deterministic.dims(), [2, 1]);
+    }
+
+    #[test]
+    fn ppo_separate_network_trains_on_mixed_dtype_tuple_observations() {
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let device = Device::flex().autodiff();
+        device.seed(42);
+
+        let mut env = VectorizedGymWrapper::new(vec![
+            ImageAndLivesGym::new(device.clone(), 3),
+            ImageAndLivesGym::new(device.clone(), 4),
+        ])
+        .unwrap();
+
+        let actor_model = ImageAndLivesModel::new(2, &device);
+        let critic_model = ImageAndLivesModel::new(1, &device);
+        let initial_actor = actor_model.layer.weight.val().into_data();
+        let initial_critic = critic_model.layer.weight.val().into_data();
+
+        let network = SeparatePPONetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(
+                actor_model,
+                CategoricalDistribution,
+            ))
+            .critic_network(critic_model)
+            .actor_optimizer(SgdConfig::new().init())
+            .critic_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(1e-2)
+            .critic_learning_rate(1e-2)
+            .build()
+            .unwrap();
+
+        let mut agent = PPOAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .network_info(network)
+            .batch_size(8)
+            .mini_batch_size(4)
+            .num_epochs(2)
+            .training_horizon(16)
+            .build()
+            .unwrap();
+
+        agent.learn(&mut env, 16).unwrap();
+
+        let (updated_actor_policy, updated_critic) = agent.network_info.models();
+        assert_ne!(
+            initial_actor,
+            updated_actor_policy.module().layer.weight.val().into_data()
+        );
+        assert_ne!(
+            initial_critic,
+            updated_critic.layer.weight.val().into_data()
+        );
+    }
+
+    #[test]
+    fn a2c_trains_on_mixed_dtype_tuple_observations() {
+        use crate::agents::a2c::{A2CAgent, SeparateA2CNetwork};
+
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let device = Device::flex().autodiff();
+        device.seed(43);
+
+        let mut env = VectorizedGymWrapper::new(vec![
+            ImageAndLivesGym::new(device.clone(), 3),
+            ImageAndLivesGym::new(device.clone(), 4),
+        ])
+        .unwrap();
+
+        let actor_model = ImageAndLivesModel::new(2, &device);
+        let critic_model = ImageAndLivesModel::new(1, &device);
+        let initial_actor = actor_model.layer.weight.val().into_data();
+        let initial_critic = critic_model.layer.weight.val().into_data();
+
+        let network = SeparateA2CNetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(
+                actor_model,
+                CategoricalDistribution,
+            ))
+            .critic_network(critic_model)
+            .actor_optimizer(SgdConfig::new().init())
+            .critic_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(1e-2)
+            .critic_learning_rate(1e-2)
+            .build()
+            .unwrap();
+
+        let mut agent = A2CAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .network_info(network.into())
+            .batch_size(8)
+            .training_horizon(16)
+            .build()
+            .unwrap();
+
+        agent.learn(&mut env, 16).unwrap();
+
+        let (updated_actor_policy, updated_critic) = agent.inner.network_info.models();
+        assert_ne!(
+            initial_actor,
+            updated_actor_policy.module().layer.weight.val().into_data()
+        );
+        assert_ne!(
+            initial_critic,
+            updated_critic.layer.weight.val().into_data()
+        );
+
+        let reset = env.reset().unwrap();
+        let deterministic = agent.act_deterministic(&reset).unwrap();
+        assert_eq!(deterministic.dims(), [2, 1]);
     }
 }

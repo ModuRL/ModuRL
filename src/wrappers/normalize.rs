@@ -1,13 +1,14 @@
 //! Running observation and reward normalization wrappers.
 
-use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
+use crate::observation_batch::ObservationBatch;
+use crate::tensor_rank::TensorBatchTypes;
 use burn::{
     module::{Module, Param},
-    tensor::{DType, Device, Int, Tensor, TensorData, TensorReadError, kind::Basic},
+    tensor::{DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
 };
 
 use crate::{
-    gym::{Gym, LegalActionsGym, PerfectStateGym, ResetInfo, StepInfo},
+    gym::{Gym, PerfectStateGym, ResetInfo, StepInfo},
     spaces::{ActionSpace, ObservationSpace, Shape},
 };
 
@@ -406,14 +407,13 @@ impl<G> NormalizeObservationGym<G> {
     }
 }
 
-impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BO, BA>
+impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BA>
     for NormalizeObservationGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: Gym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
+    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
 {
     type Error = NormalizeObservationGymError<G::Error>;
     type ActionSpace = G::ActionSpace;
@@ -455,13 +455,12 @@ where
 }
 
 impl<G, I, const O: usize, const BO: usize, const BA: usize, K: Basic, AK: Basic>
-    PerfectStateGym<I, BO, BA> for NormalizeObservationGym<G>
+    PerfectStateGym<I, BA> for NormalizeObservationGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
+    G: PerfectStateGym<I, BA>,
+    G::ObservationSpace: ObservationSpace<Batch = Tensor<BO, K>>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
+    Tensor<BO, K>: ObservationBatch<Item = Tensor<O, K>>,
 {
     type State = NormalizeObservationGymState<G::State>;
 
@@ -484,22 +483,6 @@ where
         self.update_statistics = state.update_statistics;
         self.statistics_shape_checked = false;
         Ok(())
-    }
-}
-
-impl<G, I, const O: usize, const BO: usize, K: Basic> LegalActionsGym<I, BO>
-    for NormalizeObservationGym<G>
-where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K, Item = Tensor<O, K>>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-    Tensor<BO, K>: PrevRank<Prev = Tensor<O, K>>,
-    Tensor<O, K>: NextRank<Next = Tensor<BO, K>>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym
-            .legal_actions()
-            .map_err(NormalizeObservationGymError::GymError)
     }
 }
 
@@ -621,30 +604,40 @@ impl<S> NormalizeRewardGymState<S> {
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> Gym<I, BO, BA>
-    for NormalizeRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> Gym<I, BA> for NormalizeRewardGym<G>
 where
-    G: Gym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: Gym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type Error = G::Error;
     type ActionSpace = G::ActionSpace;
     type ObservationSpace = G::ObservationSpace;
 
-    /// Returns the inner gym's unbatched rank-`BO - 1` observation, preserving its kind, dtype, device, and item axes.
+    /// Returns the inner gym's unbatched observation, preserving its kind, dtype, device, and item axes.
     fn reset(
         &mut self,
-    ) -> Result<ResetInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        ResetInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         self.gym.reset()
     }
 
-    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched rank-`BO - 1` observation; scalars use `[1]`.
+    /// Forwards an unbatched rank-`BA - 1` action and returns an unbatched observation; scalar actions use `[1]`.
     /// Preserves tensor shapes, kinds, dtypes, and devices, subject to the inner gym's input requirements.
     fn step(
         &mut self,
         action: <Self::ActionSpace as TensorBatchTypes>::Item,
-    ) -> Result<StepInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>, Self::Error> {
+    ) -> Result<
+        StepInfo<
+            I,
+            <<Self::ObservationSpace as ObservationSpace>::Batch as ObservationBatch>::Item,
+        >,
+        Self::Error,
+    > {
         let mut step = self.gym.step(action)?;
         self.discounted_reward = self.discounted_reward * self.gamma + f64::from(step.reward);
         if self.update_statistics {
@@ -667,11 +660,9 @@ where
     }
 }
 
-impl<G, I, const BO: usize, const BA: usize, K: Basic, AK: Basic> PerfectStateGym<I, BO, BA>
-    for NormalizeRewardGym<G>
+impl<G, I, const BA: usize, AK: Basic> PerfectStateGym<I, BA> for NormalizeRewardGym<G>
 where
-    G: PerfectStateGym<I, BO, BA>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
+    G: PerfectStateGym<I, BA>,
     G::ActionSpace: ActionSpace<BA, Kind = AK>,
 {
     type State = NormalizeRewardGymState<G::State>;
@@ -693,17 +684,6 @@ where
         self.discounted_reward = state.discounted_reward;
         self.update_statistics = state.update_statistics;
         Ok(())
-    }
-}
-
-impl<G, I, const BO: usize, K: Basic> LegalActionsGym<I, BO> for NormalizeRewardGym<G>
-where
-    G: LegalActionsGym<I, BO>,
-    G::ObservationSpace: ObservationSpace<BO, Kind = K>,
-    G::ActionSpace: ActionSpace<2, Kind = Int>,
-{
-    fn legal_actions(&self) -> Result<Vec<usize>, Self::Error> {
-        self.gym.legal_actions()
     }
 }
 

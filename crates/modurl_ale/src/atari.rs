@@ -3,6 +3,7 @@ use bon::bon;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData, TensorReadError};
 use modurl::{
     gym::{Gym, ResetInfo, StepInfo},
+    observation_batch::ObservationBatch,
     spaces::{Discrete, ObservationSpace, Shape},
     tensor_rank::{NextRank, PrevRank, TensorBatchTypes},
 };
@@ -75,19 +76,12 @@ impl<const B: usize> AtariObservationSpace<B> {
     }
 }
 
-impl<const B: usize> TensorBatchTypes for AtariObservationSpace<B>
+impl<const B: usize> ObservationSpace for AtariObservationSpace<B>
 where
-    Tensor<B, Int>: PrevRank,
+    Tensor<B, Int>: ObservationBatch,
 {
-    type Kind = Int;
-    type Item = <Tensor<B, Int> as PrevRank>::Prev;
     type Batch = Tensor<B, Int>;
-}
 
-impl<const B: usize> ObservationSpace<B> for AtariObservationSpace<B>
-where
-    Tensor<B, Int>: PrevRank,
-{
     /// Checks CPU U8 batches [batch_size, ...self.shape()], preserving all axes.
     fn contains(&self, observations: &Tensor<B, Int>) -> bool {
         observations.dims()[1..] == self.shape
@@ -113,9 +107,13 @@ pub struct AtariInfo {
 /// CPU Atari environment with native U8 observations determined by mode M.
 ///
 /// ```compile_fail
-/// use modurl::gym::Gym;
+/// use burn::tensor::{Int, Tensor};
+/// use modurl::{gym::Gym, spaces::ObservationSpace};
 /// use modurl_ale::{AtariGym, AtariInfo, Ram};
-/// fn requires_rgb_rank<G: Gym<AtariInfo, 4, 2>>() {}
+/// fn requires_rgb_rank<G: Gym<AtariInfo, 2>>()
+/// where
+///     G::ObservationSpace: ObservationSpace<Batch = Tensor<4, Int>>,
+/// {}
 /// requires_rgb_rank::<AtariGym<Ram>>();
 /// ```
 /// Actions are Int [1] indices into the ROM's minimal action set. The environment remains thread-affine.
@@ -372,7 +370,7 @@ where
     }
 }
 
-impl<M, const D: usize, const B: usize> Gym<AtariInfo, B, 2> for AtariGym<M>
+impl<M, const D: usize, const B: usize> Gym<AtariInfo, 2> for AtariGym<M>
 where
     M: AtariObservationMode<
             Space = AtariObservationSpace<B>,
@@ -380,7 +378,7 @@ where
             Batch = Tensor<B, Int>,
         >,
     Tensor<D, Int>: NextRank<Next = Tensor<B, Int>>,
-    Tensor<B, Int>: PrevRank<Prev = Tensor<D, Int>>,
+    Tensor<B, Int>: ObservationBatch<Item = Tensor<D, Int>> + PrevRank<Prev = Tensor<D, Int>>,
 {
     type Error = AtariGymError;
     type ActionSpace = Discrete;

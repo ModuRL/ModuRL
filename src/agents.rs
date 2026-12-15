@@ -39,23 +39,15 @@ impl<const D: usize, K: Basic> ToEnvironmentActions for Tensor<D, K> {
 }
 
 /// Selects native environment actions and trains through batched environment interaction.
-/// Ranks `O` and `A` include the batch axis; `PrevRank` determines each unbatched terminal observation type.
-/// Scalar observations use `[batch_size, 1]` and terminal observations use `[1]`.
-/// Associated spaces determine the native observation and action kinds.
-pub trait Agent<I = (), const O: usize = 2, const A: usize = 2> {
+/// Rank `A` describes action batches; associated spaces determine the native observation batch and action kinds.
+pub trait Agent<I = (), const A: usize = 2> {
     type Error: From<<Self::TrainingActions as ToEnvironmentActions>::Error>;
     /// Environment type accepted by `learn`; built-in agents use `dyn MultiGym + 'e` with their gym error type.
     type Env<'e>: ?Sized
-        + MultiGym<
-            I,
-            O,
-            A,
-            ActionSpace = Self::ActionSpace,
-            ObservationSpace = Self::ObservationSpace,
-        >;
+        + MultiGym<I, A, ActionSpace = Self::ActionSpace, ObservationSpace = Self::ObservationSpace>;
 
     type ActionSpace: ActionSpace<A>;
-    type ObservationSpace: ObservationSpace<O>;
+    type ObservationSpace: ObservationSpace;
 
     /// Extra input `act_for_training` and `act` need beyond observations, such as an environment to search; `()` when observations suffice.
     type ActContext<'c>: ?Sized;
@@ -65,17 +57,17 @@ pub trait Agent<I = (), const O: usize = 2, const A: usize = 2> {
         Actions = <Self::ActionSpace as TensorBatchTypes>::Batch,
     >;
 
-    /// Selects training actions from observations shaped `[batch_size, ...observation_shape]`.
+    /// Selects training actions from a batch of observations.
     fn act_for_training(
         &mut self,
-        observations: &<Self::ObservationSpace as TensorBatchTypes>::Batch,
+        observations: &<Self::ObservationSpace as ObservationSpace>::Batch,
         context: &mut Self::ActContext<'_>,
     ) -> Result<Self::TrainingActions, Self::Error>;
 
-    /// Selects environment actions from observations shaped `[batch_size, ...observation_shape]`.
+    /// Selects environment actions from a batch of observations.
     fn act(
         &mut self,
-        observations: &<Self::ObservationSpace as TensorBatchTypes>::Batch,
+        observations: &<Self::ObservationSpace as ObservationSpace>::Batch,
         context: &mut Self::ActContext<'_>,
     ) -> Result<<Self::ActionSpace as TensorBatchTypes>::Batch, Self::Error> {
         Ok(self
@@ -83,19 +75,18 @@ pub trait Agent<I = (), const O: usize = 2, const A: usize = 2> {
             .to_environment_actions()?)
     }
 
-    /// Trains with rank-`O` observation batches and rank-`A` action batches, each with `num_envs` rows.
-    /// Terminal observations have rank `O - 1`; scalar terminal observations use `[1]`.
+    /// Trains with batched observations and rank-`A` action batches, each with `num_envs` rows.
     /// The environment must use the associated space types and meet the agent's dtype and device requirements.
     fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error>;
 
-    /// Stores one caller-collected step from observations shaped `[num_envs, ...observation_shape]`.
+    /// Stores one caller-collected step from a batch of `num_envs` observations.
     /// `actions` must come from `act_for_training` on those observations; steps must be consecutive for the same environments.
     /// Schedules need the builder's `training_horizon` because this method has no total timestep count.
     fn learn_from_timesteps(
         &mut self,
-        observations: &<Self::ObservationSpace as TensorBatchTypes>::Batch,
+        observations: &<Self::ObservationSpace as ObservationSpace>::Batch,
         training_actions: Self::TrainingActions,
-        step: MultiGymStepInfo<I, <Self::ObservationSpace as TensorBatchTypes>::Item>,
+        step: MultiGymStepInfo<I, <Self::ObservationSpace as ObservationSpace>::Batch>,
     ) -> Result<(), Self::Error>;
 }
 
@@ -204,7 +195,7 @@ pub(crate) mod test_support {
         }
     }
 
-    impl Gym<(), 2, 2> for FixedContinuousEnv {
+    impl Gym<(), 2> for FixedContinuousEnv {
         type Error = Infallible;
         type ActionSpace = BoxSpace<2>;
         type ObservationSpace = BoxSpace<2>;
@@ -256,7 +247,6 @@ mod tests {
         type Env<'e> = dyn MultiGym<
                 (),
                 2,
-                2,
                 Error = VectorizedGymError<Infallible>,
                 ActionSpace = Discrete,
                 ObservationSpace = BoxSpace<2>,
@@ -296,7 +286,7 @@ mod tests {
             &mut self,
             _observations: &Tensor<2>,
             _training_actions: Tensor<2, Int>,
-            _step: MultiGymStepInfo<(), Tensor<1>>,
+            _step: MultiGymStepInfo<(), Tensor<2>>,
         ) -> Result<(), Self::Error> {
             Ok(())
         }
@@ -337,7 +327,6 @@ mod tests {
         type Env<'e> = dyn MultiGym<
                 (),
                 2,
-                2,
                 Error = Infallible,
                 ActionSpace = Discrete,
                 ObservationSpace = BoxSpace<2>,
@@ -373,7 +362,7 @@ mod tests {
             &mut self,
             _observations: &Tensor<2>,
             _training_actions: Tensor<2, Int>,
-            _step: MultiGymStepInfo<(), Tensor<1>>,
+            _step: MultiGymStepInfo<(), Tensor<2>>,
         ) -> Result<(), Self::Error> {
             Ok(())
         }

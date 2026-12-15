@@ -87,7 +87,7 @@ let mut agent = SACAgent::builder()
     .build()?;
 ```
 
-`.replay_device(..)` selects the replay storage device; optimization runs on the device of the model parameters. SAC stores the native observation kind and dtype from the first batch. It does not
+`.replay_device(..)` selects the replay storage device; optimization runs on the device of the model parameters. SAC stores each observation field's native kind and dtype from the first successful insert. It does not
 move an environment or model parameters for you.
 
 Build SAC's actor, critics, target critics, optimizers, and automatic entropy
