@@ -134,6 +134,40 @@ reports host-read failures through `NormalizeObservationGymError::TensorRead`.
 Output callbacks use the observation space's `Batch` type for batched observations
 and `Item` type for terminal observations. These types follow the underlying space.
 
+### Random Network Distillation
+
+`RndMultiGymWrapper<G, T, P, O>` wraps a `MultiGym` to add intrinsic novelty
+rewards computed as the per-environment MSE between a frozen random target
+network (`.valid().no_grad()`) and a trained predictor network:
+`extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`. Place it outside
+`DeviceMultiGymWrapper` on the agent's autodiff device, and keep
+`RecordEpisodeStatisticsGym` and `RecordRawRewardGym` inside it so logged
+metrics track unmodified extrinsic returns.
+
+On each `step`, the wrapper scores `transition_next_observations()` (converting
+`Int` observations such as Atari `U8` frames to detached `F32` internally while
+leaving agent observations unchanged), maintains on-device running statistics
+for RND observation normalization/clipping and discounted intrinsic return
+scaling, and updates the predictor every `update_interval` steps while
+`training` is enabled. Call `set_training(false)` during evaluation to freeze
+predictor weights and running statistics. Invalid builder or setter parameters
+return `RndMultiGymConfigurationError`; runtime and network failures return
+`RndMultiGymError`.
+
+```rust,ignore
+let mut envs = RndMultiGymWrapper::builder()
+    .gym(envs)
+    .target_network(target_network)
+    .predictor_network(predictor_network)
+    .optimizer(AdamWConfig::new().init())
+    .learning_rate(1e-4)
+    .extrinsic_coef(2.0)
+    .intrinsic_coef(1.0)
+    .update_interval(128)
+    .update_proportion(0.25)
+    .build()?;
+```
+
 ## Atari Wrappers
 
 These wrappers are available from `modurl_ale::wrappers` and implement the
