@@ -163,12 +163,12 @@ impl B2contactListener<UserDataTypes> for ContactDetector {
 
         // Check for leg ground contact (legs have IDs 2 and 3, ground has ID 0)
         let ground_body_id = 0;
-        for i in 0..2 {
+        for (i, grounded) in self.legs_ground_contact.iter_mut().enumerate() {
             let leg_body_id = 2 + i as i32;
             if (body_a_id == leg_body_id && body_b_id == ground_body_id)
                 || (body_b_id == leg_body_id && body_a_id == ground_body_id)
             {
-                self.legs_ground_contact[i] = true;
+                *grounded = true;
             }
         }
     }
@@ -184,12 +184,12 @@ impl B2contactListener<UserDataTypes> for ContactDetector {
 
         // Check for leg ground contact end (legs have IDs 2 and 3, ground has ID 0)
         let ground_body_id = 0;
-        for i in 0..2 {
+        for (i, grounded) in self.legs_ground_contact.iter_mut().enumerate() {
             let leg_body_id = 2 + i as i32;
             if (body_a_id == leg_body_id && body_b_id == ground_body_id)
                 || (body_b_id == leg_body_id && body_a_id == ground_body_id)
             {
-                self.legs_ground_contact[i] = false;
+                *grounded = false;
             }
         }
     }
