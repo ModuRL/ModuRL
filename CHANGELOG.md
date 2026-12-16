@@ -15,6 +15,9 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - PPO and A2C value and entropy loss coefficients and gradient clipping thresholds
   now take `f64`. Q-learning and DDPG/TD3 update logs report learning rates as
   `f64` without rounding them to `f32`. Tensor dtypes are unchanged.
+- PPO, A2C, and RND check gradient clipping limits during gradient updates, not at build time.
+  A zero limit is allowed. `PPONetwork::backpropagate_loss` now returns `Self::Error`;
+  built-in PPO networks and RND report invalid limits through their `ClipGradients` error variants.
 - The minimum Rust version increases from 1.88 to 1.95. The Rust edition remains 2024.
 - All public APIs use Burn 0.22.0 instead of Candle tensors, devices, dtypes, and model parameters.
   Burn tensors include rank and kind in their type: `Tensor<R>`, `Tensor<R, Int>`, and `Tensor<R, Bool>`.
@@ -383,6 +386,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Prelude changes
 
+- Exposed `clip_gradients` and `ClipGradientsError` at the crate root and in the prelude.
+  The helper clips the global L2 norm of model gradients and rejects invalid limits without modifying gradients.
 - Added exports for `Forward`, `ModelError`, `PolicyTypes`, `ActionSpace`, `ObservationSpace`, `ActionMap`, `SpaceError`,
   `DistributionTensorError`, `QLearningReplayError`, `NextRank`, `PrevRank`, and the new input/output/device/RND wrappers
   (`RndMultiGymWrapper`, `RndMultiGymConfigurationError`, `RndMultiGymError`).

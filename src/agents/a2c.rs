@@ -46,8 +46,6 @@ pub enum A2CConfigurationError {
     InvalidValueCoefficient,
     #[error("entropy coefficient must be finite and nonnegative")]
     InvalidEntropyCoefficient,
-    #[error("gradient clip must be finite and positive")]
-    InvalidGradientClip,
     #[error("learning rate must be finite and positive")]
     InvalidLearningRate,
     #[error("the environment count must be nonzero")]
@@ -64,7 +62,6 @@ impl A2CConfigurationError {
             PPOConfigurationError::InvalidGamma => Self::InvalidGamma,
             PPOConfigurationError::InvalidValueCoefficient => Self::InvalidValueCoefficient,
             PPOConfigurationError::InvalidEntropyCoefficient => Self::InvalidEntropyCoefficient,
-            PPOConfigurationError::InvalidGradientClip => Self::InvalidGradientClip,
             PPOConfigurationError::InvalidLearningRate => Self::InvalidLearningRate,
             PPOConfigurationError::ZeroEnvironments => Self::ZeroEnvironments,
             PPOConfigurationError::BatchNotDivisibleByEnvironmentCount => {
@@ -576,6 +573,41 @@ mod tests {
         assert_eq!(logger.updates, 1);
         assert_eq!(logger.collections, 1);
         assert!(logger.advantages.iter().any(|value| value.abs() > 1e-6));
+    }
+
+    #[test]
+    fn invalid_gradient_clip_fails_when_training() {
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let device = Device::flex().autodiff();
+        let mut env = VectorizedGymWrapper::from(FixedEnv::new(device.clone()));
+        let network = SeparateA2CNetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(
+                model(2, &device),
+                CategoricalDistribution,
+            ))
+            .critic_network(model(1, &device))
+            .actor_optimizer(SgdConfig::new().init())
+            .critic_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(1e-3)
+            .critic_learning_rate(1e-3)
+            .build()
+            .unwrap();
+        let mut agent = A2CAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .network_info(network.into())
+            .batch_size(2)
+            .gradient_clip(-1.0)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            agent.learn(&mut env, 2),
+            Err(A2CError::NetworkError(
+                crate::agents::ppo::PPONetworkError::ClipGradients(
+                    crate::ClipGradientsError::InvalidMaxNorm
+                )
+            ))
+        ));
     }
 
     #[test]
