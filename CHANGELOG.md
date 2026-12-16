@@ -31,6 +31,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   guarantee the same sequence as Burn 0.22.
 - Burn 0.23 removes NdArray. Use a supported CPU backend such as Flex or CubeCL CPU instead.
 - Examples retain the WGPU Metal backend through `Device::wgpu_msl`.
+- `RunningMeanStd::try_load_file` keeps an in-memory snapshot; replacing or deleting the
+  checkpoint after loading no longer affects the loaded statistics.
 - Added `modurl::tensor_rank::{NextRank, PrevRank}` to infer tensor types with one more or one fewer axis.
   These traits preserve kind without converting values. `NextRank` covers ranks 1–1024; `PrevRank` covers ranks 2–1025.
 

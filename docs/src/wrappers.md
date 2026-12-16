@@ -66,7 +66,8 @@ limit used in training.
 
 Statistics are kept in `f64` on devices that support it, otherwise in F32. Loading keeps the saved dtype, so load `f64` statistics on a device that supports
 `f64`, even if the policy runs on another device. `try_load_file` checks parameter names and shapes but not values, so call
-`validate()` before saving, and after loading before you overwrite or delete the file (Burn reads loaded values lazily); it also rejects tensors on different devices or with different dtypes. Statistics and
+`validate()` before saving and after loading; it also rejects tensors on different devices or with different dtypes.
+Loaded statistics own their snapshot, so you can overwrite or delete the checkpoint after loading. Statistics and
 model checkpoints are both `.bpk` files but are not interchangeable: each fails to load
 into the other.
 

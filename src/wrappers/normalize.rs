@@ -1,10 +1,13 @@
 //! Running observation and reward normalization wrappers.
 
+use std::path::Path;
+
 use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use burn::{
     module::{Module, Param},
-    tensor::{DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
+    store::{ModuleRecord, RecordError},
+    tensor::{Bytes, DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
 };
 
 use crate::{
@@ -58,6 +61,25 @@ fn fixed(tensor: Tensor<1>) -> Param<Tensor<1>> {
 }
 
 impl RunningMeanStd {
+    /// Loads statistics into this template, keeping an in-memory snapshot of the checkpoint.
+    /// Like Burn, it tries the `.bpk` extension for a missing extensionless path.
+    pub fn try_load_file(self, path: impl AsRef<Path>) -> Result<Self, RecordError> {
+        let path = path.as_ref();
+        let resolved_path = if path.extension().is_none() && !path.exists() {
+            path.with_extension("bpk")
+        } else {
+            path.to_path_buf()
+        };
+        let bytes = std::fs::read(&resolved_path).map_err(|err| {
+            RecordError::Io(format!(
+                "I/O error: cannot read '{}': {err}",
+                resolved_path.display()
+            ))
+        })?;
+        let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(bytes))?;
+        self.try_load_record(record)
+    }
+
     /// Starts `size` components at zero mean and unit variance on `device`. This is also the
     /// template `try_load_file` loads saved statistics into; a file of another length is rejected.
     pub fn new(size: usize, device: &Device) -> Self {
@@ -697,6 +719,7 @@ mod tests {
         },
     };
     use burn::module::Module;
+    use burn::store::RecordError;
     use burn::tensor::{DType, Device, Tensor, TensorData};
 
     use proptest::{collection::vec, option, prelude::*};
@@ -748,7 +771,7 @@ mod tests {
     }
 
     /// Saves `statistics` with Burn and loads them into a fresh template, as the docs show.
-    /// Deletes the checkpoint on drop; Burn reads loaded tensors from it lazily.
+    /// Deletes the checkpoint on drop.
     struct Checkpoint(std::path::PathBuf);
 
     impl Drop for Checkpoint {
@@ -783,6 +806,27 @@ mod tests {
             .unwrap();
         assert_eq!(host(loaded.mean.val()), vec![1.0]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn burn_022_statistics_load_via_extension_fallback_and_outlive_the_file() {
+        let path = temp_path("burn-022");
+        std::fs::write(&path, include_bytes!("fixtures/burn-022-statistics.bpk")).unwrap();
+        let template = || RunningMeanStd::new(2, &Device::flex());
+        let extensionless = path.with_extension("");
+        let loaded = template().try_load_file(&extensionless).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(host(loaded.mean.val()), vec![1.0, -2.0]);
+        assert_eq!(host(loaded.variance.val()), vec![2.0, 4.0]);
+        assert_eq!(host(loaded.count.val()), vec![3.0]);
+
+        let missing = template().try_load_file(&extensionless).unwrap_err();
+        assert!(matches!(missing, RecordError::Io(_)));
+        std::fs::write(&extensionless, b"invalid").unwrap();
+        let invalid = template().try_load_file(&extensionless).unwrap_err();
+        assert!(matches!(invalid, RecordError::Io(_)));
+        std::fs::remove_file(&extensionless).unwrap();
     }
 
     fn scalar_moments(statistics: &RunningMeanStd) -> RewardMoments {
