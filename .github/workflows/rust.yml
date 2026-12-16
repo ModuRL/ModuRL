@@ -230,10 +230,8 @@ jobs:
         run: cargo build --locked -p modurl_ale --no-default-features
       - name: Build ALE rendering feature
         run: cargo build --locked -p modurl_ale --features rendering
-      - name: Clippy ALE
-        run: >-
-          cargo clippy --locked -p modurl_ale --all-targets --features rendering
-          --no-deps -- -D warnings
+      - name: Clippy workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Validate MuJoCo parity CLI
         run: python crates/modurl_mujoco/python_tests/parity.py --list
       - name: Test MuJoCo default package
