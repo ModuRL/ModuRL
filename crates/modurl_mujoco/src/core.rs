@@ -42,7 +42,7 @@ fn shared_path_model(path: &Path) -> Result<Arc<MjModel>, MujocoError> {
     if let Some(model) = models.get(&key).and_then(Weak::upgrade) {
         return Ok(model);
     }
-    let model = Arc::new(MjModel::from_xml(&key)?);
+    let model = Arc::new(MjModel::from_xml(path)?);
     models.insert(key, Arc::downgrade(&model));
     Ok(model)
 }
