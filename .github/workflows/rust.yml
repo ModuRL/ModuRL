@@ -134,77 +134,15 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
-      - name: Cache MuJoCo 3.9.0
-        id: mujoco-cache
+      - name: Cache MuJoCo 3.17.0
         uses: actions/cache@v6
         with:
-          path: ${{ env.MUJOCO_DOWNLOAD_DIR }}/mujoco-3.9.0
-          key: ${{ runner.os }}-${{ runner.arch }}-mujoco-3.9.0
+          path: ${{ env.MUJOCO_DOWNLOAD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-mujoco-3.17.0-static
       - name: Install latest stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Install MuJoCo 3.9.0 on macOS
-        if: runner.os == 'macOS' && steps.mujoco-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          dmg="$RUNNER_TEMP/mujoco-3.9.0-macos-universal2.dmg"
-          mount_point="$RUNNER_TEMP/mujoco-3.9.0-mount"
-          install_dir="$MUJOCO_DOWNLOAD_DIR/mujoco-3.9.0"
-          expected_sha256="a1229a5d068f52272a329c0962090b9cd0639eff04db48d08ecd2deaaf4a8780"
-
-          curl --fail --location --retry 3 \
-            --output "$dmg" \
-            "https://github.com/google-deepmind/mujoco/releases/download/3.9.0/mujoco-3.9.0-macos-universal2.dmg"
-          (
-            cd "$RUNNER_TEMP"
-            printf '%s  %s\n' "$expected_sha256" "$(basename "$dmg")" | shasum -a 256 -c -
-          )
-
-          mkdir -p "$mount_point" "$install_dir"
-          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_point"
-          cleanup() {
-            hdiutil detach "$mount_point"
-          }
-          trap cleanup EXIT
-
-          framework_source="$(find "$mount_point" -type d -name mujoco.framework -print -quit)"
-          if [[ -z "$framework_source" ]]; then
-            echo "mujoco.framework was not found in the mounted image" >&2
-            exit 1
-          fi
-          cp -R "$framework_source" "$install_dir/mujoco.framework"
-
-          cleanup
-          trap - EXIT
-      - name: Configure MuJoCo runtime library path on macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          install_dir="$MUJOCO_DOWNLOAD_DIR/mujoco-3.9.0"
-          framework_dir="$install_dir/mujoco.framework/Versions/Current"
-          framework_library="$framework_dir/libmujoco.3.9.0.dylib"
-          if [[ ! -f "$framework_library" ]]; then
-            echo "MuJoCo framework library was not found at $framework_library" >&2
-            exit 1
-          fi
-          ln -sf "$framework_library" "$install_dir/libmujoco.dylib"
-
-          printf 'MUJOCO_DYNAMIC_LINK_DIR=%s\n' "$install_dir" >> "$GITHUB_ENV"
-          printf 'DYLD_LIBRARY_PATH=%s\n' \
-            "$install_dir:$framework_dir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
-            >> "$GITHUB_ENV"
-      - name: Configure MuJoCo runtime library path on Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          printf 'LD_LIBRARY_PATH=%s\n' \
-            "$MUJOCO_DOWNLOAD_DIR/mujoco-3.9.0/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            >> "$GITHUB_ENV"
       - name: Build core, Gym, and examples
         run: >-
           cargo build --locked --verbose --all-targets
@@ -274,23 +212,17 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "valgrind --error-exitcode=1 --leak-check=no"
     steps:
       - uses: actions/checkout@v7
-      - name: Cache MuJoCo 3.9.0
+      - name: Cache MuJoCo 3.17.0
         uses: actions/cache@v6
         with:
-          path: ${{ env.MUJOCO_DOWNLOAD_DIR }}/mujoco-3.9.0
-          key: ${{ runner.os }}-${{ runner.arch }}-mujoco-3.9.0
+          path: ${{ env.MUJOCO_DOWNLOAD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-mujoco-3.17.0-static
       - name: Install latest stable Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Install native memory test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y valgrind cmake zlib1g-dev
-      - name: Configure MuJoCo runtime library path
-        shell: bash
-        run: |
-          printf 'LD_LIBRARY_PATH=%s\n' \
-            "$MUJOCO_DOWNLOAD_DIR/mujoco-3.9.0/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            >> "$GITHUB_ENV"
       - name: Fuzz MuJoCo runtime model edits
         env:
           MODURL_FUZZ_ITERS: "1600"

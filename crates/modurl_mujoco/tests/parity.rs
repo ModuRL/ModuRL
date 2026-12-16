@@ -54,7 +54,7 @@ fn check_parity<I, E, F>(
 {
     let fixture: Fixture = serde_json::from_str(fixture_json).unwrap();
     assert_eq!(fixture.gymnasium_version, "1.2.1");
-    assert_eq!(fixture.mujoco_version, "3.9.0");
+    assert_eq!(fixture.mujoco_version, "3.17.0");
     assert_eq!(fixture.environment_id, expected_environment_id);
     assert_eq!(fixture.actions.len(), PARITY_STEPS);
     assert_eq!(fixture.actions.len(), fixture.states.len());

@@ -1,7 +1,7 @@
 use burn::tensor::{Device, Tensor, TensorData};
 use modurl::gym::Gym;
 use modurl_mujoco::{CustomMujoco, MjModel, MujocoState, MujocoTask, TaskStep};
-use mujoco_rs::mujoco_c::{mjtCamLight, mjtColorSpace, mjtLightType, mjtObj, mjtProjection};
+use mujoco_rs::mujoco_c::{mjtCamLight, mjtColorSpace, mjtLightType, mjtProjection};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
     env, fs,
@@ -86,7 +86,7 @@ const MODELS: &[(&str, &str)] = &[
               <geom type="sphere" size="0.05" mass="1"/>
               <flexcomp name="soft_flex" type="grid" count="2 2 2"
                         spacing="0.1 0.1 0.1" dim="3" mass="1" radius="0.01">
-                <edge equality="strain"/>
+                <edge equality="true"/>
               </flexcomp>
             </body>
           </worldbody>
@@ -234,7 +234,7 @@ fn deterministic_runtime_model_edit_fuzz() {
             continue;
         }
 
-        let action_count = env.actuator_count();
+        let action_count = env.model().nu() as usize;
         for _ in 0..5 {
             let action: Vec<f32> = (0..action_count)
                 .map(|_| rng.random_range(-1.0_f32..=1.0))
@@ -492,7 +492,6 @@ float_field_editors! {
     flex_node => flex_node_mut, flex_node0 => flex_node0_mut,
     flexedge_length0 => flexedge_length0_mut, flexedge_invweight0 => flexedge_invweight0_mut,
     flex_radius => flex_radius_mut, flex_size => flex_size_mut,
-    flex_stiffness => flex_stiffness_mut, flex_bending => flex_bending_mut,
     flex_damping => flex_damping_mut, flex_edgestiffness => flex_edgestiffness_mut,
     flex_edgedamping => flex_edgedamping_mut, flex_rgba => flex_rgba_mut,
     flex_texcoord => flex_texcoord_mut, mesh_vert => mesh_vert_mut,
@@ -510,7 +509,7 @@ float_field_editors! {
     pair_solref => pair_solref_mut, pair_solreffriction => pair_solreffriction_mut,
     pair_solimp => pair_solimp_mut, pair_margin => pair_margin_mut,
     pair_gap => pair_gap_mut, pair_friction => pair_friction_mut,
-    eq_solref => eq_solref_mut, eq_solimp => eq_solimp_mut, eq_data => eq_data_mut,
+    eq_solref => eq_solref_mut, eq_solimp => eq_solimp_mut,
     tendon_width => tendon_width_mut, tendon_solref_lim => tendon_solref_lim_mut,
     tendon_solimp_lim => tendon_solimp_lim_mut, tendon_solref_fri => tendon_solref_fri_mut,
     tendon_solimp_fri => tendon_solimp_fri_mut, tendon_range => tendon_range_mut,
@@ -520,8 +519,7 @@ float_field_editors! {
     tendon_armature => tendon_armature_mut, tendon_frictionloss => tendon_frictionloss_mut,
     tendon_lengthspring => tendon_lengthspring_mut, tendon_length0 => tendon_length0_mut,
     tendon_invweight0 => tendon_invweight0_mut, tendon_rgba => tendon_rgba_mut,
-    actuator_delay => actuator_delay_mut, actuator_dynprm => actuator_dynprm_mut,
-    actuator_gainprm => actuator_gainprm_mut, actuator_biasprm => actuator_biasprm_mut,
+    actuator_delay => actuator_delay_mut, actuator_biasprm => actuator_biasprm_mut,
     actuator_ctrlrange => actuator_ctrlrange_mut, actuator_forcerange => actuator_forcerange_mut,
     actuator_actrange => actuator_actrange_mut, actuator_damping => actuator_damping_mut,
     actuator_dampingpoly => actuator_dampingpoly_mut, actuator_armature => actuator_armature_mut,
@@ -684,38 +682,6 @@ const ENUM_FIELD_EDITORS: &[FieldEditor] = &[
                 mjtColorSpace::mjCOLORSPACE_AUTO,
                 mjtColorSpace::mjCOLORSPACE_LINEAR,
                 mjtColorSpace::mjCOLORSPACE_SRGB,
-            ],
-        )
-    },
-    |rng, _, candidate| {
-        edit_choice(
-            rng,
-            "tuple_objtype",
-            candidate.tuple_objtype_mut(),
-            &[
-                mjtObj::mjOBJ_BODY,
-                mjtObj::mjOBJ_JOINT,
-                mjtObj::mjOBJ_GEOM,
-                mjtObj::mjOBJ_SITE,
-                mjtObj::mjOBJ_CAMERA,
-                mjtObj::mjOBJ_LIGHT,
-                mjtObj::mjOBJ_FLEX,
-                mjtObj::mjOBJ_MESH,
-                mjtObj::mjOBJ_SKIN,
-                mjtObj::mjOBJ_HFIELD,
-                mjtObj::mjOBJ_TEXTURE,
-                mjtObj::mjOBJ_MATERIAL,
-                mjtObj::mjOBJ_PAIR,
-                mjtObj::mjOBJ_EXCLUDE,
-                mjtObj::mjOBJ_EQUALITY,
-                mjtObj::mjOBJ_TENDON,
-                mjtObj::mjOBJ_ACTUATOR,
-                mjtObj::mjOBJ_SENSOR,
-                mjtObj::mjOBJ_NUMERIC,
-                mjtObj::mjOBJ_TEXT,
-                mjtObj::mjOBJ_TUPLE,
-                mjtObj::mjOBJ_KEY,
-                mjtObj::mjOBJ_PLUGIN,
             ],
         )
     },
