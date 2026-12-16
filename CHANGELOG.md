@@ -356,6 +356,10 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Custom MuJoCo environments
 
+- Upgraded `modurl_mujoco` to `mujoco-rs` 7.2.0. MuJoCo 3.17.0 is automatically downloaded
+  and statically linked on Linux, Windows, and macOS; no `MUJOCO_DOWNLOAD_DIR` or runtime
+  DLL/shared-library configuration is needed. Windows requires MSVC `link.exe` 14.44+
+  (Visual Studio 2022 17.14+).
 - Added `CustomMujoco<T>`, `MujocoTask`, `MujocoState`, and `TaskStep` in `modurl_mujoco` and its prelude.
   `CustomMujoco::builder()` requires an XML path, task, and fixed observation dimension.
   Optional frame skip defaults to 1; viewer construction remains behind `rendering`.
@@ -370,7 +374,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   Environments loaded from the same XML path share a compiled model while keeping separate simulation state.
 - Added `CustomMujoco::edit_model` for fallible numerical physics edits between steps.
   Edits use a private model candidate, persist across resets, and leave the live model unchanged on closure errors or panics.
-  Structural model changes require rebuilding the environment. Re-exported `MjModel` and `MjtObj` for model inspection and edits.
+  Structural model changes require rebuilding the environment. Re-exported `MjModel` and `MjtObjBase` for model inspection and edits.
 
 ### Prelude changes
 
