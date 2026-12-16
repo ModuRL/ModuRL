@@ -2,16 +2,18 @@ use bon::bon;
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
     optim::{GradientsParams, ModuleOptimizer},
-    tensor::{Device, Tensor, TensorReadError},
+    tensor::{Device, Tensor},
 };
 use std::{marker::PhantomData, sync::Arc};
 
 use super::PPOConfigurationError;
 use crate::{
+    ClipGradientsError,
     agents::checked_learning_rate,
     models::{Forward, probabilistic_model::ProbabilisticPolicy},
     observation_batch::ObservationBatch,
     parameter_schedule::{ParameterSchedule, ScheduleProgress},
+    tensor_operations::clip_gradients,
     tensor_rank::NextRank,
 };
 
@@ -267,12 +269,13 @@ pub trait PPONetwork<O: ObservationBatch, const L: usize>: Module {
 
     /// Updates owned parameters from actor and critic losses `[1]`, preserving the configuration's clipping and optimizer behavior.
     /// Losses must come from the owned models on their device.
+    /// Built-in networks reject a negative or non-finite `gradient_clip` before updating parameters.
     fn backpropagate_loss(
         &mut self,
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), TensorReadError>;
+    ) -> Result<(), Self::Error>;
 
     /// Updates each learning rate from its schedule at the current training progress.
     fn update_learning_rates(&mut self, progress: &ScheduleProgress);
@@ -343,10 +346,10 @@ where
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), TensorReadError> {
+    ) -> Result<(), Self::Error> {
         let total_loss = actor_loss + critic_loss;
         let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &self.model);
-        crate::tensor_operations::clip_gradients(&self.model, &mut total_grad, gradient_clip);
+        clip_gradients(&self.model, &mut total_grad, gradient_clip)?;
         self.model = self
             .optimizer
             .step(self.learning_rate, self.model.clone(), total_grad);
@@ -425,13 +428,13 @@ where
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), TensorReadError> {
+    ) -> Result<(), Self::Error> {
         match self.combined_loss {
             true => {
                 let total_loss = actor_loss + critic_loss;
                 let models = self.model.clone();
                 let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &models);
-                crate::tensor_operations::clip_gradients(&models, &mut total_grad, gradient_clip);
+                clip_gradients(&models, &mut total_grad, gradient_clip)?;
                 let mut actor_gradients = PPOGradientSelection {
                     gradients: &total_grad,
                     selected: GradientsParams::new(),
@@ -451,11 +454,7 @@ where
             false => {
                 let mut actor_grad =
                     GradientsParams::from_grads(actor_loss.backward(), &self.model.0);
-                crate::tensor_operations::clip_gradients(
-                    &self.model.0,
-                    &mut actor_grad,
-                    gradient_clip,
-                );
+                clip_gradients(&self.model.0, &mut actor_grad, gradient_clip)?;
                 self.model.0 = self.actor_optimizer.step(
                     self.actor_learning_rate,
                     self.model.0.clone(),
@@ -464,11 +463,7 @@ where
 
                 let mut critic_grad =
                     GradientsParams::from_grads(critic_loss.backward(), &self.model.1);
-                crate::tensor_operations::clip_gradients(
-                    &self.model.1,
-                    &mut critic_grad,
-                    gradient_clip,
-                );
+                clip_gradients(&self.model.1, &mut critic_grad, gradient_clip)?;
                 self.model.1 = self.critic_optimizer.step(
                     self.critic_learning_rate,
                     self.model.1.clone(),
@@ -525,6 +520,8 @@ pub enum PPONetworkError<
     Critic(#[source] CE),
     #[error("shared model failed: {0}")]
     Shared(#[source] TE),
+    #[error("gradient clipping failed: {0}")]
+    ClipGradients(#[from] ClipGradientsError),
 }
 
 impl<N, O, const L: usize> PPOModelTypes for PPOModelGroup<N, O, N::Latent, Tensor<L>>
@@ -552,8 +549,11 @@ mod tests {
         PPOAgent,
         tests::{NoopLogger, TwoStepTestGym, assert_close, mlp},
     };
-    use super::{PPOConfigurationError, PPONetwork, SeparatePPONetwork, SharedPPONetwork};
+    use super::{
+        PPOConfigurationError, PPONetwork, PPONetworkError, SeparatePPONetwork, SharedPPONetwork,
+    };
     use crate::{
+        ClipGradientsError,
         agents::Agent,
         distributions::{CategoricalDistribution, GaussianDistribution},
         gym::{MultiGym, VectorizedGymWrapper},
@@ -791,6 +791,45 @@ mod tests {
                 .zip(current)
                 .any(|(before, after)| (before - after).abs() > 1e-6)
         );
+    }
+
+    #[test]
+    fn backpropagate_loss_rejects_invalid_gradient_clipping() {
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let device = Device::flex().autodiff();
+        for combined_loss in [false, true] {
+            let mut network = SeparatePPONetwork::builder()
+                .actor_network(ProbabilisticPolicyModel::new(
+                    layer(&device),
+                    CategoricalDistribution,
+                ))
+                .critic_network(LinearConfig::new(2, 1).init(&device))
+                .actor_optimizer(SgdConfig::new().init())
+                .critic_optimizer(SgdConfig::new().init())
+                .actor_learning_rate(0.01)
+                .critic_learning_rate(0.01)
+                .combined_loss(combined_loss)
+                .build()
+                .unwrap();
+            let observations = Tensor::from_data([[1.0f32, 2.0]], &device);
+            let values =
+                PPONetwork::<Tensor<2>, 2>::forward_values(&network, observations.clone()).unwrap();
+            let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, observations.clone()).unwrap();
+            let (log_probs, _) =
+                PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, observations, actions)
+                    .unwrap();
+            assert!(matches!(
+                PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
+                    &mut network,
+                    -log_probs.mean(),
+                    values.square().mean(),
+                    f64::NAN,
+                ),
+                Err(PPONetworkError::ClipGradients(
+                    ClipGradientsError::InvalidMaxNorm
+                ))
+            ));
+        }
     }
 
     #[test]

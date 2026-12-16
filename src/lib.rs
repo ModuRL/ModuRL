@@ -15,5 +15,7 @@ mod tensor_operations;
 pub mod tensor_rank;
 pub mod wrappers;
 
+pub use tensor_operations::{ClipGradientsError, clip_gradients};
+
 #[cfg(test)]
 mod documentation_tests;

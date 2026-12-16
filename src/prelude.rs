@@ -86,3 +86,4 @@ pub use crate::wrappers::{
     RndMultiGymError, RndMultiGymWrapper, RunningMeanStd, RunningMeanStdError,
     TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
 };
+pub use crate::{ClipGradientsError, clip_gradients};

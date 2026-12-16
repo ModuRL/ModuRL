@@ -14,10 +14,12 @@ use burn::{
 };
 
 use crate::{
+    ClipGradientsError,
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
     observation_batch::{ObservationBatch, ObservationBatchError},
     spaces::{ActionSpace, ObservationSpace},
+    tensor_operations::clip_gradients,
 };
 
 const RUNNING_STATS_EPSILON: f64 = 1e-4;
@@ -38,8 +40,6 @@ pub enum RndMultiGymConfigurationError {
     InvalidUpdateInterval,
     #[error("update proportion must be finite and in (0, 1]")]
     InvalidUpdateProportion,
-    #[error("gradient clip must be finite and positive")]
-    InvalidGradientClip,
 }
 
 /// Runtime errors returned by [`RndMultiGymWrapper`] operations.
@@ -51,6 +51,8 @@ pub enum RndMultiGymError<GE, TE, PE> {
     TargetNetwork(#[source] TE),
     #[error("RND predictor network failed: {0}")]
     PredictorNetwork(#[source] PE),
+    #[error("RND predictor gradient clipping failed: {0}")]
+    ClipGradients(#[from] ClipGradientsError),
     #[error(
         "RND target output shape {target:?} does not match predictor output shape {predictor:?}"
     )]
@@ -225,11 +227,6 @@ where
         }
         if !update_proportion.is_finite() || update_proportion <= 0.0 || update_proportion > 1.0 {
             return Err(RndMultiGymConfigurationError::InvalidUpdateProportion);
-        }
-        if let Some(clip) = gradient_clip
-            && (!clip.is_finite() || clip <= 0.0)
-        {
-            return Err(RndMultiGymConfigurationError::InvalidGradientClip);
         }
 
         Ok(Self {
@@ -445,7 +442,7 @@ where
 
         let mut grads = GradientsParams::from_grads(loss.backward(), &self.predictor_network);
         if let Some(max_norm) = self.gradient_clip {
-            crate::tensor_operations::clip_gradients(&self.predictor_network, &mut grads, max_norm);
+            clip_gradients(&self.predictor_network, &mut grads, max_norm)?;
         }
         self.predictor_network =
             self.optimizer
@@ -731,6 +728,32 @@ mod tests {
         assert!(matches!(
             result,
             Err(RndMultiGymConfigurationError::InvalidUpdateProportion)
+        ));
+    }
+
+    #[test]
+    fn invalid_gradient_clip_fails_when_updating_the_predictor() {
+        let device = Device::flex().autodiff();
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(ConstantObsMultiGym::new(
+                vec![1.0; 8],
+                2,
+                0.0,
+                device.clone(),
+            ))
+            .target_network(make_mlp(4, 8, &device, 0.5))
+            .predictor_network(make_mlp(4, 8, &device, 0.1))
+            .optimizer(AdamConfig::new().init())
+            .gradient_clip(f64::INFINITY)
+            .build()
+            .unwrap();
+        let actions = Tensor::<2, Int>::zeros([2, 1], &device);
+        wrapper.step(actions.clone()).unwrap();
+        assert!(matches!(
+            wrapper.step(actions),
+            Err(RndMultiGymError::ClipGradients(
+                ClipGradientsError::InvalidMaxNorm
+            ))
         ));
     }
 

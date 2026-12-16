@@ -38,12 +38,27 @@ pub(crate) fn clamp_with_boundary_gradients<const D: usize>(
         .mask_where(at_max, lower * 0.5 + max * 0.5)
 }
 
-/// Clips one global norm across the model's parameter gradients, preserving every parameter shape, dtype, and device.
-/// Gradients must come from this model's backward pass. Missing gradients are skipped; shared parameters count once.
-/// A tuple of models shares one norm. Gradients outside those models remain unchanged.
-/// Computes the norm and clipping factor with tensors, without reading values to the host.
-/// For models on multiple devices, scalar contributions move to the first gradient's device.
-pub(crate) fn clip_gradients<M: Module>(model: &M, gradients: &mut GradientsParams, max_norm: f64) {
+/// Invalid input to [`clip_gradients`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ClipGradientsError {
+    #[error("max_norm must be finite and nonnegative")]
+    InvalidMaxNorm,
+}
+
+/// Scales the model's parameter gradients in place if their global L2 norm exceeds `max_norm`.
+///
+/// A tuple of models shares one norm. Missing gradients are skipped, shared
+/// parameters count once, and gradients outside the model are left unchanged.
+///
+/// Returns an error without changing any gradients if `max_norm` is negative or non-finite.
+pub fn clip_gradients<M: Module>(
+    model: &M,
+    gradients: &mut GradientsParams,
+    max_norm: f64,
+) -> Result<(), ClipGradientsError> {
+    if !max_norm.is_finite() || max_norm < 0.0 {
+        return Err(ClipGradientsError::InvalidMaxNorm);
+    }
     let mut norms = GradientNorms {
         gradients,
         visited: HashSet::new(),
@@ -51,18 +66,26 @@ pub(crate) fn clip_gradients<M: Module>(model: &M, gradients: &mut GradientsPara
     };
     model.visit(&mut norms);
     let Some(first) = norms.groups.first() else {
-        return;
+        return Ok(());
     };
-    let device = first[0].device();
-    let devices = norms
+    // If any gradient is F64, reduce on a device that already uses it.
+    let reduction = norms
         .groups
         .iter()
-        .map(|group| group[0].device())
+        .map(|group| &group[0])
+        .find(|norm| norm.dtype() == DType::F64)
+        .unwrap_or(&first[0]);
+    let device = reduction.device();
+    let dtype = reduction.dtype();
+    let destinations = norms
+        .groups
+        .iter()
+        .map(|group| (group[0].device(), group[0].dtype()))
         .collect::<Vec<_>>();
     let contributions = norms
         .groups
         .into_iter()
-        .map(|group| Tensor::<1>::cat(group, 0).to_device(&device))
+        .map(|group| Tensor::<1>::cat(group, 0).to_device(&device).cast(dtype))
         .collect();
 
     // Sort contributions so parameter traversal order does not change the reduction.
@@ -70,15 +93,16 @@ pub(crate) fn clip_gradients<M: Module>(model: &M, gradients: &mut GradientsPara
     let scale = total_norm.ones_like();
     let clipped_scale = scale.clone() * max_norm / (total_norm.clone() + 1e-6);
     let scale = scale.mask_where(total_norm.greater_elem(max_norm), clipped_scale);
-    let scales = devices
+    let scales = destinations
         .iter()
-        .map(|device| scale.clone().to_device(device))
+        .map(|(device, dtype)| scale.clone().cast(*dtype).to_device(device))
         .collect();
     model.visit(&mut GradientScale {
         gradients,
         visited: HashSet::new(),
         scales,
     });
+    Ok(())
 }
 
 struct GradientNorms<'a> {
@@ -87,9 +111,16 @@ struct GradientNorms<'a> {
     groups: Vec<Vec<Tensor<1>>>,
 }
 
+fn gradient_norm_dtype(dtype: DType) -> DType {
+    if dtype == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    }
+}
+
 impl ModuleVisitor for GradientNorms<'_> {
-    /// Reduces a parameter gradient of rank `D` to an F64 squared norm `[1]` on its device.
-    /// Computes squares and their sum in the gradient's dtype, then casts the scalar contribution to F64.
+    /// Reduces a rank-`D` gradient to a squared norm `[1]` on its device, widening half precision first.
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if !self.visited.insert(param.id) {
             return;
@@ -97,11 +128,12 @@ impl ModuleVisitor for GradientNorms<'_> {
         let Some(gradient) = self.gradients.get::<D>(param.id) else {
             return;
         };
-        let norm_sq = gradient.square().sum().cast(DType::F64);
+        let dtype = gradient_norm_dtype(gradient.dtype());
+        let norm_sq = gradient.cast(dtype).square().sum();
         if let Some(group) = self
             .groups
             .iter_mut()
-            .find(|group| group[0].device() == norm_sq.device())
+            .find(|group| group[0].dtype() == dtype && group[0].device() == norm_sq.device())
         {
             group.push(norm_sq);
         } else {
@@ -123,10 +155,11 @@ impl ModuleVisitor for GradientScale<'_> {
             return;
         }
         if let Some(gradient) = self.gradients.remove::<D>(param.id) {
+            let dtype = gradient_norm_dtype(gradient.dtype());
             let Some(scale) = self
                 .scales
                 .iter()
-                .find(|scale| scale.device() == gradient.device())
+                .find(|scale| scale.dtype() == dtype && scale.device() == gradient.device())
             else {
                 unreachable!("each gradient device has a clipping factor");
             };
@@ -264,6 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn gradient_clipping_rejects_invalid_limits_without_mutating_gradients() {
+        let device = Device::flex().autodiff();
+        let parameter = Param::from_tensor(Tensor::<1>::ones([2], &device));
+        let loss = (parameter.val() * 3.0).sum();
+        let mut gradients = GradientsParams::from_grads(loss.backward(), &parameter);
+        let before = gradients.get::<1>(parameter.id).unwrap().into_data();
+
+        for max_norm in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                crate::prelude::clip_gradients(&parameter, &mut gradients, max_norm),
+                Err(crate::prelude::ClipGradientsError::InvalidMaxNorm)
+            );
+            assert_eq!(
+                gradients.get::<1>(parameter.id).unwrap().into_data(),
+                before
+            );
+        }
+    }
+
+    #[test]
     fn gradient_clipping_matches_pytorch_epsilon() {
         let device = Device::flex().autodiff();
         for dtype in [DType::F32, DType::F64] {
@@ -277,7 +330,7 @@ mod tests {
             } else {
                 (5.0, 1e-6)
             };
-            clip_gradients(&variable, &mut gradients, max_norm);
+            clip_gradients(&variable, &mut gradients, max_norm).unwrap();
             let clipped = gradients.get::<1>(variable.id).unwrap();
             assert_eq!(clipped.dims(), [2]);
             assert_eq!(clipped.dtype(), dtype);
@@ -294,6 +347,84 @@ mod tests {
     }
 
     #[test]
+    fn gradient_clipping_accumulates_only_f64_gradients_in_f64() {
+        let device = Device::flex().autodiff();
+        for (dtype, expected) in [
+            (DType::F32, DType::F32),
+            (DType::F16, DType::F32),
+            (DType::BF16, DType::F32),
+            (DType::F64, DType::F64),
+        ] {
+            let parameter = Param::from_tensor(Tensor::<1>::ones([1], (&device, dtype)));
+            let mut gradients = GradientsParams::new();
+            gradients.register(parameter.id, parameter.val());
+            let mut norms = GradientNorms {
+                gradients: &gradients,
+                visited: HashSet::new(),
+                groups: Vec::new(),
+            };
+            parameter.visit(&mut norms);
+            assert_eq!(norms.groups[0][0].dtype(), expected, "{dtype:?}");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn gradient_clipping_shares_norm_across_dtypes_and_devices() {
+        let flex = Device::flex().autodiff();
+        let low = Param::from_tensor(Tensor::<1>::full([1], 3.0, (&flex, DType::F32)));
+        let high = Param::from_tensor(Tensor::<1>::full([1], 4.0, (&flex, DType::F64)));
+        let other = Param::from_tensor(Tensor::<1>::full(
+            [1],
+            12.0,
+            (&Device::ndarray().autodiff(), DType::F32),
+        ));
+        let mut gradients = GradientsParams::new();
+        gradients.register(low.id, low.val());
+        gradients.register(high.id, high.val());
+        gradients.register(other.id, other.val());
+
+        clip_gradients(
+            &(other.clone(), low.clone(), high.clone()),
+            &mut gradients,
+            6.5,
+        )
+        .unwrap();
+
+        let scale = 6.5 / (13.0 + 1e-6);
+        for (parameter, original) in [(low, 3.0), (high, 4.0), (other, 12.0)] {
+            let gradient = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(gradient.dtype(), parameter.val().dtype());
+            assert_eq!(gradient.device(), parameter.val().device());
+            let tolerance = if gradient.dtype() == DType::F64 {
+                1e-12
+            } else {
+                1e-6
+            };
+            assert!((gradient.into_scalar::<f64>() - original * scale).abs() < tolerance);
+        }
+    }
+
+    #[test]
+    fn gradient_clipping_preserves_f16_norm_range() {
+        let device = Device::flex().autodiff();
+        let cases = [(2.0f32.powi(-14), 0.0), (512.0, 64.0)];
+        let clipped = cases.map(|(value, max_norm)| {
+            let parameter = Param::from_tensor(Tensor::<1>::ones([1], (&device, DType::F16)));
+            let loss = (parameter.val() * value).sum();
+            let mut gradients = GradientsParams::from_grads(loss.backward(), &parameter);
+            let before = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(before.dtype(), DType::F16);
+            assert_eq!(before.cast(DType::F32).into_scalar::<f32>(), value);
+            clip_gradients(&parameter, &mut gradients, max_norm).unwrap();
+            let after = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(after.dtype(), DType::F16);
+            after.cast(DType::F32).into_scalar::<f32>()
+        });
+        assert_eq!(clipped, [0.0, 64.0]);
+    }
+
+    #[test]
     fn gradient_clipping_preserves_gradients_at_or_below_the_limit() {
         let device = Device::flex().autodiff();
         for dtype in [DType::F32, DType::F64] {
@@ -304,7 +435,7 @@ mod tests {
                 let mut gradients = GradientsParams::from_grads(loss.backward(), &parameter);
                 let before = gradients.get::<1>(parameter.id).unwrap().into_data();
 
-                clip_gradients(&parameter, &mut gradients, 5.0);
+                clip_gradients(&parameter, &mut gradients, 5.0).unwrap();
 
                 assert_eq!(
                     gradients.get::<1>(parameter.id).unwrap().into_data(),
@@ -321,7 +452,7 @@ mod tests {
         let operand = Tensor::<1>::ones([2], &device).require_grad().detach();
         let loss = (parameter.val() * operand).sum();
         let mut gradients = GradientsParams::from_grads(loss.backward(), &parameter);
-        clip_gradients(&parameter, &mut gradients, 1.0);
+        clip_gradients(&parameter, &mut gradients, 1.0).unwrap();
         let clipped = gradients
             .get::<1>(parameter.id)
             .unwrap()
@@ -343,7 +474,7 @@ mod tests {
         let models = (first.clone(), second.clone(), first.clone());
         let loss = first.val().sum() * 3.0 + second.val().sum() * 4.0;
         let mut gradients = GradientsParams::from_grads(loss.backward(), &models);
-        clip_gradients(&models, &mut gradients, 4.0);
+        clip_gradients(&models, &mut gradients, 4.0).unwrap();
         let scale = 4.0 / (5.0 + 1e-6);
         assert!(
             (gradients.get::<1>(first.id).unwrap().into_scalar::<f64>() - 3.0 * scale).abs() < 1e-6
@@ -387,7 +518,7 @@ mod tests {
                 _ => unreachable!(),
             }
             let mut gradients = GradientsParams::from_grads(loss.backward(), &models);
-            clip_gradients(&models, &mut gradients, 0.5);
+            clip_gradients(&models, &mut gradients, 0.5).unwrap();
             parameters
                 .iter()
                 .map(|parameter| {
@@ -419,15 +550,15 @@ mod tests {
             loss.backward(),
             &(selected.clone(), unused.clone(), other.clone()),
         );
-        clip_gradients(&(selected.clone(), unused.clone()), &mut gradients, 2.0);
+        clip_gradients(&(selected.clone(), unused.clone()), &mut gradients, 2.0).unwrap();
         assert!(gradients.get::<1>(unused.id).is_none());
         assert_eq!(
             gradients.get::<1>(other.id).unwrap().into_scalar::<f32>(),
             100.0
         );
-        clip_gradients(&unused, &mut gradients, 2.0);
+        clip_gradients(&unused, &mut gradients, 2.0).unwrap();
         let before = gradients.get::<1>(selected.id).unwrap().into_data();
-        clip_gradients(&selected, &mut gradients, 10.0);
+        clip_gradients(&selected, &mut gradients, 10.0).unwrap();
         assert_eq!(gradients.get::<1>(selected.id).unwrap().into_data(), before);
     }
 }

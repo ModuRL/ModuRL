@@ -41,8 +41,6 @@ pub enum PPOConfigurationError {
     InvalidValueCoefficient,
     #[error("entropy coefficient must be finite and nonnegative")]
     InvalidEntropyCoefficient,
-    #[error("gradient clip must be finite and positive")]
-    InvalidGradientClip,
     #[error("learning rate must be finite and positive")]
     InvalidLearningRate,
     #[error("the environment count must be nonzero")]
@@ -630,9 +628,6 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
         if !ent_coef.is_finite() || ent_coef < 0.0 {
             return Err(PPOConfigurationError::InvalidEntropyCoefficient);
         }
-        if !gradient_clip.is_finite() || gradient_clip <= 0.0 {
-            return Err(PPOConfigurationError::InvalidGradientClip);
-        }
 
         Ok(Self {
             clipped,
@@ -1092,12 +1087,9 @@ where
         &mut self,
         losses: PPOLosses,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>> {
-        self.network_info.backpropagate_loss(
-            losses.actor_loss,
-            losses.critic_loss,
-            self.gradient_clip,
-        )?;
-        Ok(())
+        self.network_info
+            .backpropagate_loss(losses.actor_loss, losses.critic_loss, self.gradient_clip)
+            .map_err(PPOError::NetworkError)
     }
 
     /// Samples rank-L policy actions and maps them to rank-A environment actions from native rank-O observations.
