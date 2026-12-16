@@ -196,17 +196,15 @@ fn critic(
         .unwrap()
 }
 
-fn agent(
-    device: &Device,
-    dtype: DType,
-    interval: usize,
-) -> DeterministicActorCriticAgent<
+type TestAgent = DeterministicActorCriticAgent<
     DeterministicActorCriticModelGroup<LinearModel, ScalarStateActionCritic<LinearModel>>,
     BoxSpace<2>,
     BoxSpace<2>,
     TestStrategy,
     TensorMapMultiGymError<crate::gym::VectorizedGymError<Infallible>, Infallible>,
-> {
+>;
+
+fn agent(device: &Device, dtype: DType, interval: usize) -> TestAgent {
     DeterministicActorCriticAgent::builder()
         .online_actor(linear_model(&[0.25], device, dtype))
         .actor_optimizer(SgdConfig::new().init())
