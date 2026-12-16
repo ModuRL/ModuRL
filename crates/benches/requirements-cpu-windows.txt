@@ -7,7 +7,7 @@ cycler==0.12.1
 deepdiff==8.6.2
 distlib==0.4.3
 farama-notifications==0.0.6
-filelock==3.32.2
+filelock==4.3.0
 fonttools==4.63.0
 fsspec==2026.7.0
 grpcio==1.83.0
@@ -28,14 +28,14 @@ overrides==7.7.0
 packaging==26.3
 pandas==2.3.3
 pettingzoo==1.26.1
-pillow==12.3.0
+pillow==13.0.0
 platformdirs==2.6.2
 protobuf==7.35.1
 pyparsing==3.3.2
 python-dateutil==2.9.0.post0
 pytz==2026.3.post1
 sensai-utils==1.6.0
-setuptools==84.0.0
+setuptools==84.1.0
 six==1.17.0
 stable-baselines3==2.9.0
 sympy==1.14.0
@@ -46,5 +46,5 @@ torch==2.13.0
 tqdm==4.70.0
 typing-extensions==4.16.0
 tzdata==2026.3
-virtualenv==20.36.1
-werkzeug==3.1.8
+virtualenv==21.14.9
+werkzeug==3.1.9
