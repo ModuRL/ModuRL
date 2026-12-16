@@ -68,16 +68,24 @@ pub fn clip_gradients<M: Module>(
     let Some(first) = norms.groups.first() else {
         return Ok(());
     };
-    let device = first[0].device();
-    let devices = norms
+    // If any gradient is F64, reduce on a device that already uses it.
+    let reduction = norms
         .groups
         .iter()
-        .map(|group| group[0].device())
+        .map(|group| &group[0])
+        .find(|norm| norm.dtype() == DType::F64)
+        .unwrap_or(&first[0]);
+    let device = reduction.device();
+    let dtype = reduction.dtype();
+    let destinations = norms
+        .groups
+        .iter()
+        .map(|group| (group[0].device(), group[0].dtype()))
         .collect::<Vec<_>>();
     let contributions = norms
         .groups
         .into_iter()
-        .map(|group| Tensor::<1>::cat(group, 0).to_device(&device))
+        .map(|group| Tensor::<1>::cat(group, 0).to_device(&device).cast(dtype))
         .collect();
 
     // Sort contributions so parameter traversal order does not change the reduction.
@@ -85,9 +93,9 @@ pub fn clip_gradients<M: Module>(
     let scale = total_norm.ones_like();
     let clipped_scale = scale.clone() * max_norm / (total_norm.clone() + 1e-6);
     let scale = scale.mask_where(total_norm.greater_elem(max_norm), clipped_scale);
-    let scales = devices
+    let scales = destinations
         .iter()
-        .map(|device| scale.clone().to_device(device))
+        .map(|(device, dtype)| scale.clone().cast(*dtype).to_device(device))
         .collect();
     model.visit(&mut GradientScale {
         gradients,
@@ -103,9 +111,16 @@ struct GradientNorms<'a> {
     groups: Vec<Vec<Tensor<1>>>,
 }
 
+fn gradient_norm_dtype(dtype: DType) -> DType {
+    if dtype == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    }
+}
+
 impl ModuleVisitor for GradientNorms<'_> {
-    /// Reduces a parameter gradient of rank `D` to an F64 squared norm `[1]` on its device.
-    /// Widens F16 to F32 before squaring so the full range of F16 values can contribute to the norm.
+    /// Reduces a rank-`D` gradient to a squared norm `[1]` on its device, widening half precision first.
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if !self.visited.insert(param.id) {
             return;
@@ -113,16 +128,12 @@ impl ModuleVisitor for GradientNorms<'_> {
         let Some(gradient) = self.gradients.get::<D>(param.id) else {
             return;
         };
-        let gradient = if gradient.dtype() == DType::F16 {
-            gradient.cast(DType::F32)
-        } else {
-            gradient
-        };
-        let norm_sq = gradient.square().sum().cast(DType::F64);
+        let dtype = gradient_norm_dtype(gradient.dtype());
+        let norm_sq = gradient.cast(dtype).square().sum();
         if let Some(group) = self
             .groups
             .iter_mut()
-            .find(|group| group[0].device() == norm_sq.device())
+            .find(|group| group[0].dtype() == dtype && group[0].device() == norm_sq.device())
         {
             group.push(norm_sq);
         } else {
@@ -144,10 +155,11 @@ impl ModuleVisitor for GradientScale<'_> {
             return;
         }
         if let Some(gradient) = self.gradients.remove::<D>(param.id) {
+            let dtype = gradient_norm_dtype(gradient.dtype());
             let Some(scale) = self
                 .scales
                 .iter()
-                .find(|scale| scale.device() == gradient.device())
+                .find(|scale| scale.dtype() == dtype && scale.device() == gradient.device())
             else {
                 unreachable!("each gradient device has a clipping factor");
             };
@@ -331,6 +343,65 @@ mod tests {
             let expected_scale = max_norm / (10.0 + 1e-6);
             assert!((clipped[0] - 6.0 * expected_scale).abs() < tolerance);
             assert!((clipped[1] - 8.0 * expected_scale).abs() < tolerance);
+        }
+    }
+
+    #[test]
+    fn gradient_clipping_accumulates_only_f64_gradients_in_f64() {
+        let device = Device::flex().autodiff();
+        for (dtype, expected) in [
+            (DType::F32, DType::F32),
+            (DType::F16, DType::F32),
+            (DType::BF16, DType::F32),
+            (DType::F64, DType::F64),
+        ] {
+            let parameter = Param::from_tensor(Tensor::<1>::ones([1], (&device, dtype)));
+            let mut gradients = GradientsParams::new();
+            gradients.register(parameter.id, parameter.val());
+            let mut norms = GradientNorms {
+                gradients: &gradients,
+                visited: HashSet::new(),
+                groups: Vec::new(),
+            };
+            parameter.visit(&mut norms);
+            assert_eq!(norms.groups[0][0].dtype(), expected, "{dtype:?}");
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn gradient_clipping_shares_norm_across_dtypes_and_devices() {
+        let flex = Device::flex().autodiff();
+        let low = Param::from_tensor(Tensor::<1>::full([1], 3.0, (&flex, DType::F32)));
+        let high = Param::from_tensor(Tensor::<1>::full([1], 4.0, (&flex, DType::F64)));
+        let other = Param::from_tensor(Tensor::<1>::full(
+            [1],
+            12.0,
+            (&Device::ndarray().autodiff(), DType::F32),
+        ));
+        let mut gradients = GradientsParams::new();
+        gradients.register(low.id, low.val());
+        gradients.register(high.id, high.val());
+        gradients.register(other.id, other.val());
+
+        clip_gradients(
+            &(other.clone(), low.clone(), high.clone()),
+            &mut gradients,
+            6.5,
+        )
+        .unwrap();
+
+        let scale = 6.5 / (13.0 + 1e-6);
+        for (parameter, original) in [(low, 3.0), (high, 4.0), (other, 12.0)] {
+            let gradient = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(gradient.dtype(), parameter.val().dtype());
+            assert_eq!(gradient.device(), parameter.val().device());
+            let tolerance = if gradient.dtype() == DType::F64 {
+                1e-12
+            } else {
+                1e-6
+            };
+            assert!((gradient.into_scalar::<f64>() - original * scale).abs() < tolerance);
         }
     }
 
