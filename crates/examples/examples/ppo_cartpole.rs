@@ -21,7 +21,7 @@ fn ppo_cartpole() {
     #[cfg(feature = "cuda")]
     let device = Device::cuda(0);
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let device = Device::metal(burn::tensor::DeviceKind::DefaultDevice);
+    let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
 
     #[cfg(any(feature = "cuda", feature = "metal"))]
     {

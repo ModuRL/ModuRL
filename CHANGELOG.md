@@ -19,7 +19,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   A zero limit is allowed. `PPONetwork::backpropagate_loss` now returns `Self::Error`;
   built-in PPO networks and RND report invalid limits through their `ClipGradients` error variants.
 - The minimum Rust version increases from 1.88 to 1.95. The Rust edition remains 2024.
-- All public APIs use Burn 0.22.0 instead of Candle tensors, devices, dtypes, and model parameters.
+- All public APIs use Burn 0.23.0-pre.3 instead of Candle tensors, devices, dtypes, and model parameters.
   Burn tensors include rank and kind in their type: `Tensor<R>`, `Tensor<R, Int>`, and `Tensor<R, Bool>`.
   Candle tensors cannot be passed directly to these APIs.
 - Many tensor inputs now take owned tensors instead of references. Clone a tensor when the caller must retain it.
@@ -27,6 +27,10 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   Do not assume every backend shape or device failure is represented by a ModuRL error.
 - Seed tensor sampling with Burn's `Device::seed` instead of Candle's device seeding API.
   Seeded sample sequences can differ between backends, and some backends share RNG state across devices.
+  Burn 0.23 reserves a random key when each operation is requested, so the same seed does not
+  guarantee the same sequence as Burn 0.22.
+- Burn 0.23 removes NdArray. Use a supported CPU backend such as Flex or CubeCL CPU instead.
+- Examples retain the WGPU Metal backend through `Device::wgpu_msl`.
 - Added `modurl::tensor_rank::{NextRank, PrevRank}` to infer tensor types with one more or one fewer axis.
   These traits preserve kind without converting values. `NextRank` covers ranks 1–1024; `PrevRank` covers ranks 2–1025.
 

@@ -722,7 +722,6 @@ impl MultiGym<(), 2> for BooleanEnv {
 }
 
 #[test]
-#[allow(deprecated)]
 fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
@@ -756,7 +755,7 @@ fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
         })
         .action_space(env.action_space())
         .observation_space(BooleanSpace)
-        .replay_device(Device::ndarray())
+        .replay_device(Device::cpu())
         .dtype(DType::F64)
         .replay_capacity(8)
         .batch_size(2)
@@ -786,8 +785,8 @@ fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
         .storage_mut()
         .gather(&[0, 1])
         .unwrap();
-    assert_eq!(batch.observations.device(), Device::ndarray());
-    assert_eq!(batch.actions.device(), Device::ndarray());
+    assert_eq!(batch.observations.device(), Device::cpu());
+    assert_eq!(batch.actions.device(), Device::cpu());
     assert_eq!(batch.observations.dims(), [2, 1, 1]);
     assert_eq!(
         batch
@@ -1555,28 +1554,18 @@ fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let opt_device = Device::flex().autodiff();
     let env_device = Device::flex();
-    #[allow(deprecated)]
-    let replay_device = Device::ndarray();
+    let replay_device = Device::cpu();
 
-    // Verify Flex (Bool(U8)) and NdArray (Bool(Native)) use different Bool storage layouts.
-    let flex_bool =
-        Tensor::<2, Bool>::from_dispatch(
-            <burn::backend::Dispatch as burn::backend::ops::BoolTensorOps<
-                burn::backend::Dispatch,
-            >>::bool_zeros(
-                burn::tensor::Shape::from([2, 1]),
-                env_device.as_dispatch(),
-                burn::tensor::BoolDType::U8,
-            ),
-        );
-    let ndarray_bool =
+    // Verify Flex (Bool(Native)) and CubeCL CPU (Bool(U8)) use different Bool storage layouts.
+    let flex_bool = Tensor::<2, Bool>::zeros([2, 1], &env_device);
+    let cpu_bool =
         <Tensor<2, Bool> as ObservationBatch>::zeros_like(&flex_bool, 2, &replay_device).unwrap();
-    assert_eq!(flex_bool.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
     assert_eq!(
-        ndarray_bool.dtype(),
+        flex_bool.dtype(),
         DType::Bool(burn::tensor::BoolStore::Native)
     );
-    ndarray_bool.validate_dtypes_match(&flex_bool).unwrap();
+    assert_eq!(cpu_bool.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
+    cpu_bool.validate_dtypes_match(&flex_bool).unwrap();
 
     let critic = ActionValueCritic::builder()
         .online_network(BoolCritic {

@@ -596,10 +596,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn device_wrapper_transfers_reset_step_and_terminal_observations() {
         let environment_device = Device::flex();
-        let agent_device = Device::ndarray();
+        let agent_device = Device::cpu();
         assert_ne!(environment_device, agent_device);
 
         let mut gym =
@@ -625,12 +624,11 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn device_wrapper_reports_terminal_batch_errors() {
         for observation in [
             Tensor::zeros([4], &Device::flex()),
             Tensor::zeros([3], (&Device::flex(), DType::F64)),
-            Tensor::zeros([3], &Device::ndarray()),
+            Tensor::zeros([3], &Device::cpu()),
         ] {
             let gym = OutputMapMultiGymWrapper::new(
                 TensorMapTestGym,
@@ -640,7 +638,7 @@ mod tests {
                     Ok::<_, Infallible>(step)
                 },
             );
-            let mut gym = DeviceMultiGymWrapper::new(gym, Device::flex(), Device::ndarray());
+            let mut gym = DeviceMultiGymWrapper::new(gym, Device::flex(), Device::cpu());
             assert!(matches!(
                 gym.step(Tensor::zeros([2, 1], &Device::flex())),
                 Err(TensorMapMultiGymError::ObservationBatch(_))
@@ -721,16 +719,15 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn packed_transfer_does_not_skip_mixed_device_tuple_observations() {
         let flex = Device::flex();
-        let ndarray = Device::ndarray();
+        let cpu = Device::cpu();
 
-        // No terminals: second field on ndarray must still be moved to flex.
+        // No terminals: second field on cpu must still be moved to flex.
         let mut step = MultiGymStepInfo::<(), (Tensor<2>, Tensor<2, Int>)> {
             observations: (
                 Tensor::zeros([2, 2], &flex),
-                Tensor::from_data([[1u8], [2]], (&ndarray, DType::U8)),
+                Tensor::from_data([[1u8], [2]], (&cpu, DType::U8)),
             ),
             rewards: Tensor::zeros([2, 1], &flex),
             infos: vec![(); 2],
@@ -755,7 +752,7 @@ mod tests {
             terminal_observations: vec![
                 Some((
                     Tensor::zeros([2], &flex),
-                    Tensor::from_data([9u8], (&ndarray, DType::U8)),
+                    Tensor::from_data([9u8], (&cpu, DType::U8)),
                 )),
                 None,
             ],

@@ -35,7 +35,7 @@ edition = "2024"
 [dependencies]
 modurl = { git = "https://github.com/ModuRL/ModuRL" }
 modurl_gym = { git = "https://github.com/ModuRL/ModuRL" }
-burn = { version = "=0.22.0", default-features = false, features = ["std", "optim", "flex", "autodiff"] }
+burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "optim", "flex", "autodiff"] }
 ```
 
 The snippets below are consecutive pieces of `src/main.rs`. Add each one in

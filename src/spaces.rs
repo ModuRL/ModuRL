@@ -800,10 +800,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn tuple_observation_spaces_check_shape_bounds_batch_size_and_device() {
         let flex = Device::flex();
-        let ndarray = Device::ndarray();
+        let cpu = Device::cpu();
 
         let image_space = BoxSpace::<4>::new_with_universal_bounds([1, 1, 2, 2], 0.0, 255.0, &flex);
         let state_space = BoxSpace::<2>::new_with_universal_bounds([1, 2], -1.0, 1.0, &flex);
@@ -844,7 +843,7 @@ mod tests {
         // Mismatched devices across fields
         let mismatched_device = (
             Tensor::<4>::zeros([2, 1, 2, 2], &flex),
-            Tensor::<2, Int>::from_data([[0u8], [1]], (&ndarray, DType::U8)),
+            Tensor::<2, Int>::from_data([[0u8], [1]], (&cpu, DType::U8)),
         );
         assert!(!pair_space.contains(&mismatched_device));
 

@@ -369,7 +369,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn gradient_clipping_shares_norm_across_dtypes_and_devices() {
         let flex = Device::flex().autodiff();
         let low = Param::from_tensor(Tensor::<1>::full([1], 3.0, (&flex, DType::F32)));
@@ -377,7 +376,7 @@ mod tests {
         let other = Param::from_tensor(Tensor::<1>::full(
             [1],
             12.0,
-            (&Device::ndarray().autodiff(), DType::F32),
+            (&Device::cpu().autodiff(), DType::F32),
         ));
         let mut gradients = GradientsParams::new();
         gradients.register(low.id, low.val());

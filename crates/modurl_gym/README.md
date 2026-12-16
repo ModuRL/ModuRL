@@ -12,7 +12,7 @@ release, so install ModuRL from git.
 
 ```toml
 [dependencies]
-burn = { version = "=0.22.0", default-features = false, features = ["std", "flex"] }
+burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex"] }
 modurl = { git = "https://github.com/ModuRL/ModuRL" }
 modurl_gym = { git = "https://github.com/ModuRL/ModuRL" }
 ```

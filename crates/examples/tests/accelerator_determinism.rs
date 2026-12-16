@@ -18,7 +18,7 @@ fn accelerator_device() -> Device {
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        Device::metal(burn::tensor::DeviceKind::DefaultDevice).autodiff()
+        Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice).autodiff()
     }
 }
 

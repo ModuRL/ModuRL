@@ -16,7 +16,7 @@ fn device() -> Device {
     }
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
     {
-        Device::metal(burn::tensor::DeviceKind::DefaultDevice).autodiff()
+        Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice).autodiff()
     }
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
     {
@@ -246,7 +246,7 @@ fn dqn_cartpole() {
     #[cfg(feature = "cuda")]
     let device = burn::tensor::Device::cuda(0).autodiff();
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let device = burn::tensor::Device::metal(burn::tensor::DeviceKind::DefaultDevice).autodiff();
+    let device = burn::tensor::Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice).autodiff();
     device.seed(42);
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().seed(42).build().unwrap());
     let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
@@ -304,7 +304,7 @@ fn ddqn_cartpole() {
     #[cfg(feature = "cuda")]
     let device = burn::tensor::Device::cuda(0).autodiff();
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let device = burn::tensor::Device::metal(burn::tensor::DeviceKind::DefaultDevice).autodiff();
+    let device = burn::tensor::Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice).autodiff();
     device.seed(42);
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().seed(42).build().unwrap());
     let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());

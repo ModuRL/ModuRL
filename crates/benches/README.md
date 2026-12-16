@@ -48,32 +48,15 @@ Compiler setup occurs during warmup; reports record each runner's fusion status.
 
 ### LibTorch comparison
 
-Use `--backend libtorch` to run ModuRL with LibTorch instead of its native backend.
-Python runners continue to use their installed PyTorch version. Existing commands select the native backend.
-The workload, U8 observations, model architecture, and optimizer settings remain the same.
-Reports identify the selected backend. LibTorch reports fusion as unavailable.
-Default LibTorch result filenames include `-libtorch` to preserve native results.
-
-The pinned bindings require LibTorch 2.9.0. Use its CUDA 12.8 distribution for CUDA comparisons.
-Set `LIBTORCH` to the extracted library directory containing `include` and `lib`.
-On Windows, add its `lib` directory to `PATH` before building or running:
-
-```powershell
-$env:LIBTORCH = (Resolve-Path target/libtorch-download/libtorch).Path
-$env:PATH = "$env:LIBTORCH/lib;$env:PATH"
-python crates/benches/run.py --algorithm ppo --device cuda --backend libtorch --framework modurl --rom roms/breakout.bin
-```
-
-On Linux, add the library directory to `LD_LIBRARY_PATH` instead.
-The runner requires CUDA and cuDNN for LibTorch CUDA runs; it does not fall back to CPU.
-Burn 0.22.0 deprecates the LibTorch backend. This option supports backend comparisons with the pinned version.
+Burn 0.23 removed the LibTorch backend. Use a ModuRL revision pinned to Burn 0.22 to reproduce
+older LibTorch comparisons. SB3 and CleanRL still use their installed PyTorch version.
 
 ### PPO performance tracing
 
 Use `--trace-dir` to record ModuRL's measured PPO interval after warmup:
 
 ```console
-python crates/benches/run.py --algorithm ppo --device cuda --backend libtorch --framework modurl --rom roms/breakout.bin --repeats 1 --trace-dir target/ppo-traces --output target/ppo-traced.json
+python crates/benches/run.py --algorithm ppo --device cuda --framework modurl --rom roms/breakout.bin --repeats 1 --trace-dir target/ppo-traces --output target/ppo-traced.json
 ```
 
 The orchestrator enables the `tracing` Cargo feature and creates a separate trace file for each sample.

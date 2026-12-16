@@ -40,6 +40,10 @@ impl AllocationController for RgbFrame {
         AllocationProperty::Other
     }
 
+    fn may_alias_mutable_storage(&self) -> bool {
+        false
+    }
+
     fn capacity(&self) -> usize {
         self.pixels.len() * 3
     }
@@ -94,6 +98,7 @@ mod tests {
         assert_eq!(bytes.capacity(), 9);
         assert_eq!(bytes.align(), 1);
         assert_eq!(bytes.property(), AllocationProperty::Other);
+        assert!(!bytes.may_alias_mutable_storage());
         assert!(matches!(
             bytes.read(Reader::new().no_copy()),
             Err(AccessError::WouldCopy)
@@ -119,6 +124,8 @@ mod tests {
             [0x12, 0x34, 0x56, 0x12, 0x34, 0x56]
         );
         let copy = bytes.clone();
+        assert!(!bytes.may_alias_mutable_storage());
+        assert!(!copy.may_alias_mutable_storage());
         bytes.write(Writer::new().no_copy()).unwrap()[0] = 99;
         assert_eq!(copy.read(Reader::new()).unwrap()[0], 0x12);
         assert_eq!(bytes.read(Reader::new()).unwrap()[0], 99);

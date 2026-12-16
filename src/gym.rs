@@ -508,10 +508,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn tuple_observations_flow_through_vectorized_stacked_and_device_wrappers() {
         let env_device = Device::flex();
-        let agent_device = Device::ndarray();
+        let agent_device = Device::cpu();
 
         let vec_gym_a = VectorizedGymWrapper::new(vec![
             TupleTestGym::new(10.0, env_device.clone()),
