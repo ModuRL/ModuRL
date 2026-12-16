@@ -57,6 +57,41 @@ pub(crate) fn validate_runtime_edit(
         &(original_opt.enableflags & ipc_bit),
         &(candidate_opt.enableflags & ipc_bit),
     )?;
+    if (candidate_opt.enableflags & ipc_bit) != 0 {
+        if (candidate_opt.enableflags & (mjtEnableBit::mjENBL_FWDINV as i32)) != 0 {
+            return Err(MujocoError::InvalidInput(
+                "opt.enableflags cannot combine mjENBL_IPC with mjENBL_FWDINV".into(),
+            ));
+        }
+        if (candidate_opt.enableflags & (mjtEnableBit::mjENBL_SLEEP as i32)) != 0 {
+            return Err(MujocoError::InvalidInput(
+                "opt.enableflags cannot combine mjENBL_IPC with mjENBL_SLEEP".into(),
+            ));
+        }
+    }
+
+    for (index, &simple) in original.body_simple().iter().enumerate() {
+        if simple != 0 {
+            let ipos_changed = original.body_ipos()[index]
+                .iter()
+                .zip(candidate.body_ipos()[index])
+                .any(|(original, candidate)| original.to_bits() != candidate.to_bits());
+            if ipos_changed {
+                return Err(MujocoError::InvalidInput(format!(
+                    "runtime edits to body_ipos for simple body {index} are not allowed"
+                )));
+            }
+            let iquat_changed = original.body_iquat()[index]
+                .iter()
+                .zip(candidate.body_iquat()[index])
+                .any(|(original, candidate)| original.to_bits() != candidate.to_bits());
+            if iquat_changed {
+                return Err(MujocoError::InvalidInput(format!(
+                    "runtime edits to body_iquat for simple body {index} are not allowed"
+                )));
+            }
+        }
+    }
 
     for (field, value) in [
         ("opt.iterations", candidate_opt.iterations),

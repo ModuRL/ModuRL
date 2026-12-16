@@ -298,3 +298,83 @@ fn compiled_key_pair_signature_is_frozen() {
         },
     );
 }
+
+#[test]
+fn simple_body_inertial_frame_edits_are_rejected() {
+    let model = TempModel::new(SLIDE_XML);
+    let mut env = build(&model.path);
+    env.reset().unwrap();
+    let simple_body = env
+        .model()
+        .body_simple()
+        .iter()
+        .position(|&simple| simple != 0)
+        .expect("slide model should have at least one simple body");
+
+    assert_rejected_and_unchanged(
+        &mut env,
+        "body_ipos",
+        |model| model.body_ipos()[simple_body],
+        move |model| {
+            model.body_ipos_mut()[simple_body][0] = 0.25;
+            Ok(())
+        },
+    );
+    assert_rejected_and_unchanged(
+        &mut env,
+        "body_iquat",
+        |model| model.body_iquat()[simple_body],
+        move |model| {
+            model.body_iquat_mut()[simple_body] = [
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+            ];
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn ipc_incompatible_enableflags_are_rejected() {
+    let model = TempModel::new(
+        r#"
+        <mujoco model="ipc-flags">
+          <option timestep="0.01" integrator="discrete" solver="CG">
+            <flag ipc="enable"/>
+          </option>
+          <worldbody>
+            <body name="slider">
+              <joint name="slide" type="slide" axis="1 0 0"/>
+              <geom type="sphere" size="0.05" mass="1"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <motor joint="slide" ctrllimited="true" ctrlrange="-1 1"/>
+          </actuator>
+        </mujoco>
+        "#,
+    );
+    let mut env = build(&model.path);
+    env.reset().unwrap();
+
+    assert_rejected_and_unchanged(
+        &mut env,
+        "mjENBL_FWDINV",
+        |model| model.opt().enableflags,
+        |model| {
+            model.opt_mut().enableflags |= mujoco_rs::mujoco_c::mjtEnableBit::mjENBL_FWDINV as i32;
+            Ok(())
+        },
+    );
+    assert_rejected_and_unchanged(
+        &mut env,
+        "mjENBL_SLEEP",
+        |model| model.opt().enableflags,
+        |model| {
+            model.opt_mut().enableflags |= mujoco_rs::mujoco_c::mjtEnableBit::mjENBL_SLEEP as i32;
+            Ok(())
+        },
+    );
+}
