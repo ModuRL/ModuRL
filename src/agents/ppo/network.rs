@@ -558,7 +558,7 @@ mod tests {
         distributions::{CategoricalDistribution, GaussianDistribution},
         gym::{MultiGym, VectorizedGymWrapper},
         models::{Forward, probabilistic_model::ProbabilisticPolicyModel},
-        parameter_schedule::LinearSchedule,
+        parameter_schedule::{LinearSchedule, ScheduleProgress},
         spaces::BoxSpace,
     };
     use std::convert::Infallible;
@@ -1155,6 +1155,14 @@ mod tests {
             let network = &agent.network_info;
             assert_close(network.actor_learning_rate, rate);
             assert_close(network.critic_learning_rate, rate);
+            if steps == 2 {
+                let saved = agent.schedule_progress();
+                assert_eq!(saved.training_horizon(), Some(10));
+                agent.set_schedule_progress(ScheduleProgress::new(None).unwrap());
+                assert_eq!(agent.schedule_progress().training_horizon(), None);
+                agent.set_schedule_progress(saved);
+                assert_eq!(agent.schedule_progress(), saved);
+            }
         }
         let observations = Tensor::zeros([2, 4], (&device, DType::F32));
         assert_eq!(agent.act(&observations, &mut ()).unwrap().dims(), [2, 1]);

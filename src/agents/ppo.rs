@@ -541,6 +541,16 @@ impl<G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'_, G, OS, AS, GE
         &self.observation_space
     }
 
+    /// Returns the training horizon and elapsed timesteps for completed rollouts.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.schedule_progress
+    }
+
+    /// Restores schedule progress without changing any buffered rollout data.
+    pub fn set_schedule_progress(&mut self, progress: ScheduleProgress) {
+        self.schedule_progress = progress;
+    }
+
     pub fn reset_current_observations(&mut self) {
         self.current_observations = None;
         self.episode_tracker.clear();

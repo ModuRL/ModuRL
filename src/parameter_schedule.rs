@@ -29,6 +29,11 @@ impl ScheduleProgress {
         })
     }
 
+    /// Returns the training horizon, or `None` if it has not been set yet.
+    pub fn training_horizon(&self) -> Option<usize> {
+        self.training_horizon
+    }
+
     /// Sets the horizon to `num_timesteps` if none was configured.
     pub fn default_horizon(&mut self, num_timesteps: usize) {
         if num_timesteps > 0 {

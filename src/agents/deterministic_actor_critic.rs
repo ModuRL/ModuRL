@@ -491,6 +491,14 @@ pub(crate) struct DeterministicActorCriticAgent<
 impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
     DeterministicActorCriticAgent<G, OS, AS, S, GE, A>
 {
+    pub(super) fn schedule_progress(&self) -> ScheduleProgress {
+        self.schedule_progress
+    }
+
+    pub(super) fn set_schedule_progress(&mut self, progress: ScheduleProgress) {
+        self.schedule_progress = progress;
+    }
+
     /// Builds native observations into Float policy and environment actions of rank A.
     /// Policy outputs must match action_space.policy_shape(); environment actions match action_space.shape().
     /// Parameters must use the optimization device. Actions, rewards, and Q values use dtype; observations retain their native structure and dtypes.
@@ -1089,7 +1097,7 @@ where
                 reward,
                 transitions.terminated[index],
                 transitions.truncated[index],
-                transitions.first_timestep + index + 1,
+                transitions.first_timestep.saturating_add(index + 1),
             ) {
                 completed.push(entry);
             }
@@ -1206,7 +1214,7 @@ where
         )?;
         self.schedule_progress.advance_steps(count);
         for offset in 1..=count {
-            let timestep = first_timestep + offset;
+            let timestep = first_timestep.saturating_add(offset);
             if timestep >= self.training_start && timestep.is_multiple_of(self.update_frequency) {
                 self.optimize(timestep, logger)?;
             }

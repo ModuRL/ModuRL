@@ -675,6 +675,16 @@ pub struct SACAgent<'a, G: SACModelTypes, OS, AS, GE, I = (), const A: usize = 2
 
 #[bon]
 impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS, GE, I, A> {
+    /// Returns the training horizon and number of collected timesteps.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.schedule_progress
+    }
+
+    /// Restores schedule progress, including the timestep used for warmup.
+    pub fn set_schedule_progress(&mut self, progress: ScheduleProgress) {
+        self.schedule_progress = progress;
+    }
+
     /// Builds SAC for observations `[batch_size, ...observation_shape]` and environment actions `[batch_size, ...action_shape]`.
     /// Preserves observation kind and dtype; policy and critic models own input conversions. Candidate actions add one axis after batch.
     /// Models and automatic log alpha must use the optimization device. Critic outputs and environment rewards must use dtype.
@@ -1597,7 +1607,7 @@ where
                     reward,
                     terminated[index],
                     truncated[index],
-                    first_timestep + index + 1,
+                    first_timestep.saturating_add(index + 1),
                 ) {
                     completed_episodes.push(entry);
                 }
@@ -1622,11 +1632,11 @@ where
     /// Uses cumulative collection timesteps and preserves critic, actor, temperature, and target update order.
     fn train_on_collected_transitions(
         &mut self,
+        first_timestep: usize,
         collected_timesteps: usize,
     ) -> Result<(), SACError<PE, GE, SE, CE>> {
-        let first_timestep = self.schedule_progress.elapsed_steps() - collected_timesteps;
-        for index in 0..collected_timesteps {
-            let collection_timestep = first_timestep + index + 1;
+        for offset in 1..=collected_timesteps {
+            let collection_timestep = first_timestep.saturating_add(offset);
             if collection_timestep >= self.training_start {
                 self.optimize(collection_timestep)?;
             }
@@ -1704,11 +1714,12 @@ where
         let mut episodes = SACEpisodeTracker::new(env.num_envs());
 
         while elapsed_timesteps < num_timesteps {
+            let first_timestep = self.schedule_progress.elapsed_steps();
             let collection =
                 self.collect_transitions(env, &mut next_observations, &mut episodes)?;
             let collected_timesteps = collection.collection_rewards.dims()[0];
             elapsed_timesteps += collected_timesteps;
-            self.train_on_collected_transitions(collected_timesteps)?;
+            self.train_on_collected_transitions(first_timestep, collected_timesteps)?;
             self.logger.log_collection(&collection);
         }
         Ok(())
@@ -1729,9 +1740,10 @@ where
             _ => SACEpisodeTracker::new(count),
         };
         let result = (|| {
+            let first_timestep = self.schedule_progress.elapsed_steps();
             let collection = self.store_timestep(observations, actions, step, &mut episodes)?;
             let collected_timesteps = collection.log_entry.collection_rewards.dims()[0];
-            self.train_on_collected_transitions(collected_timesteps)?;
+            self.train_on_collected_transitions(first_timestep, collected_timesteps)?;
             if let Some(logger) = &mut self.logger {
                 logger.log_collection(&collection.log_entry);
             }

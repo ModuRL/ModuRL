@@ -617,6 +617,20 @@ where
         &self.online_q_network
     }
 
+    fn schedule_progress(&self) -> ScheduleProgress {
+        self.schedule_progress
+    }
+
+    fn set_schedule_progress(
+        &mut self,
+        progress: ScheduleProgress,
+    ) -> Result<(), QLearningConfigurationError> {
+        self.current_epsilon =
+            validate_epsilon(progress.parameter(self.epsilon_schedule.as_ref()))?;
+        self.schedule_progress = progress;
+        Ok(())
+    }
+
     pub(crate) fn get_action_space(&self) -> &Discrete {
         &self.action_space
     }

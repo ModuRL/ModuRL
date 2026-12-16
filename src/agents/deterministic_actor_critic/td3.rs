@@ -18,7 +18,7 @@ use crate::{
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
-    parameter_schedule::ParameterSchedule,
+    parameter_schedule::{ParameterSchedule, ScheduleProgress},
     spaces::{ActionMap, ObservationSpace},
     tensor_rank::NextRank,
 };
@@ -128,6 +128,16 @@ pub struct TD3Agent<
 impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
     TD3Agent<'a, G, OS, AS, GE, I, A>
 {
+    /// Returns the training horizon and number of collected timesteps.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.inner.schedule_progress()
+    }
+
+    /// Restores schedule progress, including the timestep used for warmup.
+    pub fn set_schedule_progress(&mut self, progress: ScheduleProgress) {
+        self.inner.set_schedule_progress(progress);
+    }
+
     /// Builds an agent with detached target copies of the online actor and each critic.
     /// Float actions use [batch_size, ...action_shape].
     /// Models must use the optimization device. Models perform any observation dtype conversion explicitly.
