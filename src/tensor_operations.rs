@@ -105,13 +105,18 @@ struct GradientNorms<'a> {
 
 impl ModuleVisitor for GradientNorms<'_> {
     /// Reduces a parameter gradient of rank `D` to an F64 squared norm `[1]` on its device.
-    /// Computes squares and their sum in the gradient's dtype, then casts the scalar contribution to F64.
+    /// Widens F16 to F32 before squaring so the full range of F16 values can contribute to the norm.
     fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
         if !self.visited.insert(param.id) {
             return;
         }
         let Some(gradient) = self.gradients.get::<D>(param.id) else {
             return;
+        };
+        let gradient = if gradient.dtype() == DType::F16 {
+            gradient.cast(DType::F32)
+        } else {
+            gradient
         };
         let norm_sq = gradient.square().sum().cast(DType::F64);
         if let Some(group) = self
@@ -327,6 +332,25 @@ mod tests {
             assert!((clipped[0] - 6.0 * expected_scale).abs() < tolerance);
             assert!((clipped[1] - 8.0 * expected_scale).abs() < tolerance);
         }
+    }
+
+    #[test]
+    fn gradient_clipping_preserves_f16_norm_range() {
+        let device = Device::flex().autodiff();
+        let cases = [(2.0f32.powi(-14), 0.0), (512.0, 64.0)];
+        let clipped = cases.map(|(value, max_norm)| {
+            let parameter = Param::from_tensor(Tensor::<1>::ones([1], (&device, DType::F16)));
+            let loss = (parameter.val() * value).sum();
+            let mut gradients = GradientsParams::from_grads(loss.backward(), &parameter);
+            let before = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(before.dtype(), DType::F16);
+            assert_eq!(before.cast(DType::F32).into_scalar::<f32>(), value);
+            clip_gradients(&parameter, &mut gradients, max_norm).unwrap();
+            let after = gradients.get::<1>(parameter.id).unwrap();
+            assert_eq!(after.dtype(), DType::F16);
+            after.cast(DType::F32).into_scalar::<f32>()
+        });
+        assert_eq!(clipped, [0.0, 64.0]);
     }
 
     #[test]
