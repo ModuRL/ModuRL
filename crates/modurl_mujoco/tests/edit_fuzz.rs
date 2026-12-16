@@ -234,7 +234,7 @@ fn deterministic_runtime_model_edit_fuzz() {
             continue;
         }
 
-        let action_count = env.actuator_count();
+        let action_count = env.model().nu() as usize;
         for _ in 0..5 {
             let action: Vec<f32> = (0..action_count)
                 .map(|_| rng.random_range(-1.0_f32..=1.0))

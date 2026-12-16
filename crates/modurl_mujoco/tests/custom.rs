@@ -275,3 +275,36 @@ fn native_action_mapping_preserves_original_policy_actions_and_task_errors() {
         }
     }
 }
+
+#[test]
+fn actuator_count_matches_nactuator_for_multi_input_servo() {
+    let xml = r#"
+        <mujoco model="pid-servo">
+          <option timestep="0.01"/>
+          <worldbody>
+            <body name="slider">
+              <joint name="slide" type="slide" axis="1 0 0"/>
+              <geom type="sphere" size="0.05" mass="1"/>
+            </body>
+          </worldbody>
+          <actuator>
+            <pid name="servo" joint="slide" kp="10" kv="1" input="pos vel"/>
+          </actuator>
+        </mujoco>
+    "#;
+    let path = std::env::temp_dir().join(format!(
+        "modurl-mujoco-pid-servo-{}.xml",
+        std::process::id()
+    ));
+    std::fs::write(&path, xml).unwrap();
+    let env = CustomMujoco::builder()
+        .path(&path)
+        .task(SlideTask)
+        .observation_dim(2)
+        .build()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(env.actuator_count(), 1);
+    assert_eq!(env.model().nu(), 2);
+    assert_eq!(env.action_space().shape().as_leaf().unwrap(), vec![2]);
+}

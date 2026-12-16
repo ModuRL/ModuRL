@@ -186,7 +186,7 @@ impl<T: MujocoTask> CustomMujoco<T> {
     }
 
     pub fn actuator_count(&self) -> usize {
-        self.core.nu()
+        self.core.model().nactuator() as usize
     }
 
     /// Returns unbatched F32 observations `[observation_dim]` on CPU Flex after checking the task values.
