@@ -13,7 +13,7 @@ use crate::{
     agents::Agent,
     gym::{MultiGym, MultiGymStepInfo},
     objectives::bellman_targets,
-    parameter_schedule::{LinearSchedule, ParameterSchedule},
+    parameter_schedule::{LinearSchedule, ParameterSchedule, ScheduleProgress},
     spaces::{Discrete, ObservationSpace},
 };
 
@@ -147,6 +147,20 @@ where
         self.inner.network()
     }
 
+    /// Returns the training horizon and number of collected timesteps.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.inner.schedule_progress()
+    }
+
+    /// Restores schedule progress and updates epsilon for the next action.
+    /// Returns an error without changing progress if the new epsilon is invalid.
+    pub fn set_schedule_progress(
+        &mut self,
+        progress: ScheduleProgress,
+    ) -> Result<(), QLearningConfigurationError> {
+        self.inner.set_schedule_progress(progress)
+    }
+
     pub fn get_action_space(&self) -> &Discrete {
         self.inner.get_action_space()
     }
@@ -271,7 +285,7 @@ mod tests {
                 .online_q_network(network(&device, dtype))
                 .optimizer(SgdConfig::new().init())
                 .learning_rate(0.01)
-                .epsilon_schedule(ConstantSchedule::new(0.0))
+                .epsilon_schedule(|t| if t == 0.25 { f64::NAN } else { 0.0 })
                 .replay_capacity(4)
                 .batch_size(1)
                 .training_start(1)
@@ -294,6 +308,20 @@ mod tests {
             assert_eq!(agent.inner.optimization_steps, 2);
             let updated_parameters = agent.inner.online_q_network.values.val().into_data();
             assert_ne!(initial_parameters, updated_parameters);
+
+            let saved = agent.schedule_progress();
+            agent
+                .set_schedule_progress(ScheduleProgress::new(None).unwrap())
+                .unwrap();
+            agent.set_schedule_progress(saved).unwrap();
+            let mut invalid = saved;
+            invalid.set_elapsed_steps(1);
+            assert!(matches!(
+                agent.set_schedule_progress(invalid),
+                Err(QLearningConfigurationError::InvalidEpsilon)
+            ));
+            assert_eq!(agent.schedule_progress(), saved);
+            assert_eq!(agent.inner.current_epsilon, 0.0);
 
             let observations = env.reset().unwrap();
             let actions = agent.act_for_training(&observations, &mut ()).unwrap();

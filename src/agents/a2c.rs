@@ -15,7 +15,7 @@ use crate::{
     buffers::experience::ExperienceBatchError,
     gym::{MultiGym, MultiGymStepInfo},
     observation_batch::ObservationBatchError,
-    parameter_schedule::ParameterSchedule,
+    parameter_schedule::{ParameterSchedule, ScheduleProgress},
     sampling::SamplingError,
     spaces::{ActionMap, ObservationSpace},
     tensor_rank::NextRank,
@@ -274,6 +274,16 @@ pub struct A2CAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2
 
 #[bon]
 impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> A2CAgent<'a, G, OS, AS, GE, I, A> {
+    /// Returns the training horizon and elapsed timesteps for completed rollouts.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.inner.schedule_progress()
+    }
+
+    /// Restores schedule progress without changing any buffered rollout data.
+    pub fn set_schedule_progress(&mut self, progress: ScheduleProgress) {
+        self.inner.set_schedule_progress(progress);
+    }
+
     /// Builds A2C with one unclipped optimization epoch over the complete rollout.
     /// Policy actions have rank L and environment actions have rank A.
     /// Models must share a device. Critic outputs must use the environment reward dtype.
@@ -564,7 +574,12 @@ mod tests {
                 .logger(&mut logger)
                 .build()
                 .unwrap();
+        let mut saved = ScheduleProgress::new(Some(8)).unwrap();
+        saved.set_elapsed_steps(2);
+        agent.set_schedule_progress(saved);
+        assert_eq!(agent.schedule_progress(), saved);
         agent.learn(&mut env, 2).unwrap();
+        assert_eq!(agent.schedule_progress().get_elapsed_fraction(), 0.5);
         let observations = Tensor::zeros([2, 4], (&device, DType::F32));
         assert_eq!(agent.act(&observations, &mut ()).unwrap().dims(), [2, 1]);
         assert_eq!(

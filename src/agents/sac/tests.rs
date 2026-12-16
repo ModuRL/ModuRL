@@ -569,6 +569,11 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
     assert_eq!(numbers(batch.next_observations), [10.0; 2]);
     assert_eq!(numbers(batch.collection_policy_entropies), [0.0; 2]);
     assert_eq!(numbers(batch.entropy_change_weights), [0.0; 2]);
+    let saved = agent.schedule_progress();
+    agent.set_schedule_progress(ScheduleProgress::new(None).unwrap());
+    assert_eq!(agent.schedule_progress().elapsed_steps(), 0);
+    agent.set_schedule_progress(saved);
+    assert_eq!(agent.schedule_progress(), saved);
     agent.learn(&mut environment, 2).unwrap();
     assert_eq!(agent.replay.as_ref().unwrap().len(), 4);
     let mut different_environment = VectorizedGymWrapper::from(EndingEnv {

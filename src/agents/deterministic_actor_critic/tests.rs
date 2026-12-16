@@ -1141,7 +1141,12 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
         .training_horizon(8)
         .build()
         .unwrap();
+    let mut saved = ScheduleProgress::new(Some(16)).unwrap();
+    saved.set_elapsed_steps(4);
+    ddpg.set_schedule_progress(saved);
+    assert_eq!(ddpg.schedule_progress(), saved);
     ddpg.learn(&mut ddpg_env, 8).unwrap();
+    assert_eq!(ddpg.schedule_progress().get_elapsed_fraction(), 0.75);
 
     let mut td3_env = make_env();
     let mut td3 = TD3Agent::builder()
@@ -1159,7 +1164,10 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
         .training_horizon(8)
         .build()
         .unwrap();
+    td3.set_schedule_progress(saved);
+    assert_eq!(td3.schedule_progress(), saved);
     td3.learn(&mut td3_env, 8).unwrap();
+    assert_eq!(td3.schedule_progress().get_elapsed_fraction(), 0.75);
 }
 
 #[test]

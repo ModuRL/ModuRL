@@ -13,7 +13,7 @@ use crate::{
     agents::Agent,
     gym::{MultiGym, MultiGymStepInfo},
     objectives::bellman_targets,
-    parameter_schedule::{LinearSchedule, ParameterSchedule},
+    parameter_schedule::{LinearSchedule, ParameterSchedule, ScheduleProgress},
     spaces::{Discrete, ObservationSpace},
 };
 
@@ -141,6 +141,20 @@ where
     /// Returns the online Q-network for model inspection and checkpoint snapshots.
     pub fn network(&self) -> &M {
         self.inner.network()
+    }
+
+    /// Returns the training horizon and number of collected timesteps.
+    pub fn schedule_progress(&self) -> ScheduleProgress {
+        self.inner.schedule_progress()
+    }
+
+    /// Restores schedule progress and updates epsilon for the next action.
+    /// Returns an error without changing progress if the new epsilon is invalid.
+    pub fn set_schedule_progress(
+        &mut self,
+        progress: ScheduleProgress,
+    ) -> Result<(), QLearningConfigurationError> {
+        self.inner.set_schedule_progress(progress)
     }
 
     pub fn get_action_space(&self) -> &Discrete {
@@ -578,6 +592,18 @@ mod tests {
             assert_eq!(agent.inner.current_epsilon, expected_epsilon);
             observations = next_observations;
         }
+        let mut saved = ScheduleProgress::new(Some(8)).unwrap();
+        saved.set_elapsed_steps(2);
+        agent.set_schedule_progress(saved).unwrap();
+        assert_eq!(agent.schedule_progress(), saved);
+        assert_eq!(agent.inner.current_epsilon, 0.75);
+        let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+        let step = env.step(actions.clone()).unwrap();
+        agent
+            .learn_from_timesteps(&observations, actions, step)
+            .unwrap();
+        assert_eq!(agent.schedule_progress().elapsed_steps(), 4);
+        assert_eq!(agent.inner.current_epsilon, 0.5);
     }
 
     #[test]

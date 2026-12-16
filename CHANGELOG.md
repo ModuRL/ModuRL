@@ -182,6 +182,9 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `A2CError::ConfigurationError` wraps the A2C-specific error, and
   `A2CError` no longer converts arbitrary `PPOError` values.
 - Agent builders make `.training_horizon(...)` optional. Without it, schedules span the first `learn` call's `num_timesteps`; set it explicitly for chunked training.
+- PPO, A2C, DQN, DDQN, SAC, DDPG, and TD3 expose `schedule_progress()` and `set_schedule_progress(...)`
+  to save and restore the training horizon and elapsed timesteps without restoring other agent state.
+  `ScheduleProgress::training_horizon()` exposes the horizon for checkpoint storage.
 - `ScheduleProgress::new` now returns `Result` with `ScheduleProgressError::ZeroTrainingHorizon`
   for `Some(0)` instead of panicking. `None` still defers the horizon (#192).
 - PPO and A2C builders replace `gae_lambda` with `advantage_estimator`, which accepts any `AdvantageEstimator`.
