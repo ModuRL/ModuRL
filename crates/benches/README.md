@@ -17,7 +17,7 @@ Install Python dependencies in a virtual environment:
 
 ```console
 python -m venv crates/benches/.venv
-crates/benches/.venv/Scripts/python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+crates/benches/.venv/Scripts/python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu128
 crates/benches/.venv/Scripts/python -m pip install -r crates/benches/requirements.txt
 ```
 
