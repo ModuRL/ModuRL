@@ -231,6 +231,15 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Added `DeviceMultiGymWrapper::new(gym, environment_device, agent_device)`.
   It sends actions to the environment device and returns observations, rewards, and terminal observations on the agent device.
   Transfers preserve shapes, kinds, and dtypes. Input, output, and device wrappers expose `inner`, `inner_mut`, and `into_inner`.
+- Added `RndMultiGymWrapper<G, T, P, B = Tensor<2>>` (with `RndMultiGymConfigurationError` and
+  `RndMultiGymError`) for algorithm-agnostic Random Network Distillation over any `MultiGym` whose
+  observations implement `ObservationBatch`. It freezes the target network, scores
+  `transition_next_observations()`, scales raw intrinsic rewards by the on-device running standard
+  deviation of discounted intrinsic returns (non-episodic by default), combines extrinsic and
+  intrinsic rewards, and buffers observations with cached target features to update the predictor
+  every `update_interval` steps (with optional `update_proportion` masking and gradient clipping).
+  Call `flush_predictor_updates()` to train on buffered steps immediately, or `set_training(false)`
+  to freeze predictor weights and statistics during evaluation.
 - Observation, reward, normalization, statistics, and time-limit wrappers now implement the rank-aware Burn environment traits
   and forward associated space types instead of boxed `Space` values.
   Tensor-read failures use Burn errors where applicable.
@@ -375,6 +384,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 ### Prelude changes
 
 - Added exports for `Forward`, `ModelError`, `PolicyTypes`, `ActionSpace`, `ObservationSpace`, `ActionMap`, `SpaceError`,
-  `DistributionTensorError`, `QLearningReplayError`, `NextRank`, `PrevRank`, and the new input/output/device wrappers.
+  `DistributionTensorError`, `QLearningReplayError`, `NextRank`, `PrevRank`, and the new input/output/device/RND wrappers
+  (`RndMultiGymWrapper`, `RndMultiGymConfigurationError`, `RndMultiGymError`).
 - Removed exports for `Space`, `TensorMapMultiGymWrapper`, and the three removed MLP initializer types.
   Buffer and sampling errors remain available through their defining modules.

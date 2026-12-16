@@ -125,14 +125,71 @@ stack vectors `[features]` into `[stack_size, features]`. Scalar observations us
 The supplied space `S` must use the inner observation kind. For `BoxSpace`,
 bounds include a size-one batch axis. Invalid rank relationships fail during compilation.
 
+Observation normalization reports host-read failures through
+`NormalizeObservationGymError::TensorRead`.
+
+## MultiGym Wrappers
+
+These wrappers are available from `modurl::wrappers` and wrap a batched
+`MultiGym`.
+
+| Wrapper | What it does |
+| --- | --- |
+| `InputMapMultiGymWrapper` | Maps batched actions before forwarding them to the inner `MultiGym`. |
+| `OutputMapMultiGymWrapper` | Maps reset observations and complete step results from the inner `MultiGym`. |
+| `DeviceMultiGymWrapper` | Transfers actions to the environment device and observations and rewards to the agent device. |
+| `RndMultiGymWrapper` | Augments rewards with Random Network Distillation intrinsic novelty bonuses. |
+
 `InputMapMultiGymWrapper` and `OutputMapMultiGymWrapper` callbacks return
 `Result` with a caller-defined error type. Callback errors use
 `TensorMapMultiGymError::Mapping`; environment errors use
-`TensorMapMultiGymError::Gym`. Callbacks
-must preserve the documented tensor layouts and kinds. Observation normalization
-reports host-read failures through `NormalizeObservationGymError::TensorRead`.
-Output callbacks use the observation space's `Batch` type for batched observations
-and `Item` type for terminal observations. These types follow the underlying space.
+`TensorMapMultiGymError::Gym`. Callbacks must preserve the documented tensor
+layouts and kinds. Output callbacks use the observation space's `Batch` type
+for batched observations and `Item` type for terminal observations. These types
+follow the underlying space.
+
+### Random Network Distillation
+
+`RndMultiGymWrapper<G, T, P, B = Tensor<2>>` wraps any `MultiGym` whose
+observations implement `ObservationBatch` and adds intrinsic novelty rewards
+computed as the per-environment MSE between a frozen random target network
+(`.valid().no_grad()`) and a trained predictor network:
+`extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`. Place it outside
+`DeviceMultiGymWrapper` on the agent's autodiff device, and keep
+`RecordEpisodeStatisticsGym` and `RecordRawRewardGym` inside it so logged
+metrics track unmodified extrinsic returns. Observations should be normalized
+before reaching the RND networks (via `NormalizeObservationGym` on the inner
+environments or inside the target and predictor models), since the wrapper does
+not normalize observations internally.
+
+On each `step`, the wrapper runs any pending predictor update before stepping
+the inner gym, then passes `transition_next_observations()` directly to both
+networks. The target and predictor networks must return matching
+`[num_envs, feature_dim]` `Float` outputs. Raw intrinsic rewards are scaled by
+the running standard deviation of discounted intrinsic returns (non-episodic by
+default) and added to extrinsic rewards.
+
+Detached observations and cached target features are buffered for the next
+predictor update every `update_interval` steps while training. Call
+`flush_predictor_updates()` to run a pending partial-buffer update, or
+`set_training(false)` during evaluation to freeze predictor weights and running
+statistics. Invalid builder or setter parameters return
+`RndMultiGymConfigurationError`; runtime, shape-mismatch, and network failures
+return `RndMultiGymError`.
+
+```rust,ignore
+let mut envs = RndMultiGymWrapper::builder()
+    .gym(envs)
+    .target_network(target_network)
+    .predictor_network(predictor_network)
+    .optimizer(AdamWConfig::new().init())
+    .learning_rate(1e-4)
+    .extrinsic_coef(2.0)
+    .intrinsic_coef(1.0)
+    .update_interval(128)
+    .update_proportion(0.25)
+    .build()?;
+```
 
 ## Atari Wrappers
 
