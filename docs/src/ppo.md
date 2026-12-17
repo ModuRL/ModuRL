@@ -4,18 +4,18 @@
 (PPO). It collects transitions from a `MultiGym`, then updates a stochastic
 policy and a value model from that experience.
 
-The separate-network PPO configuration owns the policy and value models, such
-as Burn `MLP` models. Each model has its own `ModuleOptimizer` and explicit
-learning rate. `SharedPPONetwork` is also
-available when a configuration needs one shared model followed by separate
-policy and value heads.
+The separate-network PPO configuration uses `SeparatePPOConfig` for learning
+rates and `SeparatePPOModels` to borrow the policy model, value model, and
+their `ModuleOptimizer`s per call. `SharedPPOConfig`, `SharedPPOModels`, and
+`SharedPPOActModels` are available when a configuration uses one shared model
+followed by separate policy and value heads.
 
-`SeparatePPONetwork::builder()` requires `actor_learning_rate` and
-`critic_learning_rate`. `SharedPPONetwork::builder()` requires `learning_rate`.
-Both network builders return `Result`. PPO's agent builder requires `action_space`
-and `observation_space` and also returns `Result`. The constructor names remain `new`.
+`SeparatePPOConfig::builder()` requires `actor_learning_rate` and
+`critic_learning_rate`. `SharedPPOConfig::builder()` requires `learning_rate`.
+Both config builders return `Result`. PPO's agent builder requires `action_space`
+and `observation_space` and also returns `Result`.
 
-Pass a `SeparatePPONetwork` or `SharedPPONetwork` directly to `.network_info(network)`.
+Pass a `SeparatePPOConfig` or `SharedPPOConfig` directly to `.network_config(config)`.
 
 PPO estimates advantages with `GAE` (lambda `0.95`) by default. Pass any
 `AdvantageEstimator` to `.advantage_estimator(..)`, for example
@@ -68,6 +68,5 @@ Training](./q-learning.md).
 Atari training saves Burn checkpoints with the `.bpk` extension.
 `ppo_atari_play` loads the shared encoder, actor, and critic from that checkpoint.
 Candle safetensors checkpoints require conversion before use.
-`agent.network().models()` returns a snapshot of the current owned models for saving.
-For shared networks, the snapshot contains the encoder, actor head, and critic head.
-For separate networks, it contains the actor and critic.
+Because the caller owns the models directly, save `(cnn.clone(), actor.clone(), critic.clone())`
+(or `actor` and `critic` for separate networks) between `learn` calls with Burn's `save_file`.

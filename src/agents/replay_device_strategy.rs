@@ -33,6 +33,45 @@ impl ReplayStorageConfig {
     }
 }
 
+/// Lazily resolves [`ReplayStorageConfig`] from the first models passed to an agent,
+/// and verifies that subsequent calls keep models on the same optimization device.
+pub(crate) struct ReplayDeviceState {
+    replay_device: Option<Device>,
+    resolved: Option<ReplayStorageConfig>,
+}
+
+impl ReplayDeviceState {
+    pub(crate) fn new(replay_device: Option<Device>) -> Self {
+        Self {
+            replay_device,
+            resolved: None,
+        }
+    }
+
+    /// Resolves the optimization and storage devices on first call, or verifies consistency
+    /// with the previously resolved optimization device.
+    pub(crate) fn resolve_from_models(
+        &mut self,
+        model_devices: impl IntoIterator<Item = Device>,
+    ) -> Option<&ReplayStorageConfig> {
+        let candidate =
+            ReplayStorageConfig::from_models(model_devices, self.replay_device.clone())?;
+        if let Some(existing) = &self.resolved {
+            if existing.optimization_device() != candidate.optimization_device() {
+                return None;
+            }
+        } else {
+            self.resolved = Some(candidate);
+        }
+        self.resolved.as_ref()
+    }
+
+    /// Returns the devices resolved by the first successful [`Self::resolve_from_models`] call.
+    pub(crate) fn resolved(&self) -> Option<&ReplayStorageConfig> {
+        self.resolved.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

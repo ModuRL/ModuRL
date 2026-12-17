@@ -109,8 +109,9 @@ Jacobian correction in action log probabilities.
 
 ## Build Two Critics
 
-Each `ActionValueCritic` owns an online Burn model, a detached target snapshot, and an optimizer.
-The constructor clones the online model to initialize the target. Each critic has its own explicit learning rate.
+Each critic is wrapped in `OnlineTarget<N>`, which owns the online Burn model and
+a detached target snapshot initialized by cloning the online model. Optimizers
+are caller-owned `ModuleOptimizer` values paired per call in `SACModels`.
 
 A continuous critic receives observations and actions and returns one Q-value per batch item.
 `ScalarStateActionCritic` concatenates flattened observation/action pairs before calling the model.
@@ -119,19 +120,14 @@ It accepts Float `[batch_size, observation_size + action_size]` and returns `[ba
 Observations and actions must share dtype and device; the adapter does not cast them.
 
 ```rust,ignore
-let critic = ActionValueCritic::builder()
-    .online_network(ScalarStateActionCritic::new(online_network))
-    .optimizer(critic_optimizer)
-    .learning_rate(3e-4)
-    .build()?;
+let critic = OnlineTarget::new(ScalarStateActionCritic::new(online_network));
+let critic_optimizer = AdamWConfig::new().init();
 ```
 
 Create each critic with its own online model and optimizer. Separate target models and parameter maps are unnecessary.
-`backward_step(&loss, &progress)` optimizes the online model from a Float loss `[1]`
-at the current schedule progress and leaves its target unchanged.
 `hard_update()` copies the online model into a detached target snapshot.
 `polyak_update(tau)` blends each floating-point target parameter with its matching online parameter.
-Both target-evaluation methods detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
+Target evaluations detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
 
 `ActionValueCriticNetwork<O, A, C>` describes native `O: ObservationBatch` inputs and rank-`A` action kinds.
 Rank `A` includes batch and event axes; rank `C` adds a candidate axis to rank `A`.
@@ -206,10 +202,8 @@ The continuous example assembles the pieces as follows:
 
 ```rust,ignore
 let mut agent = SACAgent::builder()
-    .policy(policy)
-    .actor_optimizer(actor_optimizer)
-    .actor_learning_rate(3e-4)
-    .critics(vec![critic_1, critic_2])
+    .policy_learning_rate(3e-4)
+    .critic_learning_rates(vec![3e-4, 3e-4])
     .entropy_configuration(entropy)
     .action_space(action_space)
     .observation_space(observation_space)
@@ -217,7 +211,13 @@ let mut agent = SACAgent::builder()
     .training_horizon(total_timesteps)
     .build()?;
 
-agent.learn(&mut env, total_timesteps)?;
+let models = SACModels::builder()
+    .policy(&mut policy)
+    .policy_optimizer(&mut policy_optimizer)
+    .critics(&mut critics)
+    .critic_optimizers(&mut critic_optimizers)
+    .build();
+agent.learn(models, &mut env, total_timesteps)?;
 ```
 
 `training_horizon` defines how many collected transitions parameter schedules

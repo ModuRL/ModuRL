@@ -97,10 +97,11 @@ fn main() {
 
     // Learning rate - common range for Lunar Lander is 1e-4 to 5e-4
     let config = AdamWConfig::new().with_weight_decay(0.01);
-    let actor_optimizer = config.init();
+    let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut actor_optimizer = config.init();
 
     // Critic network: 2x64, tanh activation
-    let critic_network = MLP::builder()
+    let mut critic = MLP::builder()
         .input_size(observation_space.shape().as_leaf().unwrap()[0])
         .output_size(1)
         .options((&device, DTYPE))
@@ -113,16 +114,9 @@ fn main() {
         .build()
         .unwrap();
 
-    let critic_optimizer = config.init();
+    let mut critic_optimizer = config.init();
 
-    let ppo_network_info = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            actor_network,
-            CategoricalDistribution,
-        ))
-        .critic_network(critic_network)
-        .actor_optimizer(actor_optimizer)
-        .critic_optimizer(critic_optimizer)
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(LinearSchedule::new(3e-4, 3e-5))
         .critic_learning_rate(LinearSchedule::new(3e-4, 3e-5))
         .build()
@@ -132,7 +126,7 @@ fn main() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(ppo_network_info)
+        .network_config(network_config)
         .batch_size(2048)
         .mini_batch_size(64)
         .normalize_advantage(true)
@@ -147,9 +141,14 @@ fn main() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, 10_000_000).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, 10_000_000).unwrap();
 
-    let (actor, critic) = agent.network().models();
     actor.save_file("ppo_lunar_lander_actor_vars.bpk").unwrap();
     critic
         .save_file("ppo_lunar_lander_critic_vars.bpk")

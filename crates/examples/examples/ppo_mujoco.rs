@@ -101,18 +101,16 @@ fn main() {
         .build()
         .unwrap();
 
+    // The policy interprets actor output as [mean, log_std], samples an
+    // unsquashed Gaussian action, and evaluates its log probability.
+    // BoxSpace separately clips the action sent to the environment.
+    let mut actor =
+        ProbabilisticPolicyModel::new(actor, GaussianDistribution::new([action_size]).unwrap());
+    let mut critic = critic;
     let optimizer_config = AdamWConfig::new().with_epsilon(1e-5).with_weight_decay(0.0);
-    let networks = SeparatePPONetwork::builder()
-        // The policy interprets actor output as [mean, log_std], samples an
-        // unsquashed Gaussian action, and evaluates its log probability.
-        // BoxSpace separately clips the action sent to the environment.
-        .actor_network(ProbabilisticPolicyModel::new(
-            actor,
-            GaussianDistribution::new([action_size]).unwrap(),
-        ))
-        .critic_network(critic)
-        .actor_optimizer(optimizer_config.init())
-        .critic_optimizer(optimizer_config.init())
+    let mut actor_optimizer = optimizer_config.init();
+    let mut critic_optimizer = optimizer_config.init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(LinearSchedule::new(3e-4, 0.0))
         .critic_learning_rate(LinearSchedule::new(3e-4, 0.0))
         .combined_loss(true)
@@ -124,7 +122,7 @@ fn main() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(networks)
+        .network_config(network_config)
         .batch_size(2_048)
         .mini_batch_size(64)
         .num_epochs(10)
@@ -140,7 +138,13 @@ fn main() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, TOTAL_TIMESTEPS).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, TOTAL_TIMESTEPS).unwrap();
 
     grapher.display();
 }

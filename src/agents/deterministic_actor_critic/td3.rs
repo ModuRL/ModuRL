@@ -6,15 +6,16 @@ use super::{
     DeterministicActorCriticError, DeterministicActorCriticLogEntry,
     DeterministicActorCriticLogger, DeterministicActorCriticModelFor,
     DeterministicActorCriticModelGroup, DeterministicActorCriticModelTypes,
-    DeterministicActorCriticStrategy,
+    DeterministicActorCriticModels, DeterministicActorCriticStrategy,
 };
 use crate::{
     agents::{
         Agent,
         action_value_critic::{
-            ActionValueCritic, ActionValueCriticAggregationMode, ActionValueCriticError,
-            ActionValueCriticNetwork, aggregate_critic_values,
+            ActionValueCriticAggregationMode, ActionValueCriticError, ActionValueCriticNetwork,
+            aggregate_critic_values,
         },
+        online_target::OnlineTarget,
     },
     gym::{MultiGym, MultiGymStepInfo},
     models::Forward,
@@ -106,6 +107,15 @@ impl DeterministicActorCriticStrategy for TD3Strategy {
     }
 }
 
+/// Borrowed actor, critics, and optimizers passed into TD3 `learn` / `learn_from_timesteps`.
+#[derive(bon::Builder)]
+pub struct TD3Models<'m, M: Module, N: Module> {
+    pub(crate) actor: &'m mut OnlineTarget<M>,
+    pub(crate) actor_optimizer: &'m mut ModuleOptimizer,
+    pub(crate) critics: &'m mut [OnlineTarget<N>],
+    pub(crate) critic_optimizers: &'m mut [ModuleOptimizer],
+}
+
 /// Trains one deterministic actor and a nonempty critic ensemble with bounded continuous actions.
 /// Targets use the minimum Q value by default; the actor uses the first critic.
 /// Target-policy noise defaults to 0.2 with a 0.5 componentwise clip. Actor and target updates occur every second replay update.
@@ -138,18 +148,17 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
         self.inner.set_schedule_progress(progress);
     }
 
-    /// Builds an agent with detached target copies of the online actor and each critic.
+    /// Builds a TD3 agent; actor, critics, and optimizers are borrowed per `act` / `learn` call.
     /// Float actions use [batch_size, ...action_shape].
-    /// Models must use the optimization device. Models perform any observation dtype conversion explicitly.
+    /// Models must share one optimization device. Models perform any observation dtype conversion explicitly.
     /// Environment rewards must match the critic output dtype and are never cast by replay.
-    /// Returns typed errors for invalid configuration, space shapes, or model devices.
+    /// Returns typed errors for invalid configuration or space shapes.
     #[builder]
     pub fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const C: usize>(
-        online_actor: M,
-        #[builder(into)] actor_optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
         actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-        critics: Vec<ActionValueCritic<N>>,
+        #[builder(with = |schedules: impl IntoIterator<Item = impl ParameterSchedule + Send + Sync + 'static>| schedules.into_iter().map(|schedule| Arc::new(schedule) as Arc<dyn ParameterSchedule + Send + Sync>).collect())]
+        critic_learning_rates: Vec<Arc<dyn ParameterSchedule + Send + Sync>>,
         action_space: AS,
         observation_space: OS,
         replay_device: Option<Device>,
@@ -198,10 +207,8 @@ impl<'a, G: DeterministicActorCriticModelTypes, OS, AS, GE, I, const A: usize>
         };
 
         let inner = DeterministicActorCriticAgent::builder()
-            .online_actor(online_actor)
-            .actor_optimizer(actor_optimizer)
             .actor_learning_rate(actor_learning_rate)
-            .critics(critics)
+            .critic_learning_rates(critic_learning_rates)
             .strategy(strategy)
             .action_space(action_space)
             .observation_space(observation_space)
@@ -254,10 +261,11 @@ where
     /// Maps native observations to Float actions [batch_size, ...action_shape].
     /// Preserves the batch axis and actor gradients. Transfers inputs to the optimization device and applies the action transform without noise.
     pub fn act_deterministic(
-        &self,
+        &mut self,
+        actor: &M,
         observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
-        self.inner.act_deterministic(observations)
+        self.inner.act_deterministic(actor, observations)
     }
 }
 
@@ -286,24 +294,40 @@ where
     type ObservationSpace = OS;
     type ActContext<'c> = ();
     type TrainingActions = Tensor<A>;
+    type ActModels<'m>
+        = &'m M
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = TD3Models<'m, M, N>
+    where
+        Self: 'm;
 
     /// Maps native observations to Float exploration actions [batch_size, ...action_shape].
     /// Preserves input structure and dtypes; returned actions use the configured dtype and optimization device.
-    fn act_for_training(
+    fn act_for_training<'m>(
         &mut self,
+        models: &'m M,
         observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Tensor<A>, Self::Error> {
-        self.inner.training_actions(observations)
+    ) -> Result<Tensor<A>, Self::Error>
+    where
+        Self: 'm,
+    {
+        self.inner.training_actions(models, observations)
     }
 
     /// Maps observations to exploration-noised policy actions [batch_size, ...action_shape]; never uses warmup random actions.
-    fn act(
+    fn act<'m>(
         &mut self,
+        models: &'m M,
         observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Tensor<A>, Self::Error> {
-        Ok(self.inner.act(observations)?.without_autodiff())
+    ) -> Result<Tensor<A>, Self::Error>
+    where
+        Self: 'm,
+    {
+        Ok(self.inner.act(models, observations)?.without_autodiff())
     }
 
     /// Trains from native observation batches, Float action batches, and rewards [num_envs, 1].
@@ -311,25 +335,50 @@ where
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
-            name = "ddpg.learn",
+            name = "td3.learn",
             target = "modurl::performance",
             skip_all,
             fields(num_timesteps)
         )
     )]
-    fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error> {
-        self.inner.learn(env, num_timesteps, &mut self.logging_info)
+    fn learn<'m>(
+        &mut self,
+        models: TD3Models<'m, M, N>,
+        env: &mut Self::Env<'_>,
+        num_timesteps: usize,
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
+        let models = DeterministicActorCriticModels {
+            actor: models.actor,
+            actor_optimizer: models.actor_optimizer,
+            critics: models.critics,
+            critic_optimizers: models.critic_optimizers,
+        };
+        self.inner
+            .learn(models, env, num_timesteps, &mut self.logging_info)
     }
 
     /// Stores one caller-collected batch of transitions with action shape `[num_envs, ...action_shape]`.
-    fn learn_from_timesteps(
+    fn learn_from_timesteps<'m>(
         &mut self,
+        models: TD3Models<'m, M, N>,
         observations: &OS::Batch,
         actions: Tensor<A>,
         step: MultiGymStepInfo<I, OS::Batch>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
+        let models = DeterministicActorCriticModels {
+            actor: models.actor,
+            actor_optimizer: models.actor_optimizer,
+            critics: models.critics,
+            critic_optimizers: models.critic_optimizers,
+        };
         self.inner
-            .learn_from_timesteps(observations, actions, step, &mut self.logging_info)
+            .learn_from_timesteps(models, observations, actions, step, &mut self.logging_info)
     }
 }
 #[cfg(test)]
@@ -408,64 +457,43 @@ mod tests {
     fn builder_rejects_empty_ensembles_and_invalid_target_settings() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let actor = || {
-            MLP::builder()
-                .input_size(4)
-                .output_size(1)
-                .hidden_layer_sizes(vec![4])
-                .options((&device, DType::F32))
-                .build()
-                .unwrap()
-        };
-        let critic = || {
-            ActionValueCritic::builder()
-                .online_network(ScalarStateActionCritic::new(
-                    MLP::builder()
-                        .input_size(5)
-                        .output_size(1)
-                        .hidden_layer_sizes(vec![4])
-                        .options((&device, DType::F32))
-                        .build()
-                        .unwrap(),
-                ))
-                .optimizer(SgdConfig::new().init())
-                .learning_rate(0.01)
-                .build()
-                .unwrap()
-        };
-        let build = |critics, interval, noise, clip| {
-            TD3Agent::<_, _, _, std::convert::Infallible>::builder()
-                .online_actor(actor())
-                .actor_optimizer(SgdConfig::new().init())
-                .actor_learning_rate(0.01)
-                .critics(critics)
-                .actor_update_interval(interval)
-                .target_policy_noise(noise)
-                .target_noise_clip(clip)
-                .action_space(BoxSpace::new_with_universal_bounds(
-                    [1, 1],
-                    -1.0,
-                    1.0,
-                    &device,
-                ))
-                .observation_space(BoxSpace::new_unbounded([1, 4], &device))
-                .training_horizon(4)
-                .build()
+        type Critic = ScalarStateActionCritic<MLP>;
+        let build = |critic_lrs: Vec<f64>, interval, noise, clip| {
+            TD3Agent::<
+                DeterministicActorCriticModelGroup<MLP, Critic, Tensor<2>, Tensor<2>, Tensor<3>>,
+                _,
+                _,
+                std::convert::Infallible,
+            >::builder()
+            .actor_learning_rate(0.01)
+            .critic_learning_rates(critic_lrs)
+            .actor_update_interval(interval)
+            .target_policy_noise(noise)
+            .target_noise_clip(clip)
+            .action_space(BoxSpace::new_with_universal_bounds(
+                [1, 1],
+                -1.0,
+                1.0,
+                &device,
+            ))
+            .observation_space(BoxSpace::new_unbounded([1, 4], &device))
+            .training_horizon(4)
+            .build()
         };
         assert!(matches!(
             build(vec![], 2, 0.2, 0.5),
             Err(DeterministicActorCriticConfigurationError::NoCritics)
         ));
         assert!(matches!(
-            build(vec![critic()], 0, 0.2, 0.5),
+            build(vec![0.01], 0, 0.2, 0.5),
             Err(DeterministicActorCriticConfigurationError::ZeroActorUpdateInterval)
         ));
         assert!(matches!(
-            build(vec![critic()], 2, f64::NAN, 0.5),
+            build(vec![0.01], 2, f64::NAN, 0.5),
             Err(DeterministicActorCriticConfigurationError::InvalidTargetPolicyNoise)
         ));
         assert!(matches!(
-            build(vec![critic()], 2, 0.2, -0.5),
+            build(vec![0.01], 2, 0.2, -0.5),
             Err(DeterministicActorCriticConfigurationError::InvalidTargetNoiseClip)
         ));
     }
@@ -549,42 +577,34 @@ mod tests {
             .options((&device, DType::F32))
             .build()
             .unwrap();
-        let critic = ActionValueCritic::builder()
-            .online_network(ScalarStateActionCritic::new(
-                MLP::builder()
-                    .input_size(5)
-                    .output_size(1)
-                    .hidden_layer_sizes(vec![4])
-                    .options((&device, DType::F32))
-                    .build()
-                    .unwrap(),
-            ))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .build()
-            .unwrap();
-        let mut agent = TD3Agent::<_, _, _, std::convert::Infallible>::builder()
-            .online_actor(actor)
-            .critics(vec![critic])
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(0.01)
-            .action_space(BoxSpace::new_with_universal_bounds(
-                [1, 1],
-                -1.0,
-                1.0,
-                &device,
-            ))
-            .observation_space(BoxSpace::new_unbounded([1, 4], &device))
-            .dtype(DType::F32)
-            .exploration_noise(0.0)
-            .training_start(100)
-            .training_horizon(4)
-            .build()
-            .unwrap();
+        type Critic = ScalarStateActionCritic<MLP>;
+        let mut agent = TD3Agent::<
+            DeterministicActorCriticModelGroup<MLP, Critic, Tensor<2>, Tensor<2>, Tensor<3>>,
+            _,
+            _,
+            std::convert::Infallible,
+        >::builder()
+        .actor_learning_rate(0.01)
+        .critic_learning_rates(vec![0.01])
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(BoxSpace::new_unbounded([1, 4], &device))
+        .dtype(DType::F32)
+        .exploration_noise(0.0)
+        .training_start(100)
+        .training_horizon(4)
+        .build()
+        .unwrap();
         let observations = Tensor::zeros([2, 4], &device);
 
         device.seed(153);
-        let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+        let actions = agent
+            .act_for_training(&actor, &observations, &mut ())
+            .unwrap();
         device.seed(153);
         let expected = agent.inner.random_actions(observations.dims()[0]).unwrap();
 
@@ -596,34 +616,38 @@ mod tests {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         for dtype in [DType::F32, DType::F64] {
             let device = Device::flex().autodiff();
-            let actor = MLP::builder()
-                .input_size(4)
-                .output_size(1)
-                .hidden_layer_sizes(vec![4])
-                .hidden_initializer(burn::nn::Initializer::Constant { value: 0.1 })
-                .output_initializer(burn::nn::Initializer::Constant { value: 0.1 })
-                .output_activation(Tanh)
-                .options((&device, dtype))
-                .build()
-                .unwrap();
-            let critic = || {
-                ActionValueCritic::builder()
-                    .online_network(ScalarStateActionCritic::new(
-                        MLP::builder()
-                            .input_size(5)
-                            .output_size(1)
-                            .hidden_layer_sizes(vec![4])
-                            .hidden_initializer(burn::nn::Initializer::Constant { value: 0.1 })
-                            .output_initializer(burn::nn::Initializer::Constant { value: 0.1 })
-                            .options((&device, dtype))
-                            .build()
-                            .unwrap(),
-                    ))
-                    .optimizer(SgdConfig::new().init())
-                    .learning_rate(0.01)
+            let mut actor = OnlineTarget::new(
+                MLP::builder()
+                    .input_size(4)
+                    .output_size(1)
+                    .hidden_layer_sizes(vec![4])
+                    .hidden_initializer(burn::nn::Initializer::Constant { value: 0.1 })
+                    .output_initializer(burn::nn::Initializer::Constant { value: 0.1 })
+                    .output_activation(Tanh)
+                    .options((&device, dtype))
                     .build()
-                    .unwrap()
+                    .unwrap(),
+            );
+            let make_critic = || {
+                OnlineTarget::new(ScalarStateActionCritic::new(
+                    MLP::builder()
+                        .input_size(5)
+                        .output_size(1)
+                        .hidden_layer_sizes(vec![4])
+                        .hidden_initializer(burn::nn::Initializer::Constant { value: 0.1 })
+                        .output_initializer(burn::nn::Initializer::Constant { value: 0.1 })
+                        .options((&device, dtype))
+                        .build()
+                        .unwrap(),
+                ))
             };
+            let mut critics = vec![make_critic(), make_critic(), make_critic()];
+            let mut actor_opt = SgdConfig::new().init();
+            let mut critic_opts = vec![
+                SgdConfig::new().init(),
+                SgdConfig::new().init(),
+                SgdConfig::new().init(),
+            ];
             let env = VectorizedGymWrapper::new(vec![
                 DTypeEnv {
                     inner: FixedContinuousEnv::new(device.clone()),
@@ -645,10 +669,8 @@ mod tests {
             );
             let mut logger = Logger::default();
             let mut agent = TD3Agent::builder()
-                .online_actor(actor)
-                .critics(vec![critic(), critic(), critic()])
-                .actor_optimizer(SgdConfig::new().init())
                 .actor_learning_rate(0.01)
+                .critic_learning_rates(vec![0.01, 0.01, 0.01])
                 .action_space(BoxSpace::new_with_universal_bounds(
                     [1, 1],
                     -1.0,
@@ -669,43 +691,67 @@ mod tests {
                 .build()
                 .unwrap();
             let observations = Tensor::ones([2, 4], (&device, dtype));
-            let actions = agent.act_deterministic(&observations).unwrap();
+            let actions = agent
+                .act_deterministic(actor.online(), &observations)
+                .unwrap();
             assert_eq!(actions.dims(), [2, 1]);
             assert_eq!(actions.dtype(), dtype);
             assert!(!actions.is_require_grad());
             assert!(matches!(
-                agent.act_deterministic(&Tensor::zeros([2, 3], (&device, dtype))),
+                agent.act_deterministic(actor.online(), &Tensor::zeros([2, 3], (&device, dtype))),
                 Err(DeterministicActorCriticError::Shape { .. })
             ));
             if dtype == DType::F64 {
                 assert!(matches!(
-                    agent.act_deterministic(&Tensor::zeros([2, 4], (&device, DType::F32))),
+                    agent.act_deterministic(
+                        actor.online(),
+                        &Tensor::zeros([2, 4], (&device, DType::F32))
+                    ),
                     Err(DeterministicActorCriticError::ActorError(
                         crate::models::ModelError::InputDType { .. }
                     ))
                 ));
             }
-            let target_before = agent
-                .inner
-                .target_actor
+            let target_before = actor
+                .target()
                 .forward(observations.clone())
                 .unwrap()
                 .into_data();
-            agent.learn(&mut env, 2).unwrap();
+            agent
+                .learn(
+                    TD3Models::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critics(&mut critics)
+                        .critic_optimizers(&mut critic_opts)
+                        .build(),
+                    &mut env,
+                    2,
+                )
+                .unwrap();
             assert_eq!(
-                agent
-                    .inner
-                    .target_actor
+                actor
+                    .target()
                     .forward(observations.clone())
                     .unwrap()
                     .into_data(),
                 target_before
             );
-            agent.learn(&mut env, 2).unwrap();
+            agent
+                .learn(
+                    TD3Models::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critics(&mut critics)
+                        .critic_optimizers(&mut critic_opts)
+                        .build(),
+                    &mut env,
+                    2,
+                )
+                .unwrap();
             assert_ne!(
-                agent
-                    .inner
-                    .target_actor
+                actor
+                    .target()
                     .forward(observations.clone())
                     .unwrap()
                     .into_data(),
@@ -714,12 +760,23 @@ mod tests {
             assert_eq!(agent.inner.optimization_steps, 4);
 
             let observations = env.reset().unwrap();
-            let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+            let actions = agent
+                .act_for_training(actor.online(), &observations, &mut ())
+                .unwrap();
             let step = env.step(actions.clone()).unwrap();
             agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(
+                    TD3Models::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critics(&mut critics)
+                        .critic_optimizers(&mut critic_opts)
+                        .build(),
+                    &observations,
+                    actions,
+                    step,
+                )
                 .unwrap();
-            drop(agent);
             assert_eq!(logger.updates, 6);
             assert_eq!(logger.collections, 3);
             assert_eq!(&logger.actor_updates[..4], [false, false, true, false]);

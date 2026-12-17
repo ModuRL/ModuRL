@@ -75,28 +75,32 @@ ModuRL keeps training decisions at the call site. Typed builders require each al
 After creating the models and optimizers, a separate-network PPO agent is assembled like this:
 
 ```rust
-let policy =
+let mut actor =
     ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
 
-let networks = SeparatePPONetwork::builder()
-        .actor_network(policy)
-        .critic_network(critic)
-        .actor_optimizer(actor_optimizer)
-        .critic_optimizer(critic_optimizer)
-        .actor_learning_rate(3e-4)
-        .critic_learning_rate(3e-4)
-        .build()?;
+let network_config = SeparatePPOConfig::builder()
+    .actor_learning_rate(3e-4)
+    .critic_learning_rate(3e-4)
+    .build()?;
 
 let mut agent = PPOAgent::builder()
     .action_space(action_space)
     .observation_space(observation_space)
-    .network_info(networks)
+    .network_config(network_config)
     .batch_size(2_048)
     .mini_batch_size(64)
     .clip_range(ConstantSchedule::new(0.2))
     .training_horizon(100_000)
     .logger(&mut logger)
     .build()?;
+
+let models = SeparatePPOModels::builder()
+    .actor(&mut actor)
+    .actor_optimizer(&mut actor_optimizer)
+    .critic(&mut critic)
+    .critic_optimizer(&mut critic_optimizer)
+    .build();
+agent.learn(models, &mut env, 100_000)?;
 ```
 
 The public boundaries make each part replaceable:
@@ -104,7 +108,7 @@ The public boundaries make each part replaceable:
 | Decision | Available choices |
 | --- | --- |
 | Environment execution | Implement `Gym` for one environment or `MultiGym` for a batch. Collect `Gym` implementations with `VectorizedGymWrapper::new(envs)` (or `::from(env)` for one environment), or enable `multithreading` and use `MultithreadedVectorizedGymWrapper`. |
-| Network topology | Use `SeparatePPONetwork` for independent actor and critic modules, or `SharedPPONetwork` for one trunk with policy and value heads. |
+| Network topology | Use `SeparatePPOConfig` / `SeparatePPOModels` for independent actor and critic modules, or `SharedPPOConfig` / `SharedPPOModels` for one trunk with policy and value heads. |
 | Policy representation | Wrap a model in `ProbabilisticPolicyModel`. Choose a categorical, Gaussian, transformed, or application-defined `Distribution`. |
 | Training state and devices | On-policy agents use rollout storage. Replay agents optimize on the model device and store replay there or on an optional `.replay_device(..)`; observations retain their native dtype. |
 | Schedules and logging | Use constant, linear, exponential, or application-defined `ParameterSchedule` values. Pass a logger implementation to the agent builder, or omit logging. |

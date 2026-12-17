@@ -44,6 +44,10 @@ fn get_average_steps<
     A: for<'c> Agent<ActionSpace = Discrete, ObservationSpace = BoxSpace<2>, ActContext<'c> = ()>,
 >(
     agent: &mut A,
+    mut act_models: impl FnMut(
+        &mut A,
+        &burn::tensor::Tensor<2>,
+    ) -> Result<burn::tensor::Tensor<2, burn::tensor::Int>, A::Error>,
     device: &Device,
 ) -> f32
 where
@@ -55,9 +59,7 @@ where
     let mut total_steps = 0;
     let mut episodes = 0;
     while episodes < 100 {
-        let step = env
-            .step(agent.act(&observations, &mut ()).unwrap())
-            .unwrap();
+        let step = env.step(act_models(agent, &observations).unwrap()).unwrap();
         episodes += usize::from(step.terminated[0] || step.truncated[0]);
         total_steps += 1;
         observations = step.observations;
@@ -73,20 +75,20 @@ fn ppo_cartpole() {
     device.seed(42);
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().build().unwrap());
     let mut env = DeviceMultiGymWrapper::new(env, Device::flex(), device.clone());
-    let networks = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            model(4, 2, vec![64, 64], 0.01, &device),
-            CategoricalDistribution,
-        ))
-        .critic_network(model(4, 1, vec![64, 64], 1.0, &device))
-        .actor_optimizer(AdamWConfig::new().init())
-        .critic_optimizer(AdamWConfig::new().init())
+    let mut actor = ProbabilisticPolicyModel::new(
+        model(4, 2, vec![64, 64], 0.01, &device),
+        CategoricalDistribution,
+    );
+    let mut critic = model(4, 1, vec![64, 64], 1.0, &device);
+    let mut actor_optimizer = AdamWConfig::new().init();
+    let mut critic_optimizer = AdamWConfig::new().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(3e-4)
         .critic_learning_rate(3e-4)
         .build()
         .unwrap();
     let mut agent = PPOAgent::builder()
-        .network_info(networks)
+        .network_config(network_config)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(2048)
@@ -103,22 +105,36 @@ fn ppo_cartpole() {
         .build()
         .unwrap();
     for _ in 0..6 {
-        agent.learn(&mut env, 20_000).unwrap();
-        if get_average_steps(&mut agent, &device) >= 195.0 {
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .build();
+        agent.learn(models, &mut env, 20_000).unwrap();
+        if get_average_steps(
+            &mut agent,
+            |agent, obs| agent.act(&actor, obs, &mut ()),
+            &device,
+        ) >= 195.0
+        {
             return;
         }
     }
     panic!("PPO failed to solve CartPole-v1 within 120000 timesteps");
 }
 
-fn shared_network(
-    device: &Device,
-) -> SharedPPONetwork<
+type SharedCartPoleActor = ProbabilisticPolicyModel<(
     MLP,
-    impl burn::module::Module
-    + ProbabilisticPolicy<2, Observation = burn::tensor::Tensor<2>, Error: std::fmt::Debug>,
-    MLP,
-> {
+    CategoricalDistribution,
+    (
+        burn::tensor::Tensor<2>,
+        burn::tensor::Tensor<2>,
+        burn::tensor::Tensor<2>,
+    ),
+)>;
+
+fn shared_models(device: &Device) -> (MLP, SharedCartPoleActor, MLP, burn::optim::ModuleOptimizer) {
     let trunk = MLP::builder()
         .input_size(4)
         .output_size(64)
@@ -134,17 +150,11 @@ fn shared_network(
         .options(device)
         .build()
         .unwrap();
-    SharedPPONetwork::builder()
-        .shared_network(trunk)
-        .actor_head(ProbabilisticPolicyModel::new(
-            model(64, 2, vec![], 0.01, device),
-            CategoricalDistribution,
-        ))
-        .critic_head(model(64, 1, vec![], 1.0, device))
-        .optimizer(AdamWConfig::new().init())
-        .learning_rate(3e-4)
-        .build()
-        .unwrap()
+    let actor =
+        ProbabilisticPolicyModel::new(model(64, 2, vec![], 0.01, device), CategoricalDistribution);
+    let critic = model(64, 1, vec![], 1.0, device);
+    let optimizer = AdamWConfig::new().init();
+    (trunk, actor, critic, optimizer)
 }
 
 #[test]
@@ -168,8 +178,14 @@ fn ppo_cartpole_shared() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.5);
+    let (mut trunk, mut actor, mut critic, mut optimizer) = shared_models(&device);
     let mut agent = PPOAgent::builder()
-        .network_info(shared_network(&device))
+        .network_config(
+            SharedPPOConfig::builder()
+                .learning_rate(3e-4)
+                .build()
+                .unwrap(),
+        )
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(2048)
@@ -187,8 +203,28 @@ fn ppo_cartpole_shared() {
         .build()
         .unwrap();
     for _ in 0..6 {
-        agent.learn(&mut env, 20_000).unwrap();
-        if get_average_steps(&mut agent, &device) >= 195.0 {
+        let models = SharedPPOModels::builder()
+            .shared(&mut trunk)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
+        agent.learn(models, &mut env, 20_000).unwrap();
+        if get_average_steps(
+            &mut agent,
+            |agent, obs| {
+                agent.act(
+                    SharedPPOActModels::builder()
+                        .shared(&trunk)
+                        .actor(&actor)
+                        .build(),
+                    obs,
+                    &mut (),
+                )
+            },
+            &device,
+        ) >= 195.0
+        {
             return;
         }
     }
@@ -210,8 +246,14 @@ fn ppo_cartpole_shared_multithreaded() {
         MultithreadedVectorizedGymWrapper::new(constructors, space, Discrete::new(2).unwrap())
             .unwrap();
     let mut env = DeviceMultiGymWrapper::new(env, Device::flex(), device.clone());
+    let (mut trunk, mut actor, mut critic, mut optimizer) = shared_models(&device);
     let mut agent = PPOAgent::builder()
-        .network_info(shared_network(&device))
+        .network_config(
+            SharedPPOConfig::builder()
+                .learning_rate(3e-4)
+                .build()
+                .unwrap(),
+        )
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(2048)
@@ -228,8 +270,28 @@ fn ppo_cartpole_shared_multithreaded() {
         .build()
         .unwrap();
     for _ in 0..6 {
-        agent.learn(&mut env, 20_000).unwrap();
-        if get_average_steps(&mut agent, &device) >= 195.0 {
+        let models = SharedPPOModels::builder()
+            .shared(&mut trunk)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
+        agent.learn(models, &mut env, 20_000).unwrap();
+        if get_average_steps(
+            &mut agent,
+            |agent, obs| {
+                agent.act(
+                    SharedPPOActModels::builder()
+                        .shared(&trunk)
+                        .actor(&actor)
+                        .build(),
+                    obs,
+                    &mut (),
+                )
+            },
+            &device,
+        ) >= 195.0
+        {
             return;
         }
     }
@@ -250,18 +312,19 @@ fn dqn_cartpole() {
     device.seed(42);
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().seed(42).build().unwrap());
     let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
-    let online_q_network = MLP::builder()
-        .input_size(4)
-        .output_size(2)
-        .options(&device)
-        .hidden_layer_sizes(vec![64, 64])
-        .build()
-        .unwrap();
+    let mut q_network = OnlineTarget::new(
+        MLP::builder()
+            .input_size(4)
+            .output_size(2)
+            .options(&device)
+            .hidden_layer_sizes(vec![64, 64])
+            .build()
+            .unwrap(),
+    );
+    let mut optimizer = burn::optim::AdamWConfig::new().init();
     let mut agent = DQNAgent::builder()
         .action_space(env.action_space())
         .observation_space(env.observation_space())
-        .online_q_network(online_q_network)
-        .optimizer(burn::optim::AdamWConfig::new().init())
         .learning_rate(2.5e-4)
         .replay_capacity(10_000)
         .batch_size(128)
@@ -276,12 +339,18 @@ fn dqn_cartpole() {
         .build()
         .unwrap();
     const TRAINING_TIMESTEPS: usize = 500_000;
-    agent.learn(&mut env, TRAINING_TIMESTEPS).unwrap();
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent.learn(models, &mut env, TRAINING_TIMESTEPS).unwrap();
     let mut observations = env.reset().unwrap();
     let mut episode_count = 0;
     let mut total_steps = 0;
     while episode_count < 100 {
-        let actions = agent.act(&observations, &mut ()).unwrap();
+        let actions = agent
+            .act(q_network.online(), &observations, &mut ())
+            .unwrap();
         let step = env.step(actions).unwrap();
         total_steps += 1;
         episode_count += usize::from(step.terminated[0] || step.truncated[0]);
@@ -308,18 +377,19 @@ fn ddqn_cartpole() {
     device.seed(42);
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().seed(42).build().unwrap());
     let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
-    let online_q_network = MLP::builder()
-        .input_size(4)
-        .output_size(2)
-        .options(&device)
-        .hidden_layer_sizes(vec![64, 64])
-        .build()
-        .unwrap();
+    let mut q_network = OnlineTarget::new(
+        MLP::builder()
+            .input_size(4)
+            .output_size(2)
+            .options(&device)
+            .hidden_layer_sizes(vec![64, 64])
+            .build()
+            .unwrap(),
+    );
+    let mut optimizer = burn::optim::AdamWConfig::new().init();
     let mut agent = DDQNAgent::builder()
         .action_space(env.action_space())
         .observation_space(env.observation_space())
-        .online_q_network(online_q_network)
-        .optimizer(burn::optim::AdamWConfig::new().init())
         .learning_rate(2.5e-4)
         .replay_capacity(10_000)
         .batch_size(128)
@@ -334,12 +404,18 @@ fn ddqn_cartpole() {
         .build()
         .unwrap();
     const TRAINING_TIMESTEPS: usize = 500_000;
-    agent.learn(&mut env, TRAINING_TIMESTEPS).unwrap();
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent.learn(models, &mut env, TRAINING_TIMESTEPS).unwrap();
     let mut observations = env.reset().unwrap();
     let mut episode_count = 0;
     let mut total_steps = 0;
     while episode_count < 100 {
-        let actions = agent.act(&observations, &mut ()).unwrap();
+        let actions = agent
+            .act(q_network.online(), &observations, &mut ())
+            .unwrap();
         let step = env.step(actions).unwrap();
         total_steps += 1;
         episode_count += usize::from(step.terminated[0] || step.truncated[0]);

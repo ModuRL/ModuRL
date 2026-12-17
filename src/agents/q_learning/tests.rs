@@ -226,8 +226,6 @@ fn float_agent(
     QLearningAgent::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(BoxSpace::new_unbounded([1, 1], device))
-        .online_q_network(network(&device.clone().autodiff(), DType::F32))
-        .optimizer(SgdConfig::new().init())
         .learning_rate(Arc::new(0.01))
         .epsilon_schedule(LinearSchedule::new(1.0, 0.0))
         .replay_capacity(8)
@@ -539,11 +537,11 @@ where
 fn native_high_rank_boolean_model_trains_with_matching_replay() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
+    let mut q_net = crate::agents::online_target::OnlineTarget::new(network(&device, DType::F64));
+    let mut optimizer = SgdConfig::new().init();
     let mut agent = QLearningAgent::<_, _, Infallible, TestTarget>::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
-        .online_q_network(network(&device, DType::F64))
-        .optimizer(SgdConfig::new().init())
         .learning_rate(Arc::new(0.01))
         .epsilon_schedule(LinearSchedule::new(0.0, 0.0))
         .replay_capacity(8)
@@ -552,11 +550,11 @@ fn native_high_rank_boolean_model_trains_with_matching_replay() {
         .build()
         .unwrap();
     let observations = Tensor::<3, Bool>::from_data([[[true]], [[false]]], &device);
-    let actions = agent.act(&observations).unwrap();
+    let actions = agent.act(q_net.online(), &observations).unwrap();
     assert_eq!(actions.dims(), [2, 1]);
     assert_eq!(actions.into_data().try_to_vec::<u32>().unwrap(), [1, 1]);
     agent
-        .experience_replay
+        .ensure_replay(&device)
         .add(QLearningInsert {
             observations: observations.clone(),
             next_observations: observations,
@@ -566,9 +564,9 @@ fn native_high_rank_boolean_model_trains_with_matching_replay() {
             next_truncated: Tensor::from_data([[false], [false]], &device),
         })
         .unwrap();
-    let before = agent.online_q_network.values.val().into_data();
+    let before = q_net.online().values.val().into_data();
     let batch = agent
-        .experience_replay
+        .ensure_replay(&device)
         .storage_mut()
         .gather(&[0, 1])
         .unwrap();
@@ -582,10 +580,16 @@ fn native_high_rank_boolean_model_trains_with_matching_replay() {
             .unwrap(),
         [true, false]
     );
-    agent.optimize(2, &mut Logger::default()).unwrap();
-    assert_ne!(agent.online_q_network.values.val().into_data(), before);
-    assert_eq!(agent.target_q_network.values.val().into_data(), before);
-    assert!(!agent.target_q_network.values.val().is_require_grad());
+    let mut models = QModels::builder()
+        .network(&mut q_net)
+        .optimizer(&mut optimizer)
+        .build();
+    agent
+        .optimize(&mut models, &device, 2, &mut Logger::default())
+        .unwrap();
+    assert_ne!(q_net.online().values.val().into_data(), before);
+    assert_eq!(q_net.target().values.val().into_data(), before);
+    assert!(!q_net.target().values.val().is_require_grad());
 }
 
 #[test]
@@ -660,47 +664,55 @@ fn replay_preserves_reward_precision_and_rejects_reward_dtype_changes() {
 }
 
 #[test]
-fn optimize_rejects_online_and_target_q_dtype_mismatches() {
+fn optimize_rejects_q_reward_dtype_mismatch() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex();
-    for mismatch_target in [true, false] {
-        let mut agent = float_agent(&device);
-        let autodiff_device = device.clone().autodiff();
-        if mismatch_target {
-            agent.target_q_network = network(&autodiff_device, DType::F64).valid();
-        } else {
-            agent.online_q_network = network(&autodiff_device, DType::F64).train();
-        }
-        let mut transitions = replay_insert(&[1.0, 2.0], &device);
-        transitions.rewards = transitions.rewards.cast(DType::F32);
-        agent.experience_replay.add(transitions).unwrap();
+    let autodiff_device = device.clone().autodiff();
+    let mut q_net =
+        crate::agents::online_target::OnlineTarget::new(network(&autodiff_device, DType::F64));
+    let mut optimizer = SgdConfig::new().init();
+    let mut agent = float_agent(&device);
+    let mut transitions = replay_insert(&[1.0, 2.0], &device);
+    transitions.rewards = transitions.rewards.cast(DType::F32);
+    agent.ensure_replay(&device).add(transitions).unwrap();
 
-        assert!(matches!(
-            agent.optimize(2, &mut Logger::default()),
-            Err(QAgentError::QRewardDTypeMismatch {
-                q_values: DType::F64,
-                reward: DType::F32,
-            })
-        ));
-        assert_eq!(agent.optimization_steps, 0);
-    }
+    let mut models = QModels::builder()
+        .network(&mut q_net)
+        .optimizer(&mut optimizer)
+        .build();
+    assert!(matches!(
+        agent.optimize(&mut models, &autodiff_device, 2, &mut Logger::default()),
+        Err(QAgentError::QRewardDTypeMismatch {
+            q_values: DType::F64,
+            reward: DType::F32,
+        })
+    ));
+    assert_eq!(agent.optimization_steps, 0);
 }
 
 #[test]
 fn caller_collected_steps_reject_length_mismatches_and_advance_epsilon() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex();
+    let autodiff_device = device.clone().autodiff();
+    let mut q_net =
+        crate::agents::online_target::OnlineTarget::new(network(&autodiff_device, DType::F32));
+    let mut optimizer = SgdConfig::new().init();
     let mut agent = float_agent(&device);
     let mut env = counting_envs(2, &device, Arc::new(GymCallCounts::default()));
     let epsilon_before = agent.current_epsilon;
 
     let observations = env.reset().unwrap();
-    let actions = agent.act(&observations).unwrap();
+    let actions = agent.act(q_net.online(), &observations).unwrap();
     let mut bad_step = env.step(actions.clone()).unwrap();
     bad_step.terminated.pop();
     assert!(
         agent
             .learn_from_timesteps(
+                QModels::builder()
+                    .network(&mut q_net)
+                    .optimizer(&mut optimizer)
+                    .build(),
                 &observations,
                 actions.clone(),
                 bad_step,
@@ -710,10 +722,19 @@ fn caller_collected_steps_reject_length_mismatches_and_advance_epsilon() {
     );
 
     let observations = env.reset().unwrap();
-    let actions = agent.act(&observations).unwrap();
+    let actions = agent.act(q_net.online(), &observations).unwrap();
     let step = env.step(actions.clone()).unwrap();
     agent
-        .learn_from_timesteps(&observations, actions, step, &mut Logger::default())
+        .learn_from_timesteps(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &observations,
+            actions,
+            step,
+            &mut Logger::default(),
+        )
         .unwrap();
     assert!(agent.current_epsilon < epsilon_before);
 }
@@ -722,6 +743,10 @@ fn caller_collected_steps_reject_length_mismatches_and_advance_epsilon() {
 fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metrics() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex();
+    let autodiff_device = device.clone().autodiff();
+    let mut q_net =
+        crate::agents::online_target::OnlineTarget::new(network(&autodiff_device, DType::F32));
+    let mut optimizer = SgdConfig::new().init();
     let mut env = VectorizedGymWrapper::new(vec![
         EpisodeEnv {
             device: device.clone(),
@@ -745,10 +770,20 @@ fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metric
             0.03
         }
     });
-    assert!(!agent.target_q_network.values.val().is_require_grad());
-    let initial_target = agent.target_q_network.values.val().into_data();
+    assert!(!q_net.target().values.val().is_require_grad());
+    let initial_target = q_net.target().values.val().into_data();
     let mut logger = Logger::default();
-    agent.learn(&mut env, 4, &mut logger).unwrap();
+    agent
+        .learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut env,
+            4,
+            &mut logger,
+        )
+        .unwrap();
     assert_eq!(agent.schedule_progress.elapsed_steps(), 4);
     assert_eq!(agent.current_epsilon, 0.6);
     assert_eq!(logger.updates, [4]);
@@ -766,16 +801,15 @@ fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metric
     assert!(logger.episodes[0].terminated);
     assert!(logger.episodes[1].truncated);
     assert!(!logger.episodes[1].terminated);
-    assert_ne!(
-        agent.online_q_network.values.val().into_data(),
-        initial_target
-    );
+    assert_ne!(q_net.online().values.val().into_data(), initial_target);
     assert_eq!(
-        agent.online_q_network.values.val().into_data(),
-        agent.target_q_network.values.val().into_data()
+        q_net.online().values.val().into_data(),
+        q_net.target().values.val().into_data()
     );
     let batch = agent
         .experience_replay
+        .as_mut()
+        .unwrap()
         .storage_mut()
         .gather(&[2, 3])
         .unwrap();
@@ -796,27 +830,45 @@ fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metric
             .unwrap(),
         [true, false]
     );
-    agent.learn(&mut env, 2, &mut logger).unwrap();
+    agent
+        .learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut env,
+            2,
+            &mut logger,
+        )
+        .unwrap();
     assert_eq!(agent.schedule_progress.elapsed_steps(), 6);
     assert_eq!(logger.updates, [4, 6]);
     assert_eq!(logger.learning_rates, [0.02, 0.03]);
     assert_ne!(
-        agent.online_q_network.values.val().into_data(),
-        agent.target_q_network.values.val().into_data()
+        q_net.online().values.val().into_data(),
+        q_net.target().values.val().into_data()
     );
     assert_eq!(agent.get_action_space().get_possible_values(), 2);
     assert_eq!(
         agent.get_observation_space().shape().as_leaf().unwrap(),
         [1]
     );
-    let len = agent.experience_replay.len();
+    let len = agent.experience_replay.as_ref().unwrap().len();
     let mut incompatible = VectorizedGymWrapper::from(EpisodeEnv {
         device,
         steps: 0,
         truncate: false,
     });
     assert!(matches!(
-        agent.learn(&mut incompatible, 1, &mut logger),
+        agent.learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut incompatible,
+            1,
+            &mut logger,
+        ),
         Err(QAgentError::ReplayStorageError(
             QLearningReplayError::Storage(ReplayStorageError::EnvironmentCountMismatch {
                 expected: 2,
@@ -824,19 +876,31 @@ fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metric
             })
         ))
     ));
-    assert_eq!(agent.experience_replay.len(), len);
+    assert_eq!(agent.experience_replay.as_ref().unwrap().len(), len);
 }
 
 #[test]
 fn learn_rejects_invalid_replay_alignment_before_reset_or_step() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex();
+    let autodiff_device = device.clone().autodiff();
+    let mut q_net =
+        crate::agents::online_target::OnlineTarget::new(network(&autodiff_device, DType::F32));
+    let mut optimizer = SgdConfig::new().init();
     let calls = Arc::new(GymCallCounts::default());
     let mut env = counting_envs(3, &device, calls.clone());
     let mut agent = float_agent(&device);
 
     assert!(matches!(
-        agent.learn(&mut env, 1, &mut Logger::default()),
+        agent.learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut env,
+            1,
+            &mut Logger::default(),
+        ),
         Err(QAgentError::ReplayStorageError(
             QLearningReplayError::Storage(ReplayStorageError::InvalidReplayAlignment {
                 capacity: 8,
@@ -852,20 +916,52 @@ fn learn_rejects_invalid_replay_alignment_before_reset_or_step() {
 fn learn_reuses_matching_count_and_rejects_a_new_count_before_reset() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex();
+    let autodiff_device = device.clone().autodiff();
+    let mut q_net =
+        crate::agents::online_target::OnlineTarget::new(network(&autodiff_device, DType::F32));
+    let mut optimizer = SgdConfig::new().init();
     let calls = Arc::new(GymCallCounts::default());
     let mut env = counting_envs(2, &device, calls.clone());
     let mut agent = float_agent(&device);
     let mut logger = Logger::default();
 
-    agent.learn(&mut env, 1, &mut logger).unwrap();
-    agent.learn(&mut env, 1, &mut logger).unwrap();
+    agent
+        .learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut env,
+            1,
+            &mut logger,
+        )
+        .unwrap();
+    agent
+        .learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut env,
+            1,
+            &mut logger,
+        )
+        .unwrap();
     assert_eq!(calls.resets.load(Ordering::Relaxed), 4);
     assert_eq!(calls.steps.load(Ordering::Relaxed), 4);
 
     let changed_calls = Arc::new(GymCallCounts::default());
     let mut changed_env = counting_envs(4, &device, changed_calls.clone());
     assert!(matches!(
-        agent.learn(&mut changed_env, 1, &mut logger),
+        agent.learn(
+            QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut changed_env,
+            1,
+            &mut logger,
+        ),
         Err(QAgentError::ReplayStorageError(
             QLearningReplayError::Storage(ReplayStorageError::EnvironmentCountMismatch {
                 expected: 2,
@@ -882,11 +978,9 @@ fn builder_rejects_invalid_learning_rates() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
     let build = |rate| {
-        QLearningAgent::<_, _, Infallible, TestTarget>::builder()
+        QLearningAgent::<TestNetwork, _, Infallible, TestTarget>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(BoxSpace::new_unbounded([1, 1], &device))
-            .online_q_network(network(&device, DType::F32))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(Arc::new(rate))
             .training_horizon(10)
             .build()
@@ -912,11 +1006,9 @@ fn public_builders_return_configuration_errors() {
                 ),
             ] {
                 let result: Result<_, QLearningConfigurationError> =
-                    $agent::<_, _, Infallible>::builder()
+                    $agent::<TestNetwork, _, Infallible>::builder()
                         .action_space(Discrete::new(2).unwrap())
                         .observation_space(BoxSpace::new_unbounded([1, 1], &device))
-                        .online_q_network(network(&device, DType::F32))
-                        .optimizer(SgdConfig::new().init())
                         .learning_rate(rate)
                         .batch_size(batch_size)
                         .build();
@@ -936,12 +1028,10 @@ fn checkpoint_round_trip_preserves_trained_q_predictions() {
     let device = Device::flex().autodiff();
     macro_rules! check_checkpoint {
         ($agent:ident) => {{
-            let build = |model| {
-                $agent::<_, _, VectorizedGymError<Infallible>>::builder()
+            let build = || {
+                $agent::<TestNetwork, _, VectorizedGymError<Infallible>>::builder()
                     .action_space(Discrete::new(2).unwrap())
                     .observation_space(BoxSpace::new_unbounded([1, 1], &device))
-                    .online_q_network(model)
-                    .optimizer(SgdConfig::new().init())
                     .learning_rate(0.01)
                     .epsilon_schedule(0.0)
                     .batch_size(2)
@@ -950,36 +1040,58 @@ fn checkpoint_round_trip_preserves_trained_q_predictions() {
                     .build()
                     .unwrap()
             };
-            let mut agent = build(network(&device, DType::F32));
+            let mut q_net =
+                crate::agents::online_target::OnlineTarget::new(network(&device, DType::F32));
+            let mut optimizer = SgdConfig::new().init();
+            let mut agent = build();
             let input = Tensor::<2>::zeros([2, 1], &device);
-            let initial = agent.network().forward(input.clone()).unwrap().into_data();
+            let initial = q_net.online().forward(input.clone()).unwrap().into_data();
             let mut env = VectorizedGymWrapper::new(vec![EpisodeEnv {
                 device: device.clone().without_autodiff(),
                 steps: 0,
                 truncate: false,
             }])
             .unwrap();
-            agent.learn(&mut env, 4).unwrap();
-            let expected = agent.network().forward(input.clone()).unwrap().into_data();
+            agent
+                .learn(
+                    QModels::builder()
+                        .network(&mut q_net)
+                        .optimizer(&mut optimizer)
+                        .build(),
+                    &mut env,
+                    4,
+                )
+                .unwrap();
+            let expected = q_net.online().forward(input.clone()).unwrap().into_data();
             assert_ne!(initial, expected);
-            let expected_actions = agent.act_for_training(&input, &mut ()).unwrap().into_data();
+            let expected_actions = agent
+                .act_for_training(q_net.online(), &input, &mut ())
+                .unwrap()
+                .into_data();
             let path = std::env::temp_dir().join(format!(
                 "modurl-{}-{}.bpk",
                 stringify!($agent),
                 std::process::id()
             ));
-            agent.network().clone().save_file(&path).unwrap();
-            let model = network::<Float>(&device, DType::F32)
-                .try_load_file(&path)
-                .unwrap();
-            let mut loaded = build(model);
+            q_net.save_file(&path).unwrap();
+            let loaded_q = crate::agents::online_target::OnlineTarget::new(network::<Float>(
+                &device,
+                DType::F32,
+            ))
+            .try_load_file(&path)
+            .unwrap();
+            let mut loaded = build();
             assert_eq!(
-                loaded.network().forward(input.clone()).unwrap().into_data(),
+                loaded_q
+                    .online()
+                    .forward(input.clone())
+                    .unwrap()
+                    .into_data(),
                 expected
             );
             assert_eq!(
                 loaded
-                    .act_for_training(&input, &mut ())
+                    .act_for_training(loaded_q.online(), &input, &mut ())
                     .unwrap()
                     .into_data(),
                 expected_actions
@@ -1249,13 +1361,13 @@ fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
 
     // DQN end-to-end training on mixed-dtype tuple observations with replay + truncation.
     let mut env = make_env();
+    let mut dqn_net = crate::agents::online_target::OnlineTarget::new(TupleQNetwork {
+        head: LinearConfig::new(6, 2).init(&device),
+    });
+    let mut dqn_opt = SgdConfig::new().init();
     let mut dqn = DQNAgent::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(env.observation_space())
-        .online_q_network(TupleQNetwork {
-            head: LinearConfig::new(6, 2).init(&device),
-        })
-        .optimizer(SgdConfig::new().init())
         .learning_rate(0.05)
         .epsilon_schedule(ConstantSchedule::new(0.25))
         .replay_capacity(8)
@@ -1266,20 +1378,28 @@ fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
         .training_horizon(10)
         .build()
         .unwrap();
-    let before_dqn = dqn.network().head.weight.val().into_data();
-    dqn.learn(&mut env, 10).unwrap();
-    let after_dqn = dqn.network().head.weight.val().into_data();
+    let before_dqn = dqn_net.online().head.weight.val().into_data();
+    dqn.learn(
+        QModels::builder()
+            .network(&mut dqn_net)
+            .optimizer(&mut dqn_opt)
+            .build(),
+        &mut env,
+        10,
+    )
+    .unwrap();
+    let after_dqn = dqn_net.online().head.weight.val().into_data();
     assert_ne!(before_dqn, after_dqn);
 
     // DDQN end-to-end training on mixed-dtype tuple observations with replay + truncation.
     let mut env = make_env();
+    let mut ddqn_net = crate::agents::online_target::OnlineTarget::new(TupleQNetwork {
+        head: LinearConfig::new(6, 2).init(&device),
+    });
+    let mut ddqn_opt = SgdConfig::new().init();
     let mut ddqn = DDQNAgent::builder()
         .action_space(Discrete::new(2).unwrap())
         .observation_space(env.observation_space())
-        .online_q_network(TupleQNetwork {
-            head: LinearConfig::new(6, 2).init(&device),
-        })
-        .optimizer(SgdConfig::new().init())
         .learning_rate(0.05)
         .epsilon_schedule(ConstantSchedule::new(0.25))
         .replay_capacity(8)
@@ -1290,9 +1410,17 @@ fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
         .training_horizon(10)
         .build()
         .unwrap();
-    let before_ddqn = ddqn.network().head.weight.val().into_data();
-    ddqn.learn(&mut env, 10).unwrap();
-    let after_ddqn = ddqn.network().head.weight.val().into_data();
+    let before_ddqn = ddqn_net.online().head.weight.val().into_data();
+    ddqn.learn(
+        QModels::builder()
+            .network(&mut ddqn_net)
+            .optimizer(&mut ddqn_opt)
+            .build(),
+        &mut env,
+        10,
+    )
+    .unwrap();
+    let after_ddqn = ddqn_net.online().head.weight.val().into_data();
     assert_ne!(before_ddqn, after_ddqn);
 }
 
@@ -1473,13 +1601,14 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
 
     for epsilon in [0.0, 0.5, 1.0] {
         let mut env = make_env();
+        let mut dqn_net =
+            crate::agents::online_target::OnlineTarget::new(MaskedLogits::new(InnerTupleNet {
+                head: LinearConfig::new(3, 3).init(&device),
+            }));
+        let mut dqn_opt = SgdConfig::new().init();
         let mut dqn = DQNAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .online_q_network(MaskedLogits::new(InnerTupleNet {
-                head: LinearConfig::new(3, 3).init(&device),
-            }))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.05)
             .epsilon_schedule(ConstantSchedule::new(epsilon))
             .replay_capacity(8)
@@ -1490,16 +1619,25 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
             .training_horizon(12)
             .build()
             .unwrap();
-        dqn.learn(&mut env, 12).unwrap();
+        dqn.learn(
+            QModels::builder()
+                .network(&mut dqn_net)
+                .optimizer(&mut dqn_opt)
+                .build(),
+            &mut env,
+            12,
+        )
+        .unwrap();
 
         let mut env = make_env();
+        let mut ddqn_net =
+            crate::agents::online_target::OnlineTarget::new(MaskedLogits::new(InnerTupleNet {
+                head: LinearConfig::new(3, 3).init(&device),
+            }));
+        let mut ddqn_opt = SgdConfig::new().init();
         let mut ddqn = DDQNAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .online_q_network(MaskedLogits::new(InnerTupleNet {
-                head: LinearConfig::new(3, 3).init(&device),
-            }))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.05)
             .epsilon_schedule(ConstantSchedule::new(epsilon))
             .replay_capacity(8)
@@ -1510,6 +1648,14 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
             .training_horizon(12)
             .build()
             .unwrap();
-        ddqn.learn(&mut env, 12).unwrap();
+        ddqn.learn(
+            QModels::builder()
+                .network(&mut ddqn_net)
+                .optimizer(&mut ddqn_opt)
+                .build(),
+            &mut env,
+            12,
+        )
+        .unwrap();
     }
 }

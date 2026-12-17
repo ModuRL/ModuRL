@@ -173,20 +173,18 @@ Wrap the actor network in `ProbabilisticPolicyModel` so `PPOAgent` can sample
 actions and evaluate their log probabilities:
 
 ```rust,ignore
-    let policy =
+    let mut actor =
         ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut critic = critic_network;
 
-    let network_info = SeparatePPONetwork::builder()
-            .actor_network(policy)
-            .critic_network(critic_network)
-            .actor_optimizer(actor_optimizer)
-            .critic_optimizer(critic_optimizer)
-            .actor_learning_rate(3e-4)
-            .critic_learning_rate(3e-4)
-            .build().unwrap();
+    let network_config = SeparatePPOConfig::builder()
+        .actor_learning_rate(3e-4)
+        .critic_learning_rate(3e-4)
+        .build()
+        .unwrap();
 ```
 
-`policy` is the probabilistic policy PPO trains. In this configuration, the
+`actor` is the probabilistic policy PPO trains. In this configuration, the
 policy model and value model are independent neural networks with independent
 optimizers.
 
@@ -198,14 +196,23 @@ Finally, build the `PPOAgent` and run learning:
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(network_info)
+        .network_config(network_config)
         .batch_size(1024)
         .mini_batch_size(64)
         .clip_range(ConstantSchedule::new(0.2))
         .training_horizon(10_000)
-        .build().unwrap();
+        .build()
+        .unwrap();
 
-    agent.learn(&mut env, 10_000).expect("PPO learning failed");
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent
+        .learn(models, &mut env, 10_000)
+        .expect("PPO learning failed");
     println!("Training complete.");
 }
 ```
@@ -273,16 +280,13 @@ fn main() {
         .expect("failed to build critic network");
 
     let optimizer_config = AdamWConfig::new();
-    let actor_optimizer = optimizer_config.init();
-    let critic_optimizer = optimizer_config.init();
+    let mut actor_optimizer = optimizer_config.init();
+    let mut critic_optimizer = optimizer_config.init();
 
-    let policy = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut critic = critic_network;
 
-    let network_info = SeparatePPONetwork::builder()
-        .actor_network(policy)
-        .critic_network(critic_network)
-        .actor_optimizer(actor_optimizer)
-        .critic_optimizer(critic_optimizer)
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(3e-4)
         .critic_learning_rate(3e-4)
         .build()
@@ -291,7 +295,7 @@ fn main() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(network_info)
+        .network_config(network_config)
         .batch_size(1024)
         .mini_batch_size(64)
         .clip_range(ConstantSchedule::new(0.2))
@@ -299,7 +303,15 @@ fn main() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, 10_000).expect("PPO learning failed");
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent
+        .learn(models, &mut env, 10_000)
+        .expect("PPO learning failed");
     println!("Training complete.");
 }
 ```

@@ -1,12 +1,10 @@
 //! Shared collection and training for deterministic off-policy actor-critic agents.
 
 use super::{
-    ReplayStorageConfig,
-    action_value_critic::{
-        ActionValueCritic, ActionValueCriticError, ActionValueCriticNetwork,
-        interpolate_target_model,
-    },
+    ReplayDeviceState,
+    action_value_critic::{ActionValueCriticError, ActionValueCriticNetwork},
     checked_learning_rate,
+    online_target::{OnlineTarget, OnlineTargetError},
 };
 use crate::{
     buffers::experience_replay::{
@@ -92,6 +90,8 @@ pub enum DeterministicActorCriticConfigurationError {
     },
     #[error("actor learning rate must be finite and positive")]
     InvalidActorLearningRate,
+    #[error("critic learning rate must be finite and positive")]
+    InvalidCriticLearningRate,
     #[error("compute dtype must be floating-point, got {0:?}")]
     InvalidDType(DType),
     #[error("actor and critic parameters must share one device")]
@@ -115,6 +115,16 @@ pub enum DeterministicActorCriticError<AE, GE, SE, CE = std::convert::Infallible
     CriticError(#[source] CE),
     #[error("critic operation failed: {0}")]
     CriticOperationError(#[from] ActionValueCriticError),
+    #[error("target network operation failed: {0}")]
+    OnlineTargetError(#[from] OnlineTargetError),
+    #[error(
+        "critic count mismatch: expected {expected}, got {critics} critics and {optimizers} critic optimizers"
+    )]
+    CriticCountMismatch {
+        expected: usize,
+        critics: usize,
+        optimizers: usize,
+    },
     #[error("actor-critic tensor read failed: {0}")]
     TensorError(#[from] TensorReadError),
     #[error("replay storage failed: {0}")]
@@ -402,6 +412,14 @@ struct CollectedTransitions<'a, O: ObservationBatch, const A: usize> {
 struct CriticUpdate {
     losses: Vec<Tensor<1>>,
     q_values: Vec<Tensor<2>>,
+    learning_rates: Vec<f64>,
+}
+
+pub(crate) struct DeterministicActorCriticModels<'m, M: Module, N: Module> {
+    pub(crate) actor: &'m mut OnlineTarget<M>,
+    pub(crate) actor_optimizer: &'m mut ModuleOptimizer,
+    pub(crate) critics: &'m mut [OnlineTarget<N>],
+    pub(crate) critic_optimizers: &'m mut [ModuleOptimizer],
 }
 
 struct ActorUpdate<const A: usize> {
@@ -453,7 +471,7 @@ impl<M: Module, N: Module, O: ObservationBatch, const A: usize, const C: usize>
     type ModelGroup = DeterministicActorCriticModelGroup<M, N, O, Tensor<A>, Tensor<C>>;
 }
 
-/// Stores owned models and replay through their associated types; spaces and action rank remain explicit.
+/// Stores replay, schedules, and strategy state; models and optimizers are borrowed per call.
 pub(crate) struct DeterministicActorCriticAgent<
     G: DeterministicActorCriticModelTypes,
     OS,
@@ -462,11 +480,8 @@ pub(crate) struct DeterministicActorCriticAgent<
     GE,
     const A: usize = 2,
 > {
-    online_actor: G::Actor,
-    target_actor: G::Actor,
-    actor_optimizer: ModuleOptimizer,
     actor_learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
-    critics: Vec<ActionValueCritic<G::Critic>>,
+    critic_learning_rate_schedules: Vec<Arc<dyn ParameterSchedule + Send + Sync>>,
     strategy: S,
     action_space: AS,
     observation_space: OS,
@@ -480,7 +495,7 @@ pub(crate) struct DeterministicActorCriticAgent<
     training_start: usize,
     update_frequency: usize,
     schedule_progress: ScheduleProgress,
-    replay_storage_config: ReplayStorageConfig,
+    replay_device_state: ReplayDeviceState,
     optimization_steps: usize,
     dtype: DType,
     timestep_episodes: Option<EpisodeTracker>,
@@ -501,15 +516,13 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
 
     /// Builds native observations into Float policy and environment actions of rank A.
     /// Policy outputs must match action_space.policy_shape(); environment actions match action_space.shape().
-    /// Parameters must use the optimization device. Actions, rewards, and Q values use dtype; observations retain their native structure and dtypes.
-    /// Clones a detached target actor and allocates replay from the first collected batch's observation structure and dtypes.
-    /// Returns typed errors for invalid configuration, space shapes, or parameter devices.
+    /// Models and optimizers are borrowed per `act` / `learn` call and must share one optimization device.
+    /// Actions, rewards, and Q values use dtype; observations retain their native structure and dtypes.
+    /// Returns typed errors for invalid configuration or space shapes.
     #[builder]
     pub(crate) fn new<M, N, AE: Debug, CE: Debug, SE: Debug, const C: usize>(
-        online_actor: M,
-        #[builder(into)] actor_optimizer: ModuleOptimizer,
         actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-        critics: Vec<ActionValueCritic<N>>,
+        critic_learning_rates: Vec<Arc<dyn ParameterSchedule + Send + Sync>>,
         strategy: S,
         action_space: AS,
         observation_space: OS,
@@ -545,7 +558,7 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
             .actor_learning_rate(actor_learning_rate.value(0.0))
             .dtype(dtype)
             .critic_count_requirement(strategy.critic_count_requirement())
-            .actual_critic_count(critics.len())
+            .actual_critic_count(critic_learning_rates.len())
             .replay_capacity(replay_capacity)
             .batch_size(batch_size)
             .gamma(gamma)
@@ -557,6 +570,11 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
             .update_frequency(update_frequency)
             .maybe_training_horizon(training_horizon)
             .call()?;
+        for schedule in &critic_learning_rates {
+            if checked_learning_rate(schedule.value(0.0)).is_none() {
+                return Err(DeterministicActorCriticConfigurationError::InvalidCriticLearningRate);
+            }
+        }
         validate_observation_shape(&observation_space.shape())?;
         space_storage_shape::<A>("action", action_space.shape(), replay_capacity)?;
         space_storage_shape::<A>(
@@ -564,23 +582,9 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
             Shape::Leaf(action_space.policy_shape()),
             replay_capacity,
         )?;
-        let replay_storage_config = ReplayStorageConfig::from_models(
-            online_actor.devices().into_iter().chain(
-                critics
-                    .iter()
-                    .flat_map(|critic| critic.online_network().devices()),
-            ),
-            replay_device,
-        )
-        .ok_or(DeterministicActorCriticConfigurationError::ModelDevice)?;
-        let online_actor = online_actor.train();
-        let target_actor = online_actor.clone().valid();
         Ok(Self {
-            online_actor,
-            target_actor,
-            actor_optimizer,
             actor_learning_rate_schedule: actor_learning_rate,
-            critics,
+            critic_learning_rate_schedules: critic_learning_rates,
             strategy,
             action_space,
             observation_space,
@@ -598,7 +602,7 @@ impl<G: DeterministicActorCriticModelTypes, OS, AS, S, GE, const A: usize>
                     DeterministicActorCriticConfigurationError::ZeroTrainingHorizon
                 },
             )?,
-            replay_storage_config,
+            replay_device_state: ReplayDeviceState::new(replay_device),
             optimization_steps: 0,
             dtype,
             timestep_episodes: None,
@@ -689,6 +693,47 @@ where
         Ok(())
     }
 
+    /// Resolves optimization and storage devices from borrowed models, rejecting a device change between calls.
+    fn resolve_devices(
+        &mut self,
+        devices: impl IntoIterator<Item = Device>,
+    ) -> Result<(Device, Device), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let config = self
+            .replay_device_state
+            .resolve_from_models(devices)
+            .ok_or(DeterministicActorCriticConfigurationError::ModelDevice)?;
+        Ok((config.optimization_device(), config.storage_device()))
+    }
+
+    fn optimization_device(&self) -> Result<Device, DeterministicActorCriticError<AE, GE, SE, CE>> {
+        Ok(self
+            .replay_device_state
+            .resolved()
+            .ok_or(DeterministicActorCriticConfigurationError::ModelDevice)?
+            .optimization_device())
+    }
+
+    fn validate_train_models(
+        &mut self,
+        models: &DeterministicActorCriticModels<'_, M, N>,
+    ) -> Result<(Device, Device), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let expected = self.critic_learning_rate_schedules.len();
+        if models.critics.len() != expected || models.critic_optimizers.len() != expected {
+            return Err(DeterministicActorCriticError::CriticCountMismatch {
+                expected,
+                critics: models.critics.len(),
+                optimizers: models.critic_optimizers.len(),
+            });
+        }
+        self.resolve_devices(
+            models
+                .actor
+                .devices()
+                .into_iter()
+                .chain(models.critics.iter().flat_map(Module::devices)),
+        )
+    }
+
     /// Checks rank-D Float tensors with the required shape, compute dtype, and optimization device; preserves all axes and gradients.
     fn validate_float_tensor<const D: usize>(
         &self,
@@ -710,7 +755,7 @@ where
                 actual: values.dtype(),
             });
         }
-        if values.device() != self.replay_storage_config.optimization_device() {
+        if values.device() != self.optimization_device()? {
             return Err(DeterministicActorCriticError::Device { field });
         }
         Ok(())
@@ -741,17 +786,14 @@ where
     /// Maps native observations to deterministic Float actions [batch_size, ...action_shape].
     /// Transfers observations to the optimization device without casting; preserves actor gradients through the action map.
     pub(crate) fn act_deterministic(
-        &self,
+        &mut self,
+        actor: &M,
         observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let (optimization_device, _) = self.resolve_devices(actor.devices())?;
         self.validate_observations(observations)?;
-        let latent = self
-            .online_actor
-            .forward(
-                observations
-                    .clone()
-                    .to_device(&self.replay_storage_config.optimization_device()),
-            )
+        let latent = actor
+            .forward(observations.clone().to_device(&optimization_device))
             .map_err(DeterministicActorCriticError::ActorError)?;
         self.decode_actions(latent, observations.batch_size())
     }
@@ -759,17 +801,14 @@ where
     /// Maps native observations to exploration-noised Float actions [batch_size, ...action_shape].
     /// Adds Gaussian noise to policy outputs before action-space clipping; preserves dtype, device, and actor gradients.
     pub(crate) fn act(
-        &self,
+        &mut self,
+        actor: &M,
         observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let (optimization_device, _) = self.resolve_devices(actor.devices())?;
         self.validate_observations(observations)?;
-        let latent = self
-            .online_actor
-            .forward(
-                observations
-                    .clone()
-                    .to_device(&self.replay_storage_config.optimization_device()),
-            )
+        let latent = actor
+            .forward(observations.clone().to_device(&optimization_device))
             .map_err(DeterministicActorCriticError::ActorError)?;
         self.decode_actions(
             add_gaussian_noise(&latent, self.exploration_noise, None),
@@ -780,13 +819,15 @@ where
     /// Selects collection actions `[batch_size, ...action_shape]`: uniform random before `training_start`, otherwise noisy policy actions.
     pub(crate) fn training_actions(
         &mut self,
+        actor: &M,
         observations: &OS::Batch,
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let actions = if self.schedule_progress.elapsed_steps() < self.training_start {
+            self.resolve_devices(actor.devices())?;
             self.validate_observations(observations)?;
             self.random_actions(observations.batch_size())?
         } else {
-            self.act(observations)?
+            self.act(actor, observations)?
         };
         Ok(actions.without_autodiff())
     }
@@ -798,7 +839,7 @@ where
     ) -> Result<Tensor<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let actions = self
             .action_space
-            .sample_batch(count, &self.replay_storage_config.optimization_device())
+            .sample_batch(count, &self.optimization_device()?)
             .map_err(DeterministicActorCriticError::SpaceError)?
             .cast(self.dtype);
         let expected = space_storage_shape::<A>("action", self.action_space.shape(), count)?;
@@ -817,7 +858,7 @@ where
             .as_ref()
             .ok_or(ReplayStorageError::EnvironmentCountNotSet)?;
         let batch = replay.sample()?;
-        let device = self.replay_storage_config.optimization_device();
+        let device = self.optimization_device()?;
         Ok(DeterministicBatch {
             observations: batch.observations.to_device(&device),
             next_observations: batch.next_observations.to_device(&device),
@@ -831,11 +872,13 @@ where
     /// Smooths target policy actions before clipping. Truncation alone retains bootstrapping; all Float statistics use compute dtype.
     fn bellman_targets(
         &self,
+        models: &DeterministicActorCriticModels<'_, M, N>,
         batch: &DeterministicBatch<OS::Batch, A>,
     ) -> Result<Tensor<2>, DeterministicActorCriticError<AE, GE, SE, CE>> {
         let count = batch.rewards.dims()[0];
-        let latent = self
-            .target_actor
+        let latent = models
+            .actor
+            .target()
             .forward(batch.next_observations.clone())
             .map_err(DeterministicActorCriticError::ActorError)?
             .detach();
@@ -849,12 +892,14 @@ where
                 count,
             )?
             .detach();
-        let values = self
+        let values = models
             .critics
             .iter()
             .map(|critic| {
                 critic
-                    .target_replay_values::<OS::Batch, A, C>(&batch.next_observations, &actions)
+                    .target()
+                    .replay_values(&batch.next_observations, &actions)
+                    .map(Tensor::detach)
                     .map_err(DeterministicActorCriticError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -885,29 +930,48 @@ where
     /// Uses full mean squared error and returns detached losses [1] and predictions [batch_size, 1].
     fn optimize_critics(
         &mut self,
+        models: &mut DeterministicActorCriticModels<'_, M, N>,
         batch: &DeterministicBatch<OS::Batch, A>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<CriticUpdate, DeterministicActorCriticError<AE, GE, SE, CE>> {
-        let mut predictions = Vec::with_capacity(self.critics.len());
-        for critic in &self.critics {
+        let critic_count = models.critics.len();
+        let mut predictions = Vec::with_capacity(critic_count);
+        for critic in models.critics.iter_mut() {
+            critic.ensure_train();
             let predicted = critic
-                .online_replay_values::<OS::Batch, A, C>(&batch.observations, &batch.actions)
+                .online()
+                .replay_values(&batch.observations, &batch.actions)
                 .map_err(DeterministicActorCriticError::CriticError)?;
             self.validate_float_tensor("critic values", &predicted, targets.dims())?;
             predictions.push(predicted);
         }
-        let mut losses = Vec::with_capacity(self.critics.len());
-        let mut q_values = Vec::with_capacity(self.critics.len());
-        for (critic, predicted) in self.critics.iter_mut().zip(predictions) {
+        let mut losses = Vec::with_capacity(critic_count);
+        let mut q_values = Vec::with_capacity(critic_count);
+        let mut learning_rates = Vec::with_capacity(critic_count);
+        for (((critic, optimizer), schedule), predicted) in models
+            .critics
+            .iter_mut()
+            .zip(models.critic_optimizers.iter_mut())
+            .zip(self.critic_learning_rate_schedules.iter())
+            .zip(predictions)
+        {
             let loss = (predicted.clone() - targets.clone().detach())
                 .square()
                 .mean();
-            critic.backward_step(&loss, progress)?;
+            let learning_rate = checked_learning_rate(progress.parameter(schedule.as_ref()))
+                .ok_or(DeterministicActorCriticConfigurationError::InvalidCriticLearningRate)?;
+            let gradients = GradientsParams::from_grads(loss.clone().backward(), critic.online());
+            critic.step_optimizer(optimizer, learning_rate, gradients);
             losses.push(loss.detach());
             q_values.push(predicted.detach());
+            learning_rates.push(learning_rate);
         }
-        Ok(CriticUpdate { losses, q_values })
+        Ok(CriticUpdate {
+            losses,
+            q_values,
+            learning_rates,
+        })
     }
 
     #[cfg_attr(
@@ -924,6 +988,7 @@ where
     /// Keeps action gradients and excludes critic-parameter gradients. Returns detached loss [1], values [batch_size, 1], and actions of rank A.
     fn optimize_actor(
         &mut self,
+        models: &mut DeterministicActorCriticModels<'_, M, N>,
         observations: &OS::Batch,
         progress: &ScheduleProgress,
     ) -> Result<ActorUpdate<A>, DeterministicActorCriticError<AE, GE, SE, CE>> {
@@ -931,16 +996,19 @@ where
             checked_learning_rate(progress.parameter(self.actor_learning_rate_schedule.as_ref()))
                 .ok_or(DeterministicActorCriticConfigurationError::InvalidActorLearningRate)?;
         let count = observations.batch_size();
-        let latent = self
-            .online_actor
+        models.actor.ensure_train();
+        let latent = models
+            .actor
+            .online()
             .forward(observations.clone())
             .map_err(DeterministicActorCriticError::ActorError)?;
         let actions = self.decode_actions(latent, count)?;
         let candidates = actions.clone().unsqueeze_dim::<C>(1);
-        let mut values = Vec::with_capacity(self.critics.len());
-        for critic in &self.critics {
+        let mut values = Vec::with_capacity(models.critics.len());
+        for critic in models.critics.iter() {
             let value = critic
-                .online_actor_values::<OS::Batch, A, C>(observations, &candidates)
+                .online()
+                .actor_values(observations, &candidates)
                 .map_err(DeterministicActorCriticError::CriticError)?;
             self.validate_float_tensor("actor critic values", &value, [count, 1, 1])?;
             values.push(value.squeeze_dim::<2>(1));
@@ -948,10 +1016,10 @@ where
         let values = self.strategy.aggregate_actor_values(values)?;
         self.validate_float_tensor("aggregated actor values", &values, [count, 1])?;
         let loss = -values.clone().mean();
-        let gradients = GradientsParams::from_grads(loss.clone().backward(), &self.online_actor);
-        self.online_actor =
-            self.actor_optimizer
-                .step(learning_rate, self.online_actor.clone(), gradients);
+        let gradients = GradientsParams::from_grads(loss.clone().backward(), models.actor.online());
+        models
+            .actor
+            .step_optimizer(models.actor_optimizer, learning_rate, gradients);
         Ok(ActorUpdate {
             loss: loss.detach(),
             q_values: values.detach(),
@@ -960,10 +1028,12 @@ where
         })
     }
 
-    fn update_targets(&mut self) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
-        self.target_actor =
-            interpolate_target_model(&self.online_actor, self.target_actor.clone(), self.tau);
-        for critic in &mut self.critics {
+    fn update_targets(
+        &self,
+        models: &mut DeterministicActorCriticModels<'_, M, N>,
+    ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        models.actor.polyak_update(self.tau)?;
+        for critic in models.critics.iter_mut() {
             critic.polyak_update(self.tau)?;
         }
         Ok(())
@@ -980,6 +1050,7 @@ where
     )]
     fn optimize<I>(
         &mut self,
+        models: &mut DeterministicActorCriticModels<'_, M, N>,
         collection_timestep: usize,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
@@ -991,17 +1062,17 @@ where
             return Ok(());
         }
         let batch = self.sample_batch()?;
-        let targets = self.bellman_targets(&batch)?;
+        let targets = self.bellman_targets(models, &batch)?;
         let mut progress = self.schedule_progress;
         progress.set_elapsed_steps(collection_timestep);
-        let critic_update = self.optimize_critics(&batch, &targets, &progress)?;
+        let critic_update = self.optimize_critics(models, &batch, &targets, &progress)?;
         let actor_updated =
             (self.optimization_steps + 1).is_multiple_of(self.strategy.actor_update_interval());
         let actor_update = actor_updated
-            .then(|| self.optimize_actor(&batch.observations, &progress))
+            .then(|| self.optimize_actor(models, &batch.observations, &progress))
             .transpose()?;
         if actor_updated {
-            self.update_targets()?;
+            self.update_targets(models)?;
         }
         let (actor_loss, policy_q_values, policy_actions, actor_learning_rate) = match actor_update
         {
@@ -1023,11 +1094,7 @@ where
             bellman_targets: targets,
             replay_rewards: batch.rewards,
             actor_learning_rate,
-            critic_learning_rates: self
-                .critics
-                .iter()
-                .map(ActionValueCritic::learning_rate)
-                .collect(),
+            critic_learning_rates: critic_update.learning_rates,
             exploration_noise_standard_deviation: self.exploration_noise,
             actor_updated,
             update_index: self.optimization_steps,
@@ -1042,6 +1109,7 @@ where
     /// Keeps termination distinct from truncation and reads rewards to the host for episode summaries.
     fn store_transitions(
         &mut self,
+        storage_device: &Device,
         transitions: CollectedTransitions<'_, OS::Batch, A>,
         episodes: &mut EpisodeTracker,
     ) -> Result<
@@ -1055,7 +1123,6 @@ where
             .try_into_data_as::<f32>()?
             .try_to_vec::<f32>()
             .map_err(TensorReadError::from)?;
-        let storage_device = self.replay_storage_config.storage_device();
         let insert = DeterministicReplayInsert {
             observations: transitions.observations.clone(),
             next_observations: transitions.next_observations.clone(),
@@ -1063,11 +1130,11 @@ where
             rewards: transitions.rewards.clone(),
             terminated: Tensor::from_data(
                 TensorData::new(transitions.terminated.to_vec(), [count, 1]),
-                &storage_device,
+                storage_device,
             ),
             truncated: Tensor::from_data(
                 TensorData::new(transitions.truncated.to_vec(), [count, 1]),
-                &storage_device,
+                storage_device,
             ),
         };
         if let Some(replay) = self.replay.as_mut() {
@@ -1083,7 +1150,7 @@ where
                 )?,
                 count,
                 self.dtype,
-                storage_device,
+                storage_device.clone(),
             )?;
             let mut replay = DeterministicReplay::new(storage, self.batch_size);
             replay.insert(insert)?;
@@ -1166,8 +1233,11 @@ where
     }
 
     /// Stores one already-validated transition with action shape `[num_envs, ...action_shape]`.
+    #[allow(clippy::too_many_arguments)]
     fn collect_timestep<I>(
         &mut self,
+        models: &mut DeterministicActorCriticModels<'_, M, N>,
+        storage_device: &Device,
         observations: &OS::Batch,
         actions: Tensor<A>,
         step: MultiGymStepInfo<I, OS::Batch>,
@@ -1201,6 +1271,7 @@ where
                     other => DeterministicActorCriticError::ObservationBatchError(other),
                 })?;
         let completed_episodes = self.store_transitions(
+            storage_device,
             CollectedTransitions {
                 observations,
                 next_observations: &next_observations,
@@ -1216,7 +1287,7 @@ where
         for offset in 1..=count {
             let timestep = first_timestep.saturating_add(offset);
             if timestep >= self.training_start && timestep.is_multiple_of(self.update_frequency) {
-                self.optimize(timestep, logger)?;
+                self.optimize(models, timestep, logger)?;
             }
         }
         logger.log_collection(&DeterministicActorCriticCollectionLogEntry {
@@ -1243,10 +1314,12 @@ where
     )]
     pub(crate) fn learn<I>(
         &mut self,
+        mut models: DeterministicActorCriticModels<'_, M, N>,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         num_timesteps: usize,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let (_, storage_device) = self.validate_train_models(&models)?;
         let count = env.num_envs();
         self.timestep_episodes = None;
         self.validate_environment_count(count)?;
@@ -1265,7 +1338,7 @@ where
         let mut episodes = EpisodeTracker::new(count);
         let mut elapsed = 0;
         while elapsed < num_timesteps {
-            let actions = self.training_actions(&observations)?;
+            let actions = self.training_actions(models.actor.online(), &observations)?;
             let step = env
                 .step(actions.clone())
                 .map_err(DeterministicActorCriticError::GymError)?;
@@ -1273,7 +1346,15 @@ where
             let observations_before = observations.clone();
             self.validate_timestep(&observations_before, &actions, &step)?;
             observations = step.observations.clone();
-            self.collect_timestep(&observations_before, actions, step, &mut episodes, logger)?;
+            self.collect_timestep(
+                &mut models,
+                &storage_device,
+                &observations_before,
+                actions,
+                step,
+                &mut episodes,
+                logger,
+            )?;
         }
         Ok(())
     }
@@ -1281,11 +1362,13 @@ where
     /// Processes a caller-collected transition with matching environment batch shapes.
     pub(crate) fn learn_from_timesteps<I>(
         &mut self,
+        mut models: DeterministicActorCriticModels<'_, M, N>,
         observations: &OS::Batch,
         actions: Tensor<A>,
         step: MultiGymStepInfo<I, OS::Batch>,
         logger: &mut dyn DeterministicActorCriticLogger<I, A>,
     ) -> Result<(), DeterministicActorCriticError<AE, GE, SE, CE>> {
+        let (_, storage_device) = self.validate_train_models(&models)?;
         let count = step.terminated.len();
         self.validate_environment_count(count)?;
         self.validate_timestep(observations, &actions, &step)?;
@@ -1293,7 +1376,15 @@ where
             Some(episodes) if episodes.returns.len() == count => episodes,
             _ => EpisodeTracker::new(count),
         };
-        let result = self.collect_timestep(observations, actions, step, &mut episodes, logger);
+        let result = self.collect_timestep(
+            &mut models,
+            &storage_device,
+            observations,
+            actions,
+            step,
+            &mut episodes,
+            logger,
+        );
         self.timestep_episodes = Some(episodes);
         result
     }

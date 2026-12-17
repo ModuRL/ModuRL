@@ -1,13 +1,10 @@
 use bon::bon;
-use burn::{
-    optim::ModuleOptimizer,
-    tensor::{Bool, Device, Int, Tensor},
-};
+use burn::tensor::{Bool, Device, Int, Tensor};
 use std::sync::Arc;
 
 use super::{
     QAgentError, QCollectionLogEntry, QLearningAgent, QLearningConfigurationError, QLearningLogger,
-    QLearningTarget, QLogEntry, QNetwork,
+    QLearningTarget, QLogEntry, QModels, QNetwork,
 };
 use crate::{
     agents::Agent,
@@ -97,8 +94,6 @@ where
     pub fn new(
         action_space: Discrete,
         observation_space: S,
-        online_q_network: M,
-        #[builder(into)] optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
         learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
         #[builder(default = 1000)] target_update_interval: usize,
@@ -119,8 +114,6 @@ where
         let inner = QLearningAgent::<M, S, GE, DQNTarget>::builder()
             .action_space(action_space)
             .observation_space(observation_space)
-            .online_q_network(online_q_network)
-            .optimizer(optimizer)
             .learning_rate(learning_rate)
             .target_update_interval(target_update_interval)
             .epsilon_schedule(move |progress| epsilon_schedule.value(progress))
@@ -136,11 +129,6 @@ where
             inner,
             logging_info: logger.map(|logger| DQNLoggingInfo { logger }),
         })
-    }
-
-    /// Returns the online Q-network for model inspection and checkpoint snapshots.
-    pub fn network(&self) -> &M {
-        self.inner.network()
     }
 
     /// Returns the training horizon and number of collected timesteps.
@@ -180,15 +168,27 @@ where
     type ObservationSpace = S;
     type ActContext<'c> = ();
     type TrainingActions = Tensor<2, Int>;
+    type ActModels<'m>
+        = &'m M
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = QModels<'m, M>
+    where
+        Self: 'm;
 
     /// Selects U32 Int actions `[batch_size, 1]` for observations `[batch_size, ...item_shape]`.
     /// Transfers observations to the optimization device and preserves their kinds and dtypes.
-    fn act_for_training(
+    fn act_for_training<'m>(
         &mut self,
+        models: &'m M,
         observations: &S::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Tensor<2, Int>, Self::Error> {
-        self.inner.act(observations)
+    ) -> Result<Tensor<2, Int>, Self::Error>
+    where
+        Self: 'm,
+    {
+        self.inner.act(models, observations)
     }
 
     /// Trains with native observations `[num_envs, ...item_shape]` and Int actions `[num_envs, 1]`.
@@ -202,19 +202,32 @@ where
             fields(num_timesteps)
         )
     )]
-    fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error> {
-        self.inner.learn(env, num_timesteps, &mut self.logging_info)
+    fn learn<'m>(
+        &mut self,
+        models: QModels<'m, M>,
+        env: &mut Self::Env<'_>,
+        num_timesteps: usize,
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
+        self.inner
+            .learn(models, env, num_timesteps, &mut self.logging_info)
     }
 
     /// Stores one caller-collected batch with observations `[num_envs, ...item_shape]`.
-    fn learn_from_timesteps(
+    fn learn_from_timesteps<'m>(
         &mut self,
+        models: QModels<'m, M>,
         observations: &S::Batch,
         actions: Tensor<2, Int>,
         step: MultiGymStepInfo<I, S::Batch>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
         self.inner
-            .learn_from_timesteps(observations, actions, step, &mut self.logging_info)
+            .learn_from_timesteps(models, observations, actions, step, &mut self.logging_info)
     }
 }
 
@@ -283,12 +296,13 @@ mod tests {
                     Ok::<_, Infallible>(step)
                 },
             );
+            let mut q_net =
+                crate::agents::online_target::OnlineTarget::new(network(&device, dtype));
+            let mut optimizer = SgdConfig::new().init();
             let mut logger = RecordingLogger::default();
             let mut agent = DQNAgent::builder()
                 .action_space(Discrete::new(2).unwrap())
                 .observation_space(env.observation_space())
-                .online_q_network(network(&device, dtype))
-                .optimizer(SgdConfig::new().init())
                 .learning_rate(0.01)
                 .epsilon_schedule(ConstantSchedule::new(0.0))
                 .replay_capacity(4)
@@ -305,23 +319,34 @@ mod tests {
                 agent.get_observation_space().shape().as_leaf().unwrap(),
                 [4]
             );
-            let actions = agent.act(&Tensor::zeros([2, 4], &device), &mut ()).unwrap();
+            let actions = agent
+                .act(q_net.online(), &Tensor::zeros([2, 4], &device), &mut ())
+                .unwrap();
             assert_eq!(actions.dims(), [2, 1]);
             assert_eq!(actions.into_data().try_to_vec::<u32>().unwrap(), [1, 1]);
-            let initial_parameters = agent.inner.online_q_network.values.val().into_data();
-            agent.learn(&mut env, 2).unwrap();
+            let initial_parameters = q_net.online().values.val().into_data();
+            let models = QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build();
+            agent.learn(models, &mut env, 2).unwrap();
             assert_eq!(agent.inner.optimization_steps, 2);
-            let updated_parameters = agent.inner.online_q_network.values.val().into_data();
+            let updated_parameters = q_net.online().values.val().into_data();
             assert_ne!(initial_parameters, updated_parameters);
 
             let observations = env.reset().unwrap();
-            let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+            let actions = agent
+                .act_for_training(q_net.online(), &observations, &mut ())
+                .unwrap();
             let step = env.step(actions.clone()).unwrap();
+            let models = QModels::builder()
+                .network(&mut q_net)
+                .optimizer(&mut optimizer)
+                .build();
             agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(models, &observations, actions, step)
                 .unwrap();
             assert_eq!(agent.inner.schedule_progress.elapsed_steps(), 4);
-            drop(agent);
             assert_eq!(logger.collection_timesteps, [2, 4]);
             assert_eq!(logger.update_timesteps, [1, 2, 3, 4]);
         }
@@ -331,14 +356,13 @@ mod tests {
     fn legal_action_mask_restricts_random_actions() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
+        let model = MaskedLogits::new(network(&device, DType::F32));
         let mut agent = DQNAgent::<_, _, std::convert::Infallible, ()>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(LegalActionMaskedObservationSpace::new(
                 BoxSpace::new_unbounded([1, 1], &device),
                 2,
             ))
-            .online_q_network(MaskedLogits::new(network(&device, DType::F32)))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(1.0))
             .build()
@@ -347,7 +371,7 @@ mod tests {
             Tensor::<2>::zeros([32, 1], &device),
             Tensor::<2, Bool>::from_data([[false, true]], &device).expand([32, 2]),
         );
-        let actions = agent.act(&observations, &mut ()).unwrap();
+        let actions = agent.act(&model, &observations, &mut ()).unwrap();
         assert!(
             actions
                 .into_data()
@@ -373,8 +397,6 @@ mod tests {
             DQNAgent::<_, _, VectorizedGymError<Infallible>>::builder()
                 .action_space(Discrete::new(2).unwrap())
                 .observation_space(observation_space)
-                .online_q_network(network(&device, DType::F32))
-                .optimizer(SgdConfig::new().init())
                 .learning_rate(0.01)
                 .epsilon_schedule(ConstantSchedule::new(0.0))
                 .replay_capacity(4)
@@ -389,35 +411,53 @@ mod tests {
 
         device.seed(153);
         let mut learned_env = build_env();
+        let mut learned_q =
+            crate::agents::online_target::OnlineTarget::new(network(&device, DType::F32));
+        let mut learned_opt = SgdConfig::new().init();
         let mut learned_agent = build_agent(learned_env.observation_space());
-        learned_agent.learn(&mut learned_env, 6).unwrap();
+        learned_agent
+            .learn(
+                QModels::builder()
+                    .network(&mut learned_q)
+                    .optimizer(&mut learned_opt)
+                    .build(),
+                &mut learned_env,
+                6,
+            )
+            .unwrap();
         assert_eq!(learned_agent.inner.optimization_steps, 1);
-        let learned_parameters = learned_agent
-            .inner
-            .online_q_network
-            .values
-            .val()
-            .into_data();
+        let learned_parameters = learned_q.online().values.val().into_data();
 
         device.seed(153);
         let mut caller_env = build_env();
+        let mut caller_q =
+            crate::agents::online_target::OnlineTarget::new(network(&device, DType::F32));
+        let mut caller_opt = SgdConfig::new().init();
         let mut caller_agent = build_agent(caller_env.observation_space());
         let mut observations = caller_env.reset().unwrap();
         for _ in 0..3 {
             let actions = caller_agent
-                .act_for_training(&observations, &mut ())
+                .act_for_training(caller_q.online(), &observations, &mut ())
                 .unwrap();
             let step = caller_env.step(actions.clone()).unwrap();
             let next_observations = step.observations.clone();
             caller_agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(
+                    QModels::builder()
+                        .network(&mut caller_q)
+                        .optimizer(&mut caller_opt)
+                        .build(),
+                    &observations,
+                    actions,
+                    step,
+                )
                 .unwrap();
             observations = next_observations;
         }
         assert_eq!(caller_agent.inner.optimization_steps, 1);
         assert_eq!(
             learned_parameters,
-            caller_agent.inner.online_q_network.values.val().into_data()
+            caller_q.online().values.val().into_data()
         );
     }
 
@@ -451,14 +491,14 @@ mod tests {
             FixedEnv::new(device.clone().without_autodiff()),
         ])
         .unwrap();
+        let mut q_net = crate::agents::online_target::OnlineTarget::new(FailingQNetwork {
+            inner: network(&device, DType::F32),
+            forward_calls: calls.clone(),
+        });
+        let mut optimizer = SgdConfig::new().init();
         let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(env.observation_space())
-            .online_q_network(FailingQNetwork {
-                inner: network(&device, DType::F32),
-                forward_calls: calls.clone(),
-            })
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(0.0))
             .replay_capacity(4)
@@ -475,7 +515,15 @@ mod tests {
         let step = env.step(actions.clone()).unwrap();
         assert!(
             agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(
+                    QModels::builder()
+                        .network(&mut q_net)
+                        .optimizer(&mut optimizer)
+                        .build(),
+                    &observations,
+                    actions,
+                    step,
+                )
                 .is_err()
         );
         assert!(calls.load(Ordering::Relaxed) > 0);
@@ -518,14 +566,15 @@ mod tests {
             FixedEnv::new(device.clone().without_autodiff()),
         ])
         .unwrap();
+        let mut q_net =
+            crate::agents::online_target::OnlineTarget::new(FailOnFourthForwardNetwork {
+                inner: network(&device, DType::F32),
+                forward_calls: calls.clone(),
+            });
+        let mut optimizer = SgdConfig::new().init();
         let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(env.observation_space())
-            .online_q_network(FailOnFourthForwardNetwork {
-                inner: network(&device, DType::F32),
-                forward_calls: calls.clone(),
-            })
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(0.0))
             .replay_capacity(4)
@@ -537,22 +586,30 @@ mod tests {
             .build()
             .unwrap();
 
-        let initial_parameters = agent.inner.online_q_network.inner.values.val().into_data();
+        let initial_parameters = q_net.online().inner.values.val().into_data();
         let observations = env.reset().unwrap();
         let actions = Tensor::<2, Int>::zeros([2, 1], &observations.device());
         let step = env.step(actions.clone()).unwrap();
         assert!(
             agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(
+                    QModels::builder()
+                        .network(&mut q_net)
+                        .optimizer(&mut optimizer)
+                        .build(),
+                    &observations,
+                    actions,
+                    step,
+                )
                 .is_err()
         );
         assert_eq!(calls.load(Ordering::Relaxed), 4);
         assert_eq!(agent.inner.schedule_progress.elapsed_steps(), 2);
 
-        let online_parameters = agent.inner.online_q_network.inner.values.val().into_data();
+        let online_parameters = q_net.online().inner.values.val().into_data();
         assert_ne!(online_parameters, initial_parameters);
         assert_eq!(
-            agent.inner.target_q_network.inner.values.val().into_data(),
+            q_net.target().inner.values.val().into_data(),
             online_parameters
         );
     }
@@ -566,11 +623,12 @@ mod tests {
             FixedEnv::new(device.clone().without_autodiff()),
         ])
         .unwrap();
+        let mut q_net =
+            crate::agents::online_target::OnlineTarget::new(network(&device, DType::F32));
+        let mut optimizer = SgdConfig::new().init();
         let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(env.observation_space())
-            .online_q_network(network(&device, DType::F32))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(crate::parameter_schedule::LinearSchedule::new(1.0, 0.0))
             .replay_capacity(8)
@@ -583,11 +641,21 @@ mod tests {
             .unwrap();
         let mut observations = env.reset().unwrap();
         for expected_epsilon in [0.5, 0.0] {
-            let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+            let actions = agent
+                .act_for_training(q_net.online(), &observations, &mut ())
+                .unwrap();
             let step = env.step(actions.clone()).unwrap();
             let next_observations = step.observations.clone();
             agent
-                .learn_from_timesteps(&observations, actions, step)
+                .learn_from_timesteps(
+                    QModels::builder()
+                        .network(&mut q_net)
+                        .optimizer(&mut optimizer)
+                        .build(),
+                    &observations,
+                    actions,
+                    step,
+                )
                 .unwrap();
             assert_eq!(agent.inner.current_epsilon, expected_epsilon);
             observations = next_observations;
@@ -597,10 +665,20 @@ mod tests {
         agent.set_schedule_progress(saved).unwrap();
         assert_eq!(agent.schedule_progress(), saved);
         assert_eq!(agent.inner.current_epsilon, 0.75);
-        let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+        let actions = agent
+            .act_for_training(q_net.online(), &observations, &mut ())
+            .unwrap();
         let step = env.step(actions.clone()).unwrap();
         agent
-            .learn_from_timesteps(&observations, actions, step)
+            .learn_from_timesteps(
+                QModels::builder()
+                    .network(&mut q_net)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &observations,
+                actions,
+                step,
+            )
             .unwrap();
         assert_eq!(agent.schedule_progress().elapsed_steps(), 4);
         assert_eq!(agent.inner.current_epsilon, 0.5);
@@ -610,11 +688,10 @@ mod tests {
     fn public_agent_accepts_native_boolean_observations_with_extra_item_axes() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
+        let model = network(&device, DType::F64);
         let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>, ()>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(ObservationFixture::<3, Bool> { _kind: PhantomData })
-            .online_q_network(network(&device, DType::F64))
-            .optimizer(SgdConfig::new().init())
             .learning_rate(0.01)
             .epsilon_schedule(ConstantSchedule::new(0.0))
             .replay_capacity(4)
@@ -623,7 +700,7 @@ mod tests {
             .build()
             .unwrap();
         let observations = Tensor::<3, Bool>::from_data([[[true]], [[false]]], &device);
-        let actions = agent.act(&observations, &mut ()).unwrap();
+        let actions = agent.act(&model, &observations, &mut ()).unwrap();
         assert_eq!(actions.dims(), [2, 1]);
         assert_eq!(actions.into_data().try_to_vec::<u32>().unwrap(), [1, 1]);
     }

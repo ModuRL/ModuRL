@@ -56,9 +56,9 @@ fn dqn_updates_f64_networks_from_native_f32_observations() {
     let device = Device::flex().autodiff();
     let mut env =
         OutputMapMultiGymWrapper::new(cartpole(), Ok::<_, std::convert::Infallible>, f64_rewards);
+    let mut q_network = OnlineTarget::new(model(4, 2, &device));
+    let mut optimizer = SgdConfig::new().init();
     let mut agent = DQNAgent::builder()
-        .online_q_network(model(4, 2, &device))
-        .optimizer(SgdConfig::new().init())
         .learning_rate(0.01)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -68,9 +68,16 @@ fn dqn_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     assert_eq!(
-        agent.act(&env.reset().unwrap(), &mut ()).unwrap().dims(),
+        agent
+            .act(q_network.online(), &env.reset().unwrap(), &mut ())
+            .unwrap()
+            .dims(),
         [1, 1]
     );
 }
@@ -81,9 +88,9 @@ fn ddqn_updates_f64_networks_from_native_f32_observations() {
     let device = Device::flex().autodiff();
     let mut env =
         OutputMapMultiGymWrapper::new(cartpole(), Ok::<_, std::convert::Infallible>, f64_rewards);
+    let mut q_network = OnlineTarget::new(model(4, 2, &device));
+    let mut optimizer = SgdConfig::new().init();
     let mut agent = DDQNAgent::builder()
-        .online_q_network(model(4, 2, &device))
-        .optimizer(SgdConfig::new().init())
         .learning_rate(0.01)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -93,9 +100,16 @@ fn ddqn_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     assert_eq!(
-        agent.act(&env.reset().unwrap(), &mut ()).unwrap().dims(),
+        agent
+            .act(q_network.online(), &env.reset().unwrap(), &mut ())
+            .unwrap()
+            .dims(),
         [1, 1]
     );
 }
@@ -106,20 +120,17 @@ fn ppo_updates_f64_networks_from_native_f32_observations() {
     let device = Device::flex().autodiff();
     let mut env =
         OutputMapMultiGymWrapper::new(cartpole(), Ok::<_, std::convert::Infallible>, f64_rewards);
-    let networks = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            model(4, 2, &device),
-            CategoricalDistribution,
-        ))
-        .critic_network(model(4, 1, &device))
-        .actor_optimizer(SgdConfig::new().init())
-        .critic_optimizer(SgdConfig::new().init())
+    let mut actor = ProbabilisticPolicyModel::new(model(4, 2, &device), CategoricalDistribution);
+    let mut critic = model(4, 1, &device);
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critic_optimizer = SgdConfig::new().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(0.01)
         .critic_learning_rate(0.01)
         .build()
         .unwrap();
     let mut agent = PPOAgent::builder()
-        .network_info(networks)
+        .network_config(network_config)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(4)
@@ -128,7 +139,13 @@ fn ppo_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     assert_eq!(env.reset().unwrap().dtype(), DType::F32);
 }
 
@@ -138,27 +155,30 @@ fn a2c_updates_f64_networks_from_native_f32_observations() {
     let device = Device::flex().autodiff();
     let mut env =
         OutputMapMultiGymWrapper::new(cartpole(), Ok::<_, std::convert::Infallible>, f64_rewards);
-    let networks = SeparateA2CNetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            model(4, 2, &device),
-            CategoricalDistribution,
-        ))
-        .critic_network(model(4, 1, &device))
-        .actor_optimizer(SgdConfig::new().init())
-        .critic_optimizer(SgdConfig::new().init())
+    let mut actor = ProbabilisticPolicyModel::new(model(4, 2, &device), CategoricalDistribution);
+    let mut critic = model(4, 1, &device);
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critic_optimizer = SgdConfig::new().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(0.01)
         .critic_learning_rate(0.01)
         .build()
         .unwrap();
     let mut agent = A2CAgent::builder()
-        .network_info(networks.into())
+        .network_config(network_config)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(4)
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     assert_eq!(env.reset().unwrap().dtype(), DType::F32);
 }
 
@@ -174,21 +194,16 @@ fn sac_updates_f64_networks_from_native_f32_observations() {
             Ok(step)
         }
     });
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(model(4, 2, &device)))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
+    let mut policy = ProbabilisticPolicyModel::new(model(4, 2, &device), CategoricalDistribution);
+    let mut policy_optimizer = SgdConfig::new().init();
+    let mut critics = vec![OnlineTarget::new(DiscreteVectorHeadCritic::new(model(
+        4, 2, &device,
+    )))];
+    let mut critic_optimizers = vec![SgdConfig::new().init()];
     let mut agent = SACAgent::builder()
         .dtype(DType::F64)
-        .policy(ProbabilisticPolicyModel::new(
-            model(4, 2, &device),
-            CategoricalDistribution,
-        ))
-        .critics(vec![critic])
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
+        .policy_learning_rate(0.01)
+        .critic_learning_rates(vec![0.01])
         .entropy_configuration(SACEntropyConfiguration::fixed(0.1).unwrap())
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -199,7 +214,16 @@ fn sac_updates_f64_networks_from_native_f32_observations() {
         .build()
         .unwrap();
     assert!(matches!(
-        agent.learn(&mut env, 4),
+        agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_optimizer)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_optimizers)
+                .build(),
+            &mut env,
+            4,
+        ),
         Err(SACError::ReplayStorageError(SACReplayError::Storage(
             modurl::buffers::experience_replay::ReplayStorageError::DTypeMismatch {
                 field: "rewards",
@@ -209,7 +233,18 @@ fn sac_updates_f64_networks_from_native_f32_observations() {
         )))
     ));
     cast_rewards.set(true);
-    agent.learn(&mut env, 4).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_optimizer)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_optimizers)
+                .build(),
+            &mut env,
+            4,
+        )
+        .unwrap();
     assert_eq!(env.reset().unwrap().dtype(), DType::F32);
 }
 
@@ -253,15 +288,10 @@ impl ActionValueCriticNetwork for Float64ContinuousCritic {
     }
 }
 
-fn continuous_critic(device: &Device) -> ActionValueCritic<Float64ContinuousCritic> {
-    ActionValueCritic::builder()
-        .online_network(Float64ContinuousCritic {
-            model: model(4, 1, device).model,
-        })
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap()
+fn continuous_critic(device: &Device) -> OnlineTarget<Float64ContinuousCritic> {
+    OnlineTarget::new(Float64ContinuousCritic {
+        model: model(4, 1, device).model,
+    })
 }
 
 #[test]
@@ -275,12 +305,14 @@ fn ddpg_updates_f64_networks_from_native_f32_observations() {
     );
     let mut env =
         OutputMapMultiGymWrapper::new(env, Ok::<_, std::convert::Infallible>, f64_rewards);
+    let mut actor = OnlineTarget::new(model(3, 1, &device));
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critic = continuous_critic(&device);
+    let mut critic_optimizer = SgdConfig::new().init();
     let mut agent = DDPGAgent::builder()
         .dtype(DType::F64)
-        .online_actor(model(3, 1, &device))
-        .critic(continuous_critic(&device))
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.01)
+        .critic_learning_rate(0.01)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .replay_capacity(8)
@@ -289,11 +321,20 @@ fn ddpg_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = DDPGModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     let observations = env.reset().unwrap();
     assert_eq!(observations.dtype(), DType::F32);
     assert_eq!(
-        agent.act_deterministic(&observations).unwrap().dtype(),
+        agent
+            .act_deterministic(actor.online(), &observations)
+            .unwrap()
+            .dtype(),
         DType::F64
     );
 }
@@ -309,12 +350,14 @@ fn td3_updates_f64_networks_from_native_f32_observations() {
     );
     let mut env =
         OutputMapMultiGymWrapper::new(env, Ok::<_, std::convert::Infallible>, f64_rewards);
+    let mut actor = OnlineTarget::new(model(3, 1, &device));
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critics = vec![continuous_critic(&device), continuous_critic(&device)];
+    let mut critic_optimizers = vec![SgdConfig::new().init(), SgdConfig::new().init()];
     let mut agent = TD3Agent::builder()
         .dtype(DType::F64)
-        .online_actor(model(3, 1, &device))
-        .critics(vec![continuous_critic(&device), continuous_critic(&device)])
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.01)
+        .critic_learning_rates(vec![0.01, 0.01])
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .replay_capacity(8)
@@ -323,11 +366,20 @@ fn td3_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
-    agent.learn(&mut env, 4).unwrap();
+    let models = TD3Models::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critics(&mut critics)
+        .critic_optimizers(&mut critic_optimizers)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     let observations = env.reset().unwrap();
     assert_eq!(observations.dtype(), DType::F32);
     assert_eq!(
-        agent.act_deterministic(&observations).unwrap().dtype(),
+        agent
+            .act_deterministic(actor.online(), &observations)
+            .unwrap()
+            .dtype(),
         DType::F64
     );
 }

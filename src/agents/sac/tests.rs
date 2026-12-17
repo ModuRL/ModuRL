@@ -99,15 +99,14 @@ fn linear_model(features: usize, outputs: usize, value: f64, device: &Device) ->
 fn discrete_critic(
     device: &Device,
     dtype: DType,
-) -> ActionValueCritic<DiscreteVectorHeadCritic<LinearModel>> {
-    ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(LinearModel {
-            weight: Param::from_tensor(Tensor::from_data([[1.0f64, 3.0]], (device, dtype))),
-        }))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.1)
-        .build()
-        .unwrap()
+) -> OnlineTarget<DiscreteVectorHeadCritic<LinearModel>> {
+    OnlineTarget::new(DiscreteVectorHeadCritic::new(LinearModel {
+        weight: Param::from_tensor(Tensor::from_data([[1.0f64, 3.0]], (device, dtype))),
+    }))
+}
+
+fn sgd() -> ModuleOptimizer {
+    SgdConfig::new().init()
 }
 
 /// Reads rank-D Float tensor values as a flat F64 vector without changing the source shape or device.
@@ -292,27 +291,43 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     let actor = LinearModel {
         weight: Param::from_tensor(Tensor::zeros([1, 2], (&device, DType::F64))),
     };
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.1)
-        .critics(vec![discrete_critic(&device, DType::F64)])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.5).unwrap())
-        .action_space(Discrete::new(2).unwrap())
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::full([1, 1], 100.0, &device),
-        ))
-        .dtype(DType::F64)
-        .gamma(0.9)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let policy = ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
+    let mut critics = vec![discrete_critic(&device, DType::F64)];
+    let mut critic_opts = vec![sgd()];
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            DiscreteVectorHeadCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.1)
+    .critic_learning_rates(vec![0.1])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.5).unwrap())
+    .action_space(Discrete::new(2).unwrap())
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::full([1, 1], 100.0, &device),
+    ))
+    .dtype(DType::F64)
+    .gamma(0.9)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let mut batch = categorical_batch(&device, DType::F64);
-    let targets = agent.compute_bellman_targets(&batch).unwrap();
+    let targets = agent
+        .compute_bellman_targets(&policy, &critics, &batch)
+        .unwrap();
     assert_eq!(targets.dtype(), DType::F64);
     assert!(!targets.is_require_grad());
     let values = numbers(targets);
@@ -321,31 +336,38 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     batch.observations = Tensor::ones([2, 1], (&device, DType::F64));
     let targets = Tensor::full([2, 1], 3.0, (&device, DType::F64));
     let progress = ScheduleProgress::new(None).unwrap();
-    let losses = agent.optimize_critics(&batch, &targets, &progress).unwrap();
+    let losses = agent
+        .optimize_critics(&mut critics, &mut critic_opts, &batch, &targets, &progress)
+        .unwrap();
     assert_eq!(numbers(losses[0].clone()), [2.0]);
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+            critics[0]
+                .online()
+                .replay_values(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.2; 2]
     );
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .target_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+            critics[0]
+                .target()
+                .replay_values(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.0; 2]
     );
     agent.q_value_clip = Some(0.05);
-    let losses = agent.optimize_critics(&batch, &targets, &progress).unwrap();
+    let losses = agent
+        .optimize_critics(&mut critics, &mut critic_opts, &batch, &targets, &progress)
+        .unwrap();
     assert!((numbers(losses[0].clone())[0] - 1.90125).abs() < 1e-12);
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+            critics[0]
+                .online()
+                .replay_values(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         [1.2; 2]
@@ -357,41 +379,48 @@ fn agent_builder_rejects_invalid_sizes_ranges_and_dtype() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
     for case in 0..13 {
-        let critics = if case == 10 {
-            vec![]
+        let critic_lrs = if case == 10 { vec![] } else { vec![0.1] };
+        let result = SACAgent::<
+            SACModelGroup<
+                ProbabilisticPolicyModel<(
+                    LinearModel,
+                    CategoricalDistribution,
+                    (Tensor<2>, Tensor<2>, Tensor<2>),
+                )>,
+                DiscreteVectorHeadCritic<LinearModel>,
+                Tensor<2>,
+                Tensor<2, Int>,
+                Tensor<2>,
+                Tensor<3, Int>,
+            >,
+            _,
+            _,
+            Infallible,
+        >::builder()
+        .policy_learning_rate(if case == 5 { 0.0 } else { 0.1 })
+        .critic_learning_rates(critic_lrs)
+        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+        .action_space(Discrete::new(2).unwrap())
+        .observation_space(BoxSpace::new(
+            Tensor::zeros([1, if case == 11 { 0 } else { 1 }], &device),
+            Tensor::ones([1, if case == 11 { 0 } else { 1 }], &device),
+        ))
+        .replay_capacity(if case == 0 {
+            0
+        } else if case == 2 {
+            1
         } else {
-            vec![discrete_critic(&device, DType::F32)]
-        };
-        let result = SACAgent::<_, _, _, Infallible>::builder()
-            .policy(ProbabilisticPolicyModel::new(
-                linear_model(1, 2, 0.0, &device),
-                CategoricalDistribution,
-            ))
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(if case == 5 { 0.0 } else { 0.1 })
-            .critics(critics)
-            .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-            .action_space(Discrete::new(2).unwrap())
-            .observation_space(BoxSpace::new(
-                Tensor::zeros([1, if case == 11 { 0 } else { 1 }], &device),
-                Tensor::ones([1, if case == 11 { 0 } else { 1 }], &device),
-            ))
-            .replay_capacity(if case == 0 {
-                0
-            } else if case == 2 {
-                1
-            } else {
-                16
-            })
-            .batch_size(if case == 1 { 0 } else { 2 })
-            .samples(if case == 12 { 0 } else { 1 })
-            .gamma(if case == 3 { f64::NAN } else { 0.99 })
-            .tau(if case == 4 { 1.1 } else { 0.005 })
-            .dtype(if case == 6 { DType::I64 } else { DType::F32 })
-            .entropy_change_penalty(if case == 7 { -0.1 } else { 0.0 })
-            .q_value_clip(if case == 8 { 0.0 } else { 0.5 })
-            .training_horizon(if case == 9 { 0 } else { 4 })
-            .build();
+            16
+        })
+        .batch_size(if case == 1 { 0 } else { 2 })
+        .samples(if case == 12 { 0 } else { 1 })
+        .gamma(if case == 3 { f64::NAN } else { 0.99 })
+        .tau(if case == 4 { 1.1 } else { 0.005 })
+        .dtype(if case == 6 { DType::I64 } else { DType::F32 })
+        .entropy_change_penalty(if case == 7 { -0.1 } else { 0.0 })
+        .q_value_clip(if case == 8 { 0.0 } else { 0.5 })
+        .training_horizon(if case == 9 { 0 } else { 4 })
+        .build();
         let error = result.err().unwrap();
         assert!(matches!(
             (case, error),
@@ -416,29 +445,48 @@ fn agent_builder_rejects_invalid_sizes_ranges_and_dtype() {
 fn mismatched_critic_dtype_is_rejected_before_training_arithmetic() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            linear_model(1, 2, 0.0, &device),
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.1)
-        .critics(vec![discrete_critic(&device, DType::F64)])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(Discrete::new(2).unwrap())
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::ones([1, 1], &device),
-        ))
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut critics = vec![discrete_critic(&device, DType::F64)];
+    let mut critic_opts = vec![sgd()];
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            DiscreteVectorHeadCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.1)
+    .critic_learning_rates(vec![0.1])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(Discrete::new(2).unwrap())
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::ones([1, 1], &device),
+    ))
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let mut batch = categorical_batch(&device, DType::F32);
     // Supply native F64 observations to the F64 critic; the algorithm's statistics remain F32.
     batch.observations = batch.observations.cast(DType::F64);
     let targets = Tensor::ones([2, 1], &device);
     assert!(matches!(
-        agent.optimize_critics(&batch, &targets, &ScheduleProgress::new(None).unwrap()),
+        agent.optimize_critics(
+            &mut critics,
+            &mut critic_opts,
+            &batch,
+            &targets,
+            &ScheduleProgress::new(None).unwrap()
+        ),
         Err(SACError::DType {
             field: "critic values",
             expected: DType::F32,
@@ -452,47 +500,70 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
     let actor = linear_model(1, 2, 0.0, &device);
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.1)
-        .critics(vec![discrete_critic(&device, DType::F32)])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.5).unwrap())
-        .action_space(Discrete::new(2).unwrap())
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::full([1, 1], 100.0, &device),
-        ))
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut policy = ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let critics = vec![discrete_critic(&device, DType::F32)];
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            DiscreteVectorHeadCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.1)
+    .critic_learning_rates(vec![0.1])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.5).unwrap())
+    .action_space(Discrete::new(2).unwrap())
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::full([1, 1], 100.0, &device),
+    ))
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let batch = categorical_batch(&device, DType::F32);
-    let before = numbers(agent.policy.module().weight.val());
+    let before = numbers(policy.module().weight.val());
     let q_before = numbers(
-        agent.critics[0]
-            .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+        critics[0]
+            .online()
+            .replay_values(&batch.observations, &batch.actions)
             .unwrap(),
     );
     let update = agent
-        .optimize_actor(&batch, &ScheduleProgress::new(None).unwrap())
+        .optimize_actor(
+            &mut policy,
+            &mut policy_opt,
+            &critics,
+            &batch,
+            &ScheduleProgress::new(None).unwrap(),
+        )
         .unwrap();
     assert!(!update.loss.is_require_grad());
-    assert_ne!(numbers(agent.policy.module().weight.val()), before);
+    assert_ne!(numbers(policy.module().weight.val()), before);
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+            critics[0]
+                .online()
+                .replay_values(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         q_before
     );
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .target_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
+            critics[0]
+                .target()
+                .replay_values(&batch.observations, &batch.actions)
                 .unwrap()
         ),
         q_before
@@ -533,18 +604,18 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
         |progress| 1.0 - progress,
     )
     .unwrap();
+    let mut policy =
+        ProbabilisticPolicyModel::new(linear_model(1, 2, 0.0, &device), CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let mut critics = vec![
+        discrete_critic(&device, DType::F32),
+        discrete_critic(&device, DType::F32),
+    ];
+    let mut critic_opts = vec![sgd(), sgd()];
     let mut logger = RecordingLogger::default();
     let mut agent = SACAgent::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            linear_model(1, 2, 0.0, &device),
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(record_rate(&actor_progress))
-        .critics(vec![
-            discrete_critic(&device, DType::F32),
-            discrete_critic(&device, DType::F32),
-        ])
+        .policy_learning_rate(record_rate(&actor_progress))
+        .critic_learning_rates(vec![0.1, 0.1])
         .entropy_configuration(entropy)
         .action_space(environment.action_space())
         .observation_space(environment.observation_space())
@@ -560,9 +631,31 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
         .build()
         .unwrap();
     assert!(agent.replay.is_none());
-    agent.learn(&mut environment, 0).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut environment,
+            0,
+        )
+        .unwrap();
     assert!(agent.replay.is_none());
-    agent.learn(&mut environment, 2).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut environment,
+            2,
+        )
+        .unwrap();
     let batch = agent.replay.as_ref().unwrap().sample().unwrap();
     assert_eq!(batch.next_observations.device(), Device::cpu());
     assert_eq!(numbers(batch.next_observations), [10.0; 2]);
@@ -573,7 +666,18 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
     assert_eq!(agent.schedule_progress().elapsed_steps(), 0);
     agent.set_schedule_progress(saved);
     assert_eq!(agent.schedule_progress(), saved);
-    agent.learn(&mut environment, 2).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut environment,
+            2,
+        )
+        .unwrap();
     assert_eq!(agent.replay.as_ref().unwrap().len(), 4);
     let mut different_environment = VectorizedGymWrapper::from(EndingEnv {
         device: Device::flex(),
@@ -581,7 +685,16 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
         terminal_width: 1,
     });
     assert!(matches!(
-        agent.learn(&mut different_environment, 1),
+        agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut different_environment,
+            1,
+        ),
         Err(SACError::ReplayStorageError(SACReplayError::Storage(
             ReplayStorageError::EnvironmentCountMismatch {
                 expected: 2,
@@ -612,37 +725,47 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
 fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let policy = ProbabilisticPolicyModel::new(
+    let mut policy = ProbabilisticPolicyModel::new(
         linear_model(1, 2, 0.0, &device),
         TransformedDistribution::<GaussianDistribution, TanhTransform>::default(),
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(linear_model(
-            2, 1, 1.0, &device,
-        )))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
+    let mut policy_opt = sgd();
+    let critics = vec![OnlineTarget::new(ScalarStateActionCritic::new(
+        linear_model(2, 1, 1.0, &device),
+    ))];
     let bounds = BoxSpace::new(
         Tensor::full([1, 1], -1.0, &device),
         Tensor::ones([1, 1], &device),
     );
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(bounds)
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::full([1, 1], 100.0, &device),
-        ))
-        .samples(4)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                TransformedDistribution<GaussianDistribution, TanhTransform>,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            ScalarStateActionCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<3>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.01)
+    .critic_learning_rates(vec![0.01])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(bounds)
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::full([1, 1], 100.0, &device),
+    ))
+    .samples(4)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let batch = SACOptimizationBatch {
         observations: Tensor::ones([2, 1], &device),
         next_observations: Tensor::ones([2, 1], &device),
@@ -652,28 +775,44 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
         collection_policy_entropies: Tensor::zeros([2, 1], &device),
         entropy_change_weights: Tensor::zeros([2, 1], &device),
     };
-    let before = numbers(agent.policy.module().weight.val());
+    let before = numbers(policy.module().weight.val());
     let critic_before = numbers(
-        agent.critics[0]
-            .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
-            .unwrap(),
+        ActionValueCriticNetwork::<_, 2, 3>::replay_values(
+            critics[0].online(),
+            &batch.observations,
+            &batch.actions,
+        )
+        .unwrap(),
     );
-    let targets = agent.compute_bellman_targets(&batch).unwrap();
+    let targets = agent
+        .compute_bellman_targets(&policy, &critics, &batch)
+        .unwrap();
     assert!(!targets.is_require_grad());
     assert_eq!(numbers(targets)[1], 1.0);
     agent
-        .optimize_actor(&batch, &ScheduleProgress::new(None).unwrap())
+        .optimize_actor(
+            &mut policy,
+            &mut policy_opt,
+            &critics,
+            &batch,
+            &ScheduleProgress::new(None).unwrap(),
+        )
         .unwrap();
-    assert_ne!(numbers(agent.policy.module().weight.val()), before);
+    assert_ne!(numbers(policy.module().weight.val()), before);
     assert_eq!(
         numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
-                .unwrap()
+            ActionValueCriticNetwork::<_, 2, 3>::replay_values(
+                critics[0].online(),
+                &batch.observations,
+                &batch.actions,
+            )
+            .unwrap()
         ),
         critic_before
     );
-    let actions = agent.act_deterministic(&batch.observations).unwrap();
+    let actions = agent
+        .act_deterministic(&policy, &batch.observations)
+        .unwrap();
     assert_eq!(actions.dims(), [2, 1]);
     assert!(!actions.is_require_grad());
 }
@@ -688,14 +827,16 @@ fn malformed_terminal_observations_return_errors_before_replay_insertion() {
             terminated: false,
             terminal_width,
         });
+        let mut policy = ProbabilisticPolicyModel::new(
+            linear_model(1, 2, 0.0, &device),
+            CategoricalDistribution,
+        );
+        let mut policy_opt = sgd();
+        let mut critics = vec![discrete_critic(&device, DType::F32)];
+        let mut critic_opts = vec![sgd()];
         let mut agent = SACAgent::builder()
-            .policy(ProbabilisticPolicyModel::new(
-                linear_model(1, 2, 0.0, &device),
-                CategoricalDistribution,
-            ))
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(0.1)
-            .critics(vec![discrete_critic(&device, DType::F32)])
+            .policy_learning_rate(0.1)
+            .critic_learning_rates(vec![0.1])
             .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
             .action_space(environment.action_space())
             .observation_space(environment.observation_space())
@@ -705,7 +846,16 @@ fn malformed_terminal_observations_return_errors_before_replay_insertion() {
             .build()
             .unwrap();
         assert!(matches!(
-            agent.learn(&mut environment, 1),
+            agent.learn(
+                SACModels::builder()
+                    .policy(&mut policy)
+                    .policy_optimizer(&mut policy_opt)
+                    .critics(&mut critics)
+                    .critic_optimizers(&mut critic_opts)
+                    .build(),
+                &mut environment,
+                1,
+            ),
             Err(SACError::Shape {
                 field: "terminal observations",
                 ..
@@ -734,14 +884,14 @@ fn caller_collected_steps_reject_length_mismatches_and_recover() {
         },
     ])
     .unwrap();
+    let mut policy =
+        ProbabilisticPolicyModel::new(linear_model(1, 2, 0.0, &device), CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let mut critics = vec![discrete_critic(&device, DType::F32)];
+    let mut critic_opts = vec![sgd()];
     let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            linear_model(1, 2, 0.0, &device),
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![discrete_critic(&device, DType::F32)])
+        .policy_learning_rate(0.01)
+        .critic_learning_rates(vec![0.1])
         .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -753,20 +903,44 @@ fn caller_collected_steps_reject_length_mismatches_and_recover() {
         .unwrap();
 
     let observations = env.reset().unwrap();
-    let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+    let actions = agent
+        .act_for_training(&policy, &observations, &mut ())
+        .unwrap();
     let mut bad_step = env.step(actions.clone()).unwrap();
     bad_step.terminated.pop();
     assert!(
         agent
-            .learn_from_timesteps(&observations, actions, bad_step)
+            .learn_from_timesteps(
+                SACModels::builder()
+                    .policy(&mut policy)
+                    .policy_optimizer(&mut policy_opt)
+                    .critics(&mut critics)
+                    .critic_optimizers(&mut critic_opts)
+                    .build(),
+                &observations,
+                actions,
+                bad_step,
+            )
             .is_err()
     );
 
     let observations = env.reset().unwrap();
-    let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+    let actions = agent
+        .act_for_training(&policy, &observations, &mut ())
+        .unwrap();
     let step = env.step(actions.clone()).unwrap();
     agent
-        .learn_from_timesteps(&observations, actions, step)
+        .learn_from_timesteps(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &observations,
+            actions,
+            step,
+        )
         .unwrap();
     assert_eq!(agent.schedule_progress.elapsed_steps(), 2);
 }
@@ -779,42 +953,54 @@ fn act_for_training_uses_random_warmup_actions() {
         linear_model(1, 2, 0.0, &device),
         TransformedDistribution::<GaussianDistribution, TanhTransform>::default(),
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(linear_model(
-            2, 1, 1.0, &device,
-        )))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(BoxSpace::new(
-            Tensor::full([1, 1], -1.0, &device),
-            Tensor::ones([1, 1], &device),
-        ))
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::full([1, 1], 100.0, &device),
-        ))
-        .training_start(100)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                TransformedDistribution<GaussianDistribution, TanhTransform>,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            ScalarStateActionCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<3>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.01)
+    .critic_learning_rates(vec![0.01])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(BoxSpace::new(
+        Tensor::full([1, 1], -1.0, &device),
+        Tensor::ones([1, 1], &device),
+    ))
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::full([1, 1], 100.0, &device),
+    ))
+    .training_start(100)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let observations = Tensor::zeros([2, 1], &device);
 
     device.seed(153);
-    let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+    let actions = agent
+        .act_for_training(&policy, &observations, &mut ())
+        .unwrap();
     device.seed(153);
     let sampled_actions = agent
         .action_space
         .sample_batch(
             observations.dims()[0],
-            &agent.replay_storage_config.optimization_device(),
+            &agent
+                .replay_device_state
+                .resolved()
+                .unwrap()
+                .optimization_device(),
         )
         .unwrap();
     let expected = <DType as Cast<2, Float>>::cast(sampled_actions, agent.dtype).without_autodiff();
@@ -830,38 +1016,44 @@ fn act_uses_policy_during_warmup() {
         linear_model(1, 2, 0.0, &device),
         TransformedDistribution::<GaussianDistribution, TanhTransform>::default(),
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(linear_model(
-            2, 1, 1.0, &device,
-        )))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(BoxSpace::new(
-            Tensor::full([1, 1], -1.0, &device),
-            Tensor::ones([1, 1], &device),
-        ))
-        .observation_space(BoxSpace::new(
-            Tensor::zeros([1, 1], &device),
-            Tensor::full([1, 1], 100.0, &device),
-        ))
-        .training_start(100)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                LinearModel,
+                TransformedDistribution<GaussianDistribution, TanhTransform>,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            ScalarStateActionCritic<LinearModel>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<3>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.01)
+    .critic_learning_rates(vec![0.01])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(BoxSpace::new(
+        Tensor::full([1, 1], -1.0, &device),
+        Tensor::ones([1, 1], &device),
+    ))
+    .observation_space(BoxSpace::new(
+        Tensor::zeros([1, 1], &device),
+        Tensor::full([1, 1], 100.0, &device),
+    ))
+    .training_start(100)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let observations = Tensor::zeros([2, 1], &device);
 
     device.seed(153);
-    let actions = agent.act(&observations, &mut ()).unwrap();
+    let actions = agent.act(&policy, &observations, &mut ()).unwrap();
     device.seed(153);
-    let expected = agent.stochastic_action(&observations).unwrap();
+    let expected = agent.stochastic_action(&policy, &observations).unwrap();
 
     assert_eq!(actions.to_data(), expected.to_data());
 }
@@ -884,14 +1076,14 @@ fn caller_collection_entropy_weight_is_one_after_warmup() {
         },
     ])
     .unwrap();
+    let mut policy =
+        ProbabilisticPolicyModel::new(linear_model(1, 2, 0.0, &device), CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let mut critics = vec![discrete_critic(&device, DType::F32)];
+    let mut critic_opts = vec![sgd()];
     let mut agent = SACAgent::<_, _, _, VectorizedGymError<Infallible>>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            linear_model(1, 2, 0.0, &device),
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![discrete_critic(&device, DType::F32)])
+        .policy_learning_rate(0.01)
+        .critic_learning_rates(vec![0.1])
         .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
         .action_space(environment.action_space())
         .observation_space(environment.observation_space())
@@ -904,10 +1096,22 @@ fn caller_collection_entropy_weight_is_one_after_warmup() {
         .unwrap();
 
     let observations = environment.reset().unwrap();
-    let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+    let actions = agent
+        .act_for_training(&policy, &observations, &mut ())
+        .unwrap();
     let step = environment.step(actions.clone()).unwrap();
     agent
-        .learn_from_timesteps(&observations, actions, step)
+        .learn_from_timesteps(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &observations,
+            actions,
+            step,
+        )
         .unwrap();
 
     let stored = agent.replay.as_ref().unwrap().sample().unwrap();
@@ -919,7 +1123,7 @@ fn caller_collected_training_matches_learn() {
     struct Parameters(Vec<f32>);
 
     impl ModuleVisitor for Parameters {
-        /// Visits parameter values while preserving their tensor shape.
+        /// Visits rank-D Float parameter values while preserving their tensor shape.
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
             self.0
                 .extend(param.val().into_data().try_to_vec::<f32>().unwrap());
@@ -937,15 +1141,21 @@ fn caller_collected_training_matches_learn() {
         }])
         .unwrap()
     };
-    let build_agent = |action_space: Discrete, observation_space: BoxSpace<2>| {
-        SACAgent::<_, _, _, VectorizedGymError<Infallible>>::builder()
-            .policy(ProbabilisticPolicyModel::new(
+    let build_models = || {
+        (
+            ProbabilisticPolicyModel::new(
                 linear_model(1, 2, 0.0, &device),
                 CategoricalDistribution,
-            ))
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(0.01)
-            .critics(vec![discrete_critic(&device, DType::F32)])
+            ),
+            sgd(),
+            vec![discrete_critic(&device, DType::F32)],
+            vec![sgd()],
+        )
+    };
+    let build_agent = |action_space: Discrete, observation_space: BoxSpace<2>| {
+        SACAgent::<_, _, _, VectorizedGymError<Infallible>>::builder()
+            .policy_learning_rate(0.01)
+            .critic_learning_rates(vec![0.1])
             .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
             .action_space(action_space)
             .observation_space(observation_space)
@@ -959,40 +1169,60 @@ fn caller_collected_training_matches_learn() {
 
     device.seed(153);
     let mut learned_env = build_env();
+    let (mut l_policy, mut l_popt, mut l_critics, mut l_copts) = build_models();
     let mut learned_agent =
         build_agent(learned_env.action_space(), learned_env.observation_space());
-    learned_agent.learn(&mut learned_env, 2).unwrap();
+    learned_agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut l_policy)
+                .policy_optimizer(&mut l_popt)
+                .critics(&mut l_critics)
+                .critic_optimizers(&mut l_copts)
+                .build(),
+            &mut learned_env,
+            2,
+        )
+        .unwrap();
     assert_eq!(learned_agent.optimization_steps, 1);
     let mut learned_parameters = Parameters(Vec::new());
-    learned_agent
-        .policy()
-        .module()
-        .visit(&mut learned_parameters);
-    for critic in learned_agent.critics() {
-        critic.online_network().visit(&mut learned_parameters);
+    l_policy.module().visit(&mut learned_parameters);
+    for critic in &l_critics {
+        critic.online().visit(&mut learned_parameters);
     }
 
     device.seed(153);
     let mut caller_env = build_env();
+    let (mut c_policy, mut c_popt, mut c_critics, mut c_copts) = build_models();
     let mut caller_agent = build_agent(caller_env.action_space(), caller_env.observation_space());
     let mut observations = caller_env.reset().unwrap();
     for _ in 0..2 {
         let actions = caller_agent
-            .act_for_training(&observations, &mut ())
+            .act_for_training(&c_policy, &observations, &mut ())
             .unwrap();
         let step = caller_env.step(actions.clone()).unwrap();
         let next_observations = step.observations.clone();
         caller_agent
-            .learn_from_timesteps(&observations, actions, step)
+            .learn_from_timesteps(
+                SACModels::builder()
+                    .policy(&mut c_policy)
+                    .policy_optimizer(&mut c_popt)
+                    .critics(&mut c_critics)
+                    .critic_optimizers(&mut c_copts)
+                    .build(),
+                &observations,
+                actions,
+                step,
+            )
             .unwrap();
         observations = next_observations;
     }
     assert_eq!(caller_agent.optimization_steps, 1);
 
     let mut caller_parameters = Parameters(Vec::new());
-    caller_agent.policy().module().visit(&mut caller_parameters);
-    for critic in caller_agent.critics() {
-        critic.online_network().visit(&mut caller_parameters);
+    c_policy.module().visit(&mut caller_parameters);
+    for critic in &c_critics {
+        critic.online().visit(&mut caller_parameters);
     }
     assert_eq!(learned_parameters.0, caller_parameters.0);
 }
@@ -1001,34 +1231,49 @@ fn caller_collected_training_matches_learn() {
 fn integer_and_boolean_observations_reach_user_models_without_casting() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let policy = ProbabilisticPolicyModel::new(
+    let mut policy = ProbabilisticPolicyModel::new(
         IntegerModel {
             weight: Param::from_tensor(Tensor::zeros([1, 2], (&device, DType::F64))),
         },
         CategoricalDistribution,
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(IntegerModel {
+    let mut policy_opt = sgd();
+    let critics = vec![OnlineTarget::new(DiscreteVectorHeadCritic::new(
+        IntegerModel {
             weight: Param::from_tensor(Tensor::ones([1, 2], (&device, DType::F64))),
-        }))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(Discrete::new(2).unwrap())
-        .observation_space(Discrete::new(10).unwrap())
-        .dtype(DType::F64)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+        },
+    ))];
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                IntegerModel,
+                CategoricalDistribution,
+                (Tensor<2, Int>, Tensor<2>, Tensor<2>),
+            )>,
+            DiscreteVectorHeadCritic<IntegerModel>,
+            Tensor<2, Int>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.01)
+    .critic_learning_rates(vec![0.01])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(Discrete::new(2).unwrap())
+    .observation_space(Discrete::new(10).unwrap())
+    .dtype(DType::F64)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     let observations = Tensor::<2, Int>::from_data([[1i64], [2]], (&device, DType::I64));
-    assert_eq!(agent.act(&observations, &mut ()).unwrap().dims(), [2, 1]);
+    assert_eq!(
+        agent.act(&policy, &observations, &mut ()).unwrap().dims(),
+        [2, 1]
+    );
     let batch = SACOptimizationBatch {
         observations: observations.clone(),
         next_observations: observations,
@@ -1039,10 +1284,19 @@ fn integer_and_boolean_observations_reach_user_models_without_casting() {
         entropy_change_weights: Tensor::zeros([2, 1], (&device, DType::F64)),
     };
     agent
-        .optimize_actor(&batch, &ScheduleProgress::new(None).unwrap())
+        .optimize_actor(
+            &mut policy,
+            &mut policy_opt,
+            &critics,
+            &batch,
+            &ScheduleProgress::new(None).unwrap(),
+        )
         .unwrap();
     assert_eq!(
-        agent.compute_bellman_targets(&batch).unwrap().dtype(),
+        agent
+            .compute_bellman_targets(&policy, &critics, &batch)
+            .unwrap()
+            .dtype(),
         DType::F64
     );
 
@@ -1052,28 +1306,35 @@ fn integer_and_boolean_observations_reach_user_models_without_casting() {
         },
         CategoricalDistribution,
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(BooleanModel {
-            weight: Param::from_tensor(Tensor::ones([1, 2], &device)),
-        }))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap();
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.01)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(Discrete::new(2).unwrap())
-        .observation_space(BooleanSpace)
-        .training_horizon(4)
-        .build()
-        .unwrap();
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                BooleanModel,
+                CategoricalDistribution,
+                (Tensor<2, Bool>, Tensor<2>, Tensor<2>),
+            )>,
+            DiscreteVectorHeadCritic<BooleanModel>,
+            Tensor<2, Bool>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.01)
+    .critic_learning_rates(vec![0.01])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(Discrete::new(2).unwrap())
+    .observation_space(BooleanSpace)
+    .training_horizon(4)
+    .build()
+    .unwrap();
     assert_eq!(
         agent
             .act(
+                &policy,
                 &Tensor::<2, Bool>::from_data([[true], [false]], &device),
                 &mut (),
             )
@@ -1225,28 +1486,23 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
     ])
     .unwrap();
 
-    let policy = ProbabilisticPolicyModel::new(
+    let mut policy = ProbabilisticPolicyModel::new(
         crate::models::MaskedLogits::new(MixedTupleHead {
             weight: Param::from_tensor(Tensor::zeros([7, 3], &device)),
         }),
         CategoricalDistribution,
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(
-            crate::models::MaskedLogits::new(MixedTupleHead {
-                weight: Param::from_tensor(Tensor::ones([7, 3], &device)),
-            }),
-        ))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
+    let mut policy_opt = sgd();
+    let mut critics = vec![OnlineTarget::new(DiscreteVectorHeadCritic::new(
+        crate::models::MaskedLogits::new(MixedTupleHead {
+            weight: Param::from_tensor(Tensor::ones([7, 3], &device)),
+        }),
+    ))];
+    let mut critic_opts = vec![sgd()];
 
     let mut agent = SACAgent::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.05)
-        .critics(vec![critic])
+        .policy_learning_rate(0.05)
+        .critic_learning_rates(vec![0.05])
         .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -1257,7 +1513,18 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, 8).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut env,
+            8,
+        )
+        .unwrap();
     assert!(agent.optimization_steps > 0);
 }
 
@@ -1275,32 +1542,45 @@ fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
         }),
         CategoricalDistribution,
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(
-            crate::models::MaskedLogits::new(linear_model(1, 3, 0.1, &device)),
-        ))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
     let obs_space = crate::spaces::LegalActionMaskedObservationSpace::new(
         BoxSpace::new_unbounded([1, 1], &device),
         3,
     );
-    let mut agent = SACAgent::<_, _, _, Infallible>::builder()
-        .policy(biased_policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.05)
-        .critics(vec![critic])
-        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
-        .action_space(Discrete::new(3).unwrap())
-        .observation_space(obs_space)
-        .replay_capacity(16)
-        .batch_size(4)
-        .training_start(1_000)
-        .training_horizon(100)
-        .build()
-        .unwrap();
+    let mut agent = SACAgent::<
+        SACModelGroup<
+            ProbabilisticPolicyModel<(
+                crate::models::MaskedLogits<LinearModel>,
+                CategoricalDistribution,
+                (
+                    crate::observation_batch::LegalActionMaskedObservation<
+                        Tensor<2>,
+                        Tensor<2, Bool>,
+                    >,
+                    Tensor<2>,
+                    Tensor<2>,
+                ),
+            )>,
+            DiscreteVectorHeadCritic<crate::models::MaskedLogits<LinearModel>>,
+            crate::observation_batch::LegalActionMaskedObservation<Tensor<2>, Tensor<2, Bool>>,
+            Tensor<2, Int>,
+            Tensor<2>,
+            Tensor<3, Int>,
+        >,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .policy_learning_rate(0.05)
+    .critic_learning_rates(vec![0.05])
+    .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+    .action_space(Discrete::new(3).unwrap())
+    .observation_space(obs_space)
+    .replay_capacity(16)
+    .batch_size(4)
+    .training_start(1_000)
+    .training_horizon(100)
+    .build()
+    .unwrap();
 
     // Warmup must sample uniformly among legal actions {1, 2} (never 0, and both 1 and 2 appear).
     let mask_rows = [[false, true, true]; 32];
@@ -1309,7 +1589,7 @@ fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
         Tensor::<2, Bool>::from_data(TensorData::new(mask_rows.concat(), [32, 3]), &device),
     );
     let warmup_actions = agent
-        .act_for_training(&warmup_obs, &mut ())
+        .act_for_training(&biased_policy, &warmup_obs, &mut ())
         .unwrap()
         .into_data()
         .try_to_vec::<u32>()
@@ -1324,19 +1604,19 @@ fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
         Tensor::<2, Bool>::from_data([[true, false, false], [false, false, false]], &device),
     );
     assert!(matches!(
-        agent.act_for_training(&empty_mask_obs, &mut ()),
+        agent.act_for_training(&biased_policy, &empty_mask_obs, &mut ()),
         Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
             row: 1
         }))
     ));
     assert!(matches!(
-        agent.act(&empty_mask_obs, &mut ()),
+        agent.act(&biased_policy, &empty_mask_obs, &mut ()),
         Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
             row: 1
         }))
     ));
     assert!(matches!(
-        agent.act_deterministic(&empty_mask_obs),
+        agent.act_deterministic(&biased_policy, &empty_mask_obs),
         Err(SACError::SpaceError(SpaceError::EmptyLegalActionMask {
             row: 1
         }))
@@ -1426,22 +1706,19 @@ fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
     .unwrap();
 
     // Unequal initial legal logits and critic values ensure non-zero legal policy gradients.
-    let policy = ProbabilisticPolicyModel::new(
+    let mut policy = ProbabilisticPolicyModel::new(
         crate::models::MaskedLogits::new(LinearModel {
             weight: Param::from_tensor(Tensor::from_data([[0.25f32, 0.5, -0.5]], &device)),
         }),
         CategoricalDistribution,
     );
-    let critic = ActionValueCritic::builder()
-        .online_network(DiscreteVectorHeadCritic::new(
-            crate::models::MaskedLogits::new(LinearModel {
-                weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.2, 1.5]], &device)),
-            }),
-        ))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
+    let mut policy_opt = sgd();
+    let mut critics = vec![OnlineTarget::new(DiscreteVectorHeadCritic::new(
+        crate::models::MaskedLogits::new(LinearModel {
+            weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.2, 1.5]], &device)),
+        }),
+    ))];
+    let mut critic_opts = vec![sgd()];
 
     #[derive(Default)]
     struct FiniteCheckLogger {
@@ -1481,10 +1758,8 @@ fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
 
     let mut logger = FiniteCheckLogger::default();
     let mut agent = SACAgent::builder()
-        .policy(policy)
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(0.1)
-        .critics(vec![critic])
+        .policy_learning_rate(0.1)
+        .critic_learning_rates(vec![0.05])
         .entropy_configuration(SACEntropyConfiguration::fixed(2.0).unwrap())
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -1496,7 +1771,18 @@ fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, 8).unwrap();
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut env,
+            8,
+        )
+        .unwrap();
     assert!(agent.optimization_steps > 0);
 
     // Evaluate policy with an all-true mask on input `[1.0]` to read updated weights directly.
@@ -1504,8 +1790,7 @@ fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
         Tensor::<2>::ones([1, 1], &device),
         Tensor::<2, Bool>::from_data([[true, true, true]], &device),
     );
-    let updated_weights = agent
-        .policy
+    let updated_weights = policy
         .module()
         .forward(probe)
         .unwrap()
@@ -1555,20 +1840,6 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
         3,
     );
     let make_agent = |target_entropy: Option<f64>| {
-        let policy = ProbabilisticPolicyModel::new(
-            crate::models::MaskedLogits::new(LinearModel {
-                weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.0, 0.0]], &device)),
-            }),
-            CategoricalDistribution,
-        );
-        let critic = ActionValueCritic::builder()
-            .online_network(DiscreteVectorHeadCritic::new(
-                crate::models::MaskedLogits::new(linear_model(1, 3, 0.1, &device)),
-            ))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.05)
-            .build()
-            .unwrap();
         let entropy_config = match target_entropy {
             Some(target) => SACEntropyConfiguration::automatic_with_target_schedule(
                 Param::from_tensor(Tensor::zeros([1], &device)),
@@ -1584,21 +1855,49 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
             )
             .unwrap(),
         };
-        SACAgent::<_, _, _, Infallible>::builder()
-            .policy(policy)
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(0.05)
-            .critics(vec![critic])
-            .entropy_configuration(entropy_config)
-            .action_space(Discrete::new(3).unwrap())
-            .observation_space(obs_space.clone())
-            .replay_capacity(16)
-            .batch_size(2)
-            .training_start(2)
-            .training_horizon(8)
-            .build()
-            .unwrap()
+        SACAgent::<
+            SACModelGroup<
+                ProbabilisticPolicyModel<(
+                    crate::models::MaskedLogits<LinearModel>,
+                    CategoricalDistribution,
+                    (
+                        crate::observation_batch::LegalActionMaskedObservation<
+                            Tensor<2>,
+                            Tensor<2, Bool>,
+                        >,
+                        Tensor<2>,
+                        Tensor<2>,
+                    ),
+                )>,
+                DiscreteVectorHeadCritic<crate::models::MaskedLogits<LinearModel>>,
+                crate::observation_batch::LegalActionMaskedObservation<Tensor<2>, Tensor<2, Bool>>,
+                Tensor<2, Int>,
+                Tensor<2>,
+                Tensor<3, Int>,
+            >,
+            _,
+            _,
+            Infallible,
+        >::builder()
+        .policy_learning_rate(0.05)
+        .critic_learning_rates(vec![0.05])
+        .entropy_configuration(entropy_config)
+        .action_space(Discrete::new(3).unwrap())
+        .observation_space(obs_space.clone())
+        .replay_capacity(16)
+        .batch_size(2)
+        .training_start(2)
+        .training_horizon(8)
+        .build()
+        .unwrap()
     };
+
+    let policy = ProbabilisticPolicyModel::new(
+        crate::models::MaskedLogits::new(LinearModel {
+            weight: Param::from_tensor(Tensor::from_data([[0.0f32, 0.0, 0.0]], &device)),
+        }),
+        CategoricalDistribution,
+    );
 
     // Case 1: every row has exactly one legal action -> default target entropy is 0, so alpha stays at 1.0.
     let mut single_legal_agent = make_agent(None);
@@ -1610,7 +1909,7 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
     let single_weights = Tensor::<3>::from_data([[[0.0f32], [1.0], [0.0]]; 2], &device);
     let progress = ScheduleProgress::new(Some(1)).unwrap();
     let update = single_legal_agent
-        .optimize_temperature(&single_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(&policy, &single_obs, &zero_logs, &single_weights, &progress)
         .unwrap();
     assert!(
         update.target_entropy.unwrap().abs() < 1e-6,
@@ -1634,7 +1933,7 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
         Tensor::<2, Bool>::from_data([[false, true, false], [true, true, true]], &device),
     );
     let mixed_update = mixed_agent
-        .optimize_temperature(&mixed_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(&policy, &mixed_obs, &zero_logs, &single_weights, &progress)
         .unwrap();
     let expected_mixed = 0.5 * (0.98 * 1.0_f64.ln() + 0.98 * 3.0_f64.ln());
     assert!(
@@ -1646,7 +1945,7 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
     // Case 3: explicit target entropy schedule still takes precedence over the masked default.
     let mut explicit_agent = make_agent(Some(0.42));
     let explicit_update = explicit_agent
-        .optimize_temperature(&mixed_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(&policy, &mixed_obs, &zero_logs, &single_weights, &progress)
         .unwrap();
     assert!((explicit_update.target_entropy.unwrap() - 0.42).abs() < 1e-6);
 }

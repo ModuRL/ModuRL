@@ -28,35 +28,37 @@ metrics.
 The complete source is `crates/examples/examples/ddpg_mujoco.rs`. It contains
 four parts:
 
-1. An owned actor model.
-2. One `ActionValueCritic` with an owned online network and optimizer.
+1. A caller-owned `OnlineTarget` actor model and `ModuleOptimizer`.
+2. One `OnlineTarget` critic model and `ModuleOptimizer`.
 3. A bounded continuous action space and replay settings. Replay is stored on the
    model device unless the builder sets `.replay_device(..)`.
-4. A `DDPGAgent` that owns collection and optimization.
+4. A `DDPGAgent` that owns collection and optimization state and borrows models per call.
 
 ## Build the Actor and Critic
 
 The actor implements `Module` and `Forward<OS::Batch, Output = Tensor<A>>`.
 Observations may be any `ObservationBatch` (tensors, tuples, or custom batches); action rank `A` includes the batch axis.
-The agent creates a detached target actor automatically.
-`ActionValueCritic` creates its own detached target network.
+Wrapping each model in `OnlineTarget::new(...)` creates its detached target copy automatically.
 
 ```rust,ignore
+use burn::optim::ModuleOptimizer;
 use modurl::agents::action_value_critic::ScalarStateActionCritic;
 
-let online_actor = MLP::builder()
-    .input_size(observation_size)
-    .output_size(action_size)
-    .hidden_layer_sizes(vec![64, 64])
-    .activation(Relu)
-    .output_activation(Tanh)
-    .options((&device, DType::F32))
-    .build()?;
-let critic = ActionValueCritic::builder()
-    .online_network(ScalarStateActionCritic::new(online_critic))
-    .optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-    .learning_rate(1e-3)
-    .build()?;
+let mut actor = OnlineTarget::new(
+    MLP::builder()
+        .input_size(observation_size)
+        .output_size(action_size)
+        .hidden_layer_sizes(vec![64, 64])
+        .activation(Relu)
+        .output_activation(Tanh)
+        .options((&device, DType::F32))
+        .build()?,
+);
+let mut actor_optimizer =
+    AdamWConfig::new().with_weight_decay(0.0).init();
+let mut critic = OnlineTarget::new(ScalarStateActionCritic::new(online_critic));
+let mut critic_optimizer =
+    AdamWConfig::new().with_weight_decay(0.0).init();
 ```
 
 The critic receives an observation batch and actions `[batch_size, ...action_shape]`.
@@ -72,14 +74,13 @@ the optimizer minimizes the negative mean Q value.
 
 ## Assemble the Agent
 
-The builder accepts owned models and optimizers:
+The builder configures learning rates and replay/exploration settings; models
+and optimizers are passed mutably via `DDPGModels` on each `learn` call:
 
 ```rust,ignore
 let mut agent = DDPGAgent::builder()
-    .online_actor(online_actor)
-    .actor_optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
     .actor_learning_rate(1e-4)
-    .critic(critic)
+    .critic_learning_rate(1e-3)
     .action_space(action_space)
     .observation_space(observation_space)
     .gamma(0.99)
@@ -92,7 +93,13 @@ let mut agent = DDPGAgent::builder()
     .logger(&mut grapher)
     .build()?;
 
-agent.learn(&mut env, TOTAL_TIMESTEPS)?;
+let models = DDPGModels::builder()
+    .actor(&mut actor)
+    .actor_optimizer(&mut actor_optimizer)
+    .critic(&mut critic)
+    .critic_optimizer(&mut critic_optimizer)
+    .build();
+agent.learn(models, &mut env, TOTAL_TIMESTEPS)?;
 ```
 
 The `action_space` implements `ActionMap<A, A>` with Float actions.

@@ -41,16 +41,13 @@ mod getting_started {
             .expect("failed to build critic network");
 
         let optimizer_config = AdamWConfig::new();
-        let actor_optimizer = optimizer_config.init();
-        let critic_optimizer = optimizer_config.init();
+        let mut actor_optimizer = optimizer_config.init();
+        let mut critic_optimizer = optimizer_config.init();
 
-        let policy = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+        let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+        let mut critic = critic_network;
 
-        let network_info = SeparatePPONetwork::builder()
-            .actor_network(policy)
-            .critic_network(critic_network)
-            .actor_optimizer(actor_optimizer)
-            .critic_optimizer(critic_optimizer)
+        let network_config = SeparatePPOConfig::builder()
             .actor_learning_rate(3e-4)
             .critic_learning_rate(3e-4)
             .build()
@@ -59,7 +56,7 @@ mod getting_started {
         let mut agent = PPOAgent::builder()
             .action_space(action_space)
             .observation_space(observation_space)
-            .network_info(network_info)
+            .network_config(network_config)
             .batch_size(1024)
             .mini_batch_size(64)
             .clip_range(ConstantSchedule::new(0.2))
@@ -67,7 +64,15 @@ mod getting_started {
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 10_000).expect("PPO learning failed");
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .build();
+        agent
+            .learn(models, &mut env, 10_000)
+            .expect("PPO learning failed");
         println!("Training complete.");
     }
 
@@ -92,20 +97,20 @@ mod dqn {
         let env = VectorizedGymWrapper::new(envs).unwrap();
         let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
         let observation_space = env.observation_space();
-        let online_q_network = MLP::builder()
-            .input_size(observation_space.shape().as_leaf().unwrap()[0])
-            .output_size(env.action_space().get_possible_values())
-            .options((&device, DType::F32))
-            .hidden_layer_sizes(vec![64, 64])
-            .build()
-            .expect("failed to build the online Q-network");
-        let optimizer = AdamWConfig::new().init();
+        let mut q_network = OnlineTarget::new(
+            MLP::builder()
+                .input_size(observation_space.shape().as_leaf().unwrap()[0])
+                .output_size(env.action_space().get_possible_values())
+                .options((&device, DType::F32))
+                .hidden_layer_sizes(vec![64, 64])
+                .build()
+                .expect("failed to build the online Q-network"),
+        );
+        let mut optimizer = AdamWConfig::new().init();
 
         let mut agent = DQNAgent::builder()
             .action_space(env.action_space())
             .observation_space(observation_space)
-            .online_q_network(online_q_network)
-            .optimizer(optimizer)
             .learning_rate(2.5e-4)
             .replay_capacity(10_000)
             .batch_size(128)
@@ -120,7 +125,13 @@ mod dqn {
             .build()
             .expect("DQN configuration should be valid");
 
-        agent.learn(&mut env, 500_000).expect("DQN learning failed");
+        let models = QModels::builder()
+            .network(&mut q_network)
+            .optimizer(&mut optimizer)
+            .build();
+        agent
+            .learn(models, &mut env, 500_000)
+            .expect("DQN learning failed");
         println!("Training complete.");
     }
 
@@ -145,20 +156,20 @@ mod ddqn {
         let env = VectorizedGymWrapper::new(envs).unwrap();
         let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
         let observation_space = env.observation_space();
-        let online_q_network = MLP::builder()
-            .input_size(observation_space.shape().as_leaf().unwrap()[0])
-            .output_size(env.action_space().get_possible_values())
-            .options((&device, DType::F32))
-            .hidden_layer_sizes(vec![64, 64])
-            .build()
-            .expect("failed to build the online Q-network");
-        let optimizer = AdamWConfig::new().init();
+        let mut q_network = OnlineTarget::new(
+            MLP::builder()
+                .input_size(observation_space.shape().as_leaf().unwrap()[0])
+                .output_size(env.action_space().get_possible_values())
+                .options((&device, DType::F32))
+                .hidden_layer_sizes(vec![64, 64])
+                .build()
+                .expect("failed to build the online Q-network"),
+        );
+        let mut optimizer = AdamWConfig::new().init();
 
         let mut agent = DDQNAgent::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(observation_space)
-            .online_q_network(online_q_network)
-            .optimizer(optimizer)
             .learning_rate(2.5e-4)
             .replay_capacity(10_000)
             .batch_size(128)
@@ -173,8 +184,12 @@ mod ddqn {
             .build()
             .expect("DDQN configuration should be valid");
 
+        let models = QModels::builder()
+            .network(&mut q_network)
+            .optimizer(&mut optimizer)
+            .build();
         agent
-            .learn(&mut env, 500_000)
+            .learn(models, &mut env, 500_000)
             .expect("DDQN learning failed");
     }
     pub(super) fn compile_program() {
@@ -357,16 +372,13 @@ mod ppo_configuration {
             .expect("failed to build critic network");
 
         let optimizer_config = AdamWConfig::new();
-        let actor_optimizer = optimizer_config.init();
-        let critic_optimizer = optimizer_config.init();
+        let mut actor_optimizer = optimizer_config.init();
+        let mut critic_optimizer = optimizer_config.init();
 
-        let policy = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+        let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+        let mut critic = critic_network;
 
-        let network_info = SeparatePPONetwork::builder()
-            .actor_network(policy)
-            .critic_network(critic_network)
-            .actor_optimizer(actor_optimizer)
-            .critic_optimizer(critic_optimizer)
+        let network_config = SeparatePPOConfig::builder()
             .actor_learning_rate(3e-4)
             .critic_learning_rate(3e-4)
             .build()
@@ -375,7 +387,7 @@ mod ppo_configuration {
         let mut agent = PPOAgent::builder()
             .action_space(action_space)
             .observation_space(observation_space)
-            .network_info(network_info)
+            .network_config(network_config)
             .batch_size(2048)
             .mini_batch_size(64)
             .ent_coef(0.005)
@@ -385,7 +397,15 @@ mod ppo_configuration {
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 120_000).expect("PPO learning failed");
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .build();
+        agent
+            .learn(models, &mut env, 120_000)
+            .expect("PPO learning failed");
         println!("Training complete.");
     }
 

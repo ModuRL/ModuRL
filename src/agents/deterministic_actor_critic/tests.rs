@@ -180,20 +180,41 @@ fn linear_model(weights: &[f64], device: &Device, dtype: DType) -> LinearModel {
     }
 }
 
-fn critic(
-    device: &Device,
-    dtype: DType,
-) -> ActionValueCritic<ScalarStateActionCritic<LinearModel>> {
-    ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(linear_model(
-            &[0.5, 1.0],
-            device,
-            dtype,
-        )))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.01)
-        .build()
-        .unwrap()
+fn critic(device: &Device, dtype: DType) -> OnlineTarget<ScalarStateActionCritic<LinearModel>> {
+    OnlineTarget::new(ScalarStateActionCritic::new(linear_model(
+        &[0.5, 1.0],
+        device,
+        dtype,
+    )))
+}
+
+struct TestModels {
+    actor: OnlineTarget<LinearModel>,
+    actor_optimizer: ModuleOptimizer,
+    critics: Vec<OnlineTarget<ScalarStateActionCritic<LinearModel>>>,
+    critic_optimizers: Vec<ModuleOptimizer>,
+}
+
+impl TestModels {
+    fn new(device: &Device, dtype: DType) -> Self {
+        Self {
+            actor: OnlineTarget::new(linear_model(&[0.25], device, dtype)),
+            actor_optimizer: SgdConfig::new().init(),
+            critics: vec![critic(device, dtype), critic(device, dtype)],
+            critic_optimizers: vec![SgdConfig::new().init(), SgdConfig::new().init()],
+        }
+    }
+
+    fn as_models(
+        &mut self,
+    ) -> DeterministicActorCriticModels<'_, LinearModel, ScalarStateActionCritic<LinearModel>> {
+        DeterministicActorCriticModels {
+            actor: &mut self.actor,
+            actor_optimizer: &mut self.actor_optimizer,
+            critics: &mut self.critics,
+            critic_optimizers: &mut self.critic_optimizers,
+        }
+    }
 }
 
 type TestAgent = DeterministicActorCriticAgent<
@@ -206,10 +227,8 @@ type TestAgent = DeterministicActorCriticAgent<
 
 fn agent(device: &Device, dtype: DType, interval: usize) -> TestAgent {
     DeterministicActorCriticAgent::builder()
-        .online_actor(linear_model(&[0.25], device, dtype))
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(Arc::new(0.01))
-        .critics(vec![critic(device, dtype), critic(device, dtype)])
+        .critic_learning_rates(vec![Arc::new(0.01), Arc::new(0.01)])
         .strategy(TestStrategy {
             interval,
             noise: 0.0,
@@ -350,6 +369,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
     for dtype in [DType::F32, DType::F64] {
         let device = Device::flex().autodiff();
         let mut agent = agent(&device, dtype, 1);
+        let mut test_models = TestModels::new(&device, dtype);
         let batch = DeterministicBatch {
             observations: Tensor::from_data([[1.0f64], [2.0]], (&device, dtype)),
             next_observations: Tensor::from_data([[2.0f64], [3.0]], (&device, dtype)),
@@ -357,48 +377,64 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
             rewards: Tensor::from_data([[1.0f64], [2.0]], (&device, dtype)),
             terminated: Tensor::from_data([[false], [true]], &device),
         };
-        let targets = agent.bellman_targets(&batch).unwrap();
+        let mut models = test_models.as_models();
+        agent.validate_train_models(&models).unwrap();
+        let targets = agent.bellman_targets(&models, &batch).unwrap();
         assert_eq!(targets.dtype(), dtype);
         assert!(!targets.is_require_grad());
         for (actual, expected) in numbers(targets.clone()).into_iter().zip([2.35, 2.0]) {
             assert!((actual - expected).abs() < 1e-6);
         }
-        let actor_before = agent.online_actor.weight.val().into_data();
+        let actor_before = models.actor.online().weight.val().into_data();
         let critic_before = numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
-                .unwrap(),
+            ActionValueCriticNetwork::<_, 2, 3>::replay_values(
+                models.critics[0].online(),
+                &batch.observations,
+                &batch.actions,
+            )
+            .unwrap(),
         );
         let progress = ScheduleProgress::new(None).unwrap();
-        let critic_update = agent.optimize_critics(&batch, &targets, &progress).unwrap();
+        let critic_update = agent
+            .optimize_critics(&mut models, &batch, &targets, &progress)
+            .unwrap();
         let expected_loss =
             ((critic_before[0] - 2.35).powi(2) + (critic_before[1] - 2.0).powi(2)) / 2.0;
         assert!((numbers(critic_update.losses[0].clone())[0] - expected_loss).abs() < 1e-6);
-        assert_eq!(agent.online_actor.weight.val().into_data(), actor_before);
+        assert_eq!(models.actor.online().weight.val().into_data(), actor_before);
         let before = numbers(
-            agent.critics[0]
-                .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
-                .unwrap(),
+            ActionValueCriticNetwork::<_, 2, 3>::replay_values(
+                models.critics[0].online(),
+                &batch.observations,
+                &batch.actions,
+            )
+            .unwrap(),
         );
         let actor_update = agent
-            .optimize_actor(&batch.observations, &progress)
+            .optimize_actor(&mut models, &batch.observations, &progress)
             .unwrap();
         assert_eq!(actor_update.loss.dims(), [1]);
-        assert_ne!(agent.online_actor.weight.val().into_data(), actor_before);
+        assert_ne!(models.actor.online().weight.val().into_data(), actor_before);
         assert_eq!(
             numbers(
-                agent.critics[0]
-                    .online_replay_values::<_, 2, 3>(&batch.observations, &batch.actions)
-                    .unwrap()
+                ActionValueCriticNetwork::<_, 2, 3>::replay_values(
+                    models.critics[0].online(),
+                    &batch.observations,
+                    &batch.actions,
+                )
+                .unwrap()
             ),
             before
         );
-        assert_eq!(agent.target_actor.weight.val().into_data(), actor_before);
-        agent.update_targets().unwrap();
-        assert_eq!(agent.target_actor.weight.id, agent.online_actor.weight.id);
-        assert!(!agent.target_actor.weight.val().is_require_grad());
-        let expected = 0.25 * numbers(agent.online_actor.weight.val())[0] + 0.75 * 0.25;
-        assert!((numbers(agent.target_actor.weight.val())[0] - expected).abs() < 1e-6);
+        assert_eq!(models.actor.target().weight.val().into_data(), actor_before);
+        agent.update_targets(&mut models).unwrap();
+        assert_eq!(
+            models.actor.target().weight.id,
+            models.actor.online().weight.id
+        );
+        assert!(!models.actor.target().weight.val().is_require_grad());
+        let expected = 0.25 * numbers(models.actor.online().weight.val())[0] + 0.75 * 0.25;
+        assert!((numbers(models.actor.target().weight.val())[0] - expected).abs() < 1e-6);
     }
 }
 
@@ -407,6 +443,7 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
     let mut agent = agent(&device, DType::F64, 2);
+    let mut test_models = TestModels::new(&device, DType::F64);
     agent.actor_learning_rate_schedule =
         Arc::new(|progress: f64| if progress >= 0.2 { 0.02 } else { 0.01 });
     let env_device = device.clone().without_autodiff();
@@ -424,9 +461,11 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
     ])
     .unwrap();
     let mut env = OutputMapMultiGymWrapper::new(env, Ok, f64_rewards);
-    let initial = agent.target_actor.weight.val().into_data();
+    let initial = test_models.actor.target().weight.val().into_data();
     let mut logger = Logger::default();
-    agent.learn(&mut env, 4, &mut logger).unwrap();
+    agent
+        .learn(test_models.as_models(), &mut env, 4, &mut logger)
+        .unwrap();
     assert_eq!(agent.schedule_progress.elapsed_steps(), 4);
     assert_eq!(logger.updates, [2, 4]);
     assert_eq!(logger.actor_updated, [false, true]);
@@ -437,7 +476,7 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
         [(4.0, 2, true, false, 3), (4.0, 2, false, true, 4)]
     );
     assert_eq!(logger.replay_lengths, [2, 4]);
-    assert_ne!(agent.target_actor.weight.val().into_data(), initial);
+    assert_ne!(test_models.actor.target().weight.val().into_data(), initial);
     assert_eq!(agent.get_action_space().shape().as_leaf().unwrap(), [1]);
     assert_eq!(
         agent.get_observation_space().shape().as_leaf().unwrap(),
@@ -459,7 +498,9 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
             .collect::<Vec<_>>(),
         [true, false]
     );
-    agent.learn(&mut env, 2, &mut logger).unwrap();
+    agent
+        .learn(test_models.as_models(), &mut env, 2, &mut logger)
+        .unwrap();
     assert_eq!(logger.updates, [2, 4, 6]);
     assert_eq!(logger.actor_learning_rates, [None, Some(0.02), None]);
     assert_eq!(logger.actor_updated, [false, true, false]);
@@ -472,7 +513,7 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
     });
     let mut single = OutputMapMultiGymWrapper::new(single, Ok, f64_rewards);
     assert!(matches!(
-        agent.learn(&mut single, 1, &mut logger),
+        agent.learn(test_models.as_models(), &mut single, 1, &mut logger),
         Err(DeterministicActorCriticError::ReplayStorageError(
             DeterministicReplayError::Storage(ReplayStorageError::EnvironmentCountMismatch {
                 expected: 2,
@@ -502,23 +543,42 @@ fn caller_collected_steps_reject_length_mismatches_and_recover() {
     ])
     .unwrap();
     let mut agent = agent(&device, DType::F64, 2);
+    let mut test_models = TestModels::new(&device, DType::F64);
     let mut logger = Logger::default();
 
     let observations = env.reset().unwrap();
-    let actions = agent.act(&observations).unwrap().without_autodiff();
+    let actions = agent
+        .act(test_models.actor.online(), &observations)
+        .unwrap()
+        .without_autodiff();
     let mut bad_step = env.step(actions.clone()).unwrap();
     bad_step.terminated.pop();
     assert!(
         agent
-            .learn_from_timesteps(&observations, actions.clone(), bad_step, &mut logger,)
+            .learn_from_timesteps(
+                test_models.as_models(),
+                &observations,
+                actions.clone(),
+                bad_step,
+                &mut logger,
+            )
             .is_err()
     );
 
     let observations = env.reset().unwrap();
-    let actions = agent.act(&observations).unwrap().without_autodiff();
+    let actions = agent
+        .act(test_models.actor.online(), &observations)
+        .unwrap()
+        .without_autodiff();
     let step = env.step(actions.clone()).unwrap();
     assert!(matches!(
-        agent.learn_from_timesteps(&observations, actions.clone(), step.clone(), &mut logger),
+        agent.learn_from_timesteps(
+            test_models.as_models(),
+            &observations,
+            actions.clone(),
+            step.clone(),
+            &mut logger
+        ),
         Err(DeterministicActorCriticError::ReplayStorageError(
             DeterministicReplayError::Storage(ReplayStorageError::DTypeMismatch {
                 field: "rewards",
@@ -530,6 +590,7 @@ fn caller_collected_steps_reject_length_mismatches_and_recover() {
     assert_eq!(agent.schedule_progress.elapsed_steps(), 0);
     agent
         .learn_from_timesteps(
+            test_models.as_models(),
             &observations,
             actions,
             f64_rewards(step).unwrap(),
@@ -729,55 +790,75 @@ fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
         device: device.clone().without_autodiff(),
         malformed: false,
     };
-    let mut agent = DeterministicActorCriticAgent::<_, _, _, _, Infallible>::builder()
-        .online_actor(BooleanActor {
-            weight: Param::from_tensor(Tensor::from_data([[0.25f64]], (&device, DType::F64))),
-        })
-        .actor_optimizer(SgdConfig::new().init())
-        .actor_learning_rate(Arc::new(0.01))
-        .critics(vec![
-            ActionValueCritic::builder()
-                .online_network(BooleanCritic {
-                    weight: Param::from_tensor(Tensor::from_data(
-                        [[0.5f64], [1.0]],
-                        (&device, DType::F64),
-                    )),
-                })
-                .optimizer(SgdConfig::new().init())
-                .learning_rate(0.01)
-                .build()
-                .unwrap(),
-        ])
-        .strategy(TestStrategy {
-            interval: 1,
-            noise: 0.0,
-            clip: 0.0,
-        })
-        .action_space(env.action_space())
-        .observation_space(BooleanSpace)
-        .replay_device(Device::cpu())
-        .dtype(DType::F64)
-        .replay_capacity(8)
-        .batch_size(2)
-        .training_horizon(10)
-        .training_start(0)
-        .exploration_noise(0.0)
-        .build()
-        .unwrap();
+    let mut actor = OnlineTarget::new(BooleanActor {
+        weight: Param::from_tensor(Tensor::from_data([[0.25f64]], (&device, DType::F64))),
+    });
+    let mut actor_opt = SgdConfig::new().init();
+    let mut critics = vec![OnlineTarget::new(BooleanCritic {
+        weight: Param::from_tensor(Tensor::from_data([[0.5f64], [1.0]], (&device, DType::F64))),
+    })];
+    let mut critic_opts = vec![SgdConfig::new().init()];
+    let mut agent = DeterministicActorCriticAgent::<
+        DeterministicActorCriticModelGroup<
+            BooleanActor,
+            BooleanCritic,
+            Tensor<3, Bool>,
+            Tensor<2>,
+            Tensor<3>,
+        >,
+        _,
+        _,
+        _,
+        Infallible,
+    >::builder()
+    .actor_learning_rate(Arc::new(0.01))
+    .critic_learning_rates(vec![Arc::new(0.01)])
+    .strategy(TestStrategy {
+        interval: 1,
+        noise: 0.0,
+        clip: 0.0,
+    })
+    .action_space(env.action_space())
+    .observation_space(BooleanSpace)
+    .replay_device(Device::cpu())
+    .dtype(DType::F64)
+    .replay_capacity(8)
+    .batch_size(2)
+    .training_horizon(10)
+    .training_start(0)
+    .exploration_noise(0.0)
+    .build()
+    .unwrap();
     let observations = env.reset().unwrap();
     assert_eq!(
-        numbers(agent.act_deterministic(&observations).unwrap()),
+        numbers(
+            agent
+                .act_deterministic(actor.online(), &observations)
+                .unwrap()
+        ),
         [0.25, 0.0]
     );
-    let actor_before = agent.online_actor.weight.val().into_data();
+    let actor_before = actor.online().weight.val().into_data();
     struct Silent;
     impl DeterministicActorCriticLogger for Silent {
         fn log_update(&mut self, _entry: &DeterministicActorCriticLogEntry) {}
 
         fn log_collection(&mut self, _entry: &DeterministicActorCriticCollectionLogEntry) {}
     }
-    agent.learn(&mut env, 2, &mut Silent).unwrap();
-    assert_ne!(agent.online_actor.weight.val().into_data(), actor_before);
+    agent
+        .learn(
+            DeterministicActorCriticModels {
+                actor: &mut actor,
+                actor_optimizer: &mut actor_opt,
+                critics: &mut critics,
+                critic_optimizers: &mut critic_opts,
+            },
+            &mut env,
+            2,
+            &mut Silent,
+        )
+        .unwrap();
+    assert_ne!(actor.online().weight.val().into_data(), actor_before);
     let batch = agent
         .replay
         .as_mut()
@@ -810,7 +891,17 @@ fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
     let elapsed = agent.schedule_progress.elapsed_steps();
     env.malformed = true;
     assert!(matches!(
-        agent.learn(&mut env, 2, &mut Silent),
+        agent.learn(
+            DeterministicActorCriticModels {
+                actor: &mut actor,
+                actor_optimizer: &mut actor_opt,
+                critics: &mut critics,
+                critic_optimizers: &mut critic_opts,
+            },
+            &mut env,
+            2,
+            &mut Silent,
+        ),
         Err(DeterministicActorCriticError::Shape {
             field: "terminal observations",
             ..
@@ -825,26 +916,30 @@ fn builder_and_actions_reject_invalid_contracts() {
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
     let build = |rate, dtype| {
-        DeterministicActorCriticAgent::<_, _, _, _, Infallible>::builder()
-            .online_actor(linear_model(&[0.25], &device, DType::F32))
-            .actor_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(Arc::new(rate))
-            .critics(vec![critic(&device, DType::F32)])
-            .strategy(TestStrategy {
-                interval: 1,
-                noise: 0.0,
-                clip: 0.0,
-            })
-            .action_space(BoxSpace::new_with_universal_bounds(
-                [1, 1],
-                -1.0,
-                1.0,
-                &device,
-            ))
-            .observation_space(BoxSpace::new_unbounded([1, 1], &device))
-            .dtype(dtype)
-            .training_horizon(10)
-            .build()
+        DeterministicActorCriticAgent::<
+            DeterministicActorCriticModelGroup<LinearModel, ScalarStateActionCritic<LinearModel>>,
+            _,
+            _,
+            _,
+            Infallible,
+        >::builder()
+        .actor_learning_rate(Arc::new(rate))
+        .critic_learning_rates(vec![Arc::new(0.01)])
+        .strategy(TestStrategy {
+            interval: 1,
+            noise: 0.0,
+            clip: 0.0,
+        })
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(BoxSpace::new_unbounded([1, 1], &device))
+        .dtype(dtype)
+        .training_horizon(10)
+        .build()
     };
     for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
@@ -870,16 +965,17 @@ fn builder_and_actions_reject_invalid_contracts() {
         space_storage_shape::<2>("action", Shape::Leaf(vec![0]), 8),
         Err(DeterministicActorCriticConfigurationError::ZeroItemDimension { .. })
     ));
-    let agent = agent(&device, DType::F32, 1);
+    let mut agent = agent(&device, DType::F32, 1);
+    let actor = linear_model(&[0.25], &device, DType::F32);
     assert!(matches!(
-        agent.act(&Tensor::zeros([2, 2], &device)),
+        agent.act(&actor, &Tensor::zeros([2, 2], &device)),
         Err(DeterministicActorCriticError::Shape {
             field: "observations",
             ..
         })
     ));
     assert!(matches!(
-        agent.act(&Tensor::zeros([0, 1], &device)),
+        agent.act(&actor, &Tensor::zeros([0, 1], &device)),
         Err(DeterministicActorCriticError::EmptyBatch)
     ));
     assert!(matches!(
@@ -1108,26 +1204,25 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
         ])
         .unwrap()
     };
-    let make_actor = || MixedTupleActor {
-        weight: Param::from_tensor(Tensor::full([7, 1], 0.1, &device)),
+    let make_actor = || {
+        OnlineTarget::new(MixedTupleActor {
+            weight: Param::from_tensor(Tensor::full([7, 1], 0.1, &device)),
+        })
     };
     let make_critic = || {
-        ActionValueCritic::builder()
-            .online_network(MixedTupleCritic {
-                weight: Param::from_tensor(Tensor::full([8, 1], 0.2, &device)),
-            })
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.05)
-            .build()
-            .unwrap()
+        OnlineTarget::new(MixedTupleCritic {
+            weight: Param::from_tensor(Tensor::full([8, 1], 0.2, &device)),
+        })
     };
 
     let mut ddpg_env = make_env();
+    let mut ddpg_actor = make_actor();
+    let mut ddpg_actor_opt = SgdConfig::new().init();
+    let mut ddpg_critic = make_critic();
+    let mut ddpg_critic_opt = SgdConfig::new().init();
     let mut ddpg = DDPGAgent::builder()
-        .online_actor(make_actor())
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.05)
-        .critic(make_critic())
+        .critic_learning_rate(0.05)
         .action_space(ddpg_env.action_space())
         .observation_space(ddpg_env.observation_space())
         .exploration_noise(0.0)
@@ -1142,15 +1237,27 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
     saved.set_elapsed_steps(4);
     ddpg.set_schedule_progress(saved);
     assert_eq!(ddpg.schedule_progress(), saved);
-    ddpg.learn(&mut ddpg_env, 8).unwrap();
+    ddpg.learn(
+        super::ddpg::DDPGModels::builder()
+            .actor(&mut ddpg_actor)
+            .actor_optimizer(&mut ddpg_actor_opt)
+            .critic(&mut ddpg_critic)
+            .critic_optimizer(&mut ddpg_critic_opt)
+            .build(),
+        &mut ddpg_env,
+        8,
+    )
+    .unwrap();
     assert_eq!(ddpg.schedule_progress().get_elapsed_fraction(), 0.75);
 
     let mut td3_env = make_env();
+    let mut td3_actor = make_actor();
+    let mut td3_actor_opt = SgdConfig::new().init();
+    let mut td3_critics = vec![make_critic(), make_critic()];
+    let mut td3_critic_opts = vec![SgdConfig::new().init(), SgdConfig::new().init()];
     let mut td3 = TD3Agent::builder()
-        .online_actor(make_actor())
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.05)
-        .critics(vec![make_critic(), make_critic()])
+        .critic_learning_rates(vec![0.05, 0.05])
         .action_space(td3_env.action_space())
         .observation_space(td3_env.observation_space())
         .exploration_noise(0.0)
@@ -1163,33 +1270,39 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
         .unwrap();
     td3.set_schedule_progress(saved);
     assert_eq!(td3.schedule_progress(), saved);
-    td3.learn(&mut td3_env, 8).unwrap();
+    td3.learn(
+        super::td3::TD3Models::builder()
+            .actor(&mut td3_actor)
+            .actor_optimizer(&mut td3_actor_opt)
+            .critics(&mut td3_critics)
+            .critic_optimizers(&mut td3_critic_opts)
+            .build(),
+        &mut td3_env,
+        8,
+    )
+    .unwrap();
     assert_eq!(td3.schedule_progress().get_elapsed_fraction(), 0.75);
 }
 
 #[test]
 fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
-    use super::ddpg::DDPGAgent;
+    use super::ddpg::{DDPGAgent, DDPGModels};
     use crate::agents::Agent;
     use crate::gym::MultiGymStepInfo;
 
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let critic = ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(linear_model(
-            &[0.5, 0.5],
-            &device,
-            DType::F32,
-        )))
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
+    let mut actor = OnlineTarget::new(linear_model(&[0.25], &device, DType::F32));
+    let mut actor_opt = SgdConfig::new().init();
+    let mut critic = OnlineTarget::new(ScalarStateActionCritic::new(linear_model(
+        &[0.5, 0.5],
+        &device,
+        DType::F32,
+    )));
+    let mut critic_opt = SgdConfig::new().init();
     let mut ddpg = DDPGAgent::<_, BoxSpace<2>, BoxSpace<2>, Infallible, ()>::builder()
-        .online_actor(linear_model(&[0.25], &device, DType::F32))
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.05)
-        .critic(critic)
+        .critic_learning_rate(0.05)
         .action_space(BoxSpace::new_with_universal_bounds(
             [1, 1],
             -1.0,
@@ -1218,8 +1331,18 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
         terminal_observations: vec![None],
     };
     assert!(
-        ddpg.learn_from_timesteps(&bad_observations, bad_actions, bad_step)
-            .is_err()
+        ddpg.learn_from_timesteps(
+            DDPGModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_opt)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_opt)
+                .build(),
+            &bad_observations,
+            bad_actions,
+            bad_step,
+        )
+        .is_err()
     );
 
     // Retry with a different environment count (2) and valid F32 observations to verify neither
@@ -1236,12 +1359,22 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
         infos: vec![(), ()],
         terminal_observations: vec![None, None],
     };
-    ddpg.learn_from_timesteps(&good_observations, actions, good_step)
-        .unwrap();
+    ddpg.learn_from_timesteps(
+        DDPGModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build(),
+        &good_observations,
+        actions,
+        good_step,
+    )
+    .unwrap();
 
     // Once replay is initialized with F32 observations, action selection must reject F64 inputs.
     assert!(matches!(
-        ddpg.act(&bad_observations, &mut ()),
+        ddpg.act(actor.online(), &bad_observations, &mut ()),
         Err(DeterministicActorCriticError::DType {
             field: "observations",
             expected: DType::F32,
@@ -1413,21 +1546,17 @@ fn act_checks_custom_observation_dtype_without_single_row_write_check() {
 
     let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
     let device = Device::flex().autodiff();
-    let critic = ActionValueCritic::builder()
-        .online_network(EvenCritic {
-            inner: linear_model(&[0.5, 0.5], &device, DType::F32),
-        })
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
+    let mut actor = OnlineTarget::new(EvenActor {
+        inner: linear_model(&[0.25], &device, DType::F32),
+    });
+    let mut actor_opt = SgdConfig::new().init();
+    let mut critic = OnlineTarget::new(EvenCritic {
+        inner: linear_model(&[0.5, 0.5], &device, DType::F32),
+    });
+    let mut critic_opt = SgdConfig::new().init();
     let mut ddpg = DDPGAgent::<_, EvenWriteSpace, BoxSpace<2>, Infallible, ()>::builder()
-        .online_actor(EvenActor {
-            inner: linear_model(&[0.25], &device, DType::F32),
-        })
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.05)
-        .critic(critic)
+        .critic_learning_rate(0.05)
         .action_space(BoxSpace::new_with_universal_bounds(
             [1, 1],
             -1.0,
@@ -1454,16 +1583,32 @@ fn act_checks_custom_observation_dtype_without_single_row_write_check() {
         infos: vec![(), ()],
         terminal_observations: vec![None, None],
     };
-    ddpg.learn_from_timesteps(&obs_f32, actions, step).unwrap();
+    ddpg.learn_from_timesteps(
+        super::ddpg::DDPGModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build(),
+        &obs_f32,
+        actions,
+        step,
+    )
+    .unwrap();
 
     // Even though `EvenWriteBatch::validate_assign_rows` rejects 1-row writes, `act` must accept
     // matching F32 observations (and still reject mismatched F64 observations).
     let single_f32 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F32)));
-    assert_eq!(ddpg.act(&single_f32, &mut ()).unwrap().dims(), [1, 1]);
+    assert_eq!(
+        ddpg.act(actor.online(), &single_f32, &mut ())
+            .unwrap()
+            .dims(),
+        [1, 1]
+    );
 
     let single_f64 = EvenWriteBatch(Tensor::<2>::ones([1, 1], (&device, DType::F64)));
     assert!(matches!(
-        ddpg.act(&single_f64, &mut ()),
+        ddpg.act(actor.online(), &single_f64, &mut ()),
         Err(DeterministicActorCriticError::DType {
             field: "observations",
             expected: DType::F32,
@@ -1567,21 +1712,17 @@ fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
     assert_eq!(cpu_bool.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
     cpu_bool.validate_dtypes_match(&flex_bool).unwrap();
 
-    let critic = ActionValueCritic::builder()
-        .online_network(BoolCritic {
-            inner: linear_model(&[0.5, 0.5], &opt_device, DType::F32),
-        })
-        .optimizer(SgdConfig::new().init())
-        .learning_rate(0.05)
-        .build()
-        .unwrap();
+    let mut actor = OnlineTarget::new(BoolActor {
+        inner: linear_model(&[0.25], &opt_device, DType::F32),
+    });
+    let mut actor_opt = SgdConfig::new().init();
+    let mut critic = OnlineTarget::new(BoolCritic {
+        inner: linear_model(&[0.5, 0.5], &opt_device, DType::F32),
+    });
+    let mut critic_opt = SgdConfig::new().init();
     let mut ddpg = DDPGAgent::<_, BoolSpace, BoxSpace<2>, Infallible, ()>::builder()
-        .online_actor(BoolActor {
-            inner: linear_model(&[0.25], &opt_device, DType::F32),
-        })
-        .actor_optimizer(SgdConfig::new().init())
         .actor_learning_rate(0.05)
-        .critic(critic)
+        .critic_learning_rate(0.05)
         .action_space(BoxSpace::new_with_universal_bounds(
             [1, 1],
             -1.0,
@@ -1608,8 +1749,28 @@ fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
         infos: vec![(), ()],
         terminal_observations: vec![None, None],
     };
-    ddpg.learn_from_timesteps(&flex_bool, actions, step)
-        .unwrap();
-    assert_eq!(ddpg.act_deterministic(&flex_bool).unwrap().dims(), [2, 1]);
-    assert_eq!(ddpg.act(&flex_bool, &mut ()).unwrap().dims(), [2, 1]);
+    ddpg.learn_from_timesteps(
+        super::ddpg::DDPGModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build(),
+        &flex_bool,
+        actions,
+        step,
+    )
+    .unwrap();
+    assert_eq!(
+        ddpg.act_deterministic(actor.online(), &flex_bool)
+            .unwrap()
+            .dims(),
+        [2, 1]
+    );
+    assert_eq!(
+        ddpg.act(actor.online(), &flex_bool, &mut ())
+            .unwrap()
+            .dims(),
+        [2, 1]
+    );
 }

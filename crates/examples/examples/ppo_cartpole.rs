@@ -57,10 +57,11 @@ fn ppo_cartpole() {
         .unwrap();
     // Optimizers: both with lr=3e-4
     let config = AdamWConfig::new().with_weight_decay(0.01);
-    let actor_optimizer = config.init();
+    let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut actor_optimizer = config.init();
 
     // Critic network: 2x64, tanh activation
-    let critic_network = MLP::builder()
+    let mut critic = MLP::builder()
         .input_size(observation_space.shape().as_leaf().unwrap()[0])
         .output_size(1)
         .options((&device, DTYPE))
@@ -73,18 +74,11 @@ fn ppo_cartpole() {
         .build()
         .unwrap();
 
-    let critic_optimizer = config.init();
+    let mut critic_optimizer = config.init();
 
     let mut logger = PPOGrapher::new();
 
-    let ppo_network_info = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            actor_network,
-            CategoricalDistribution,
-        ))
-        .critic_network(critic_network)
-        .actor_optimizer(actor_optimizer)
-        .critic_optimizer(critic_optimizer)
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(3e-4)
         .critic_learning_rate(3e-4)
         .build()
@@ -95,7 +89,7 @@ fn ppo_cartpole() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(ppo_network_info)
+        .network_config(network_config)
         .batch_size(2048)
         .mini_batch_size(64)
         .normalize_advantage(true)
@@ -111,7 +105,13 @@ fn ppo_cartpole() {
         .build()
         .unwrap();
 
-    agent.learn(&mut vec_env, 100_000).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut vec_env, 100_000).unwrap();
 
     logger.display();
 }

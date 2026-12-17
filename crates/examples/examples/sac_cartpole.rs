@@ -50,24 +50,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let observation_space = env.observation_space();
     let observation_size = observation_space.shape().as_leaf().unwrap()[0];
     let action_count = action_space.get_possible_values();
-    let policy = ProbabilisticPolicyModel::new(
+    let mut policy = ProbabilisticPolicyModel::new(
         sac_mlp(observation_size, action_count, 0.01, &device)?,
         CategoricalDistribution,
     );
+    let mut policy_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
     let mut critics = Vec::new();
+    let mut critic_optimizers = Vec::new();
     for _ in 0..2 {
-        critics.push(
-            ActionValueCritic::builder()
-                .online_network(DiscreteVectorHeadCritic::new(sac_mlp(
-                    observation_size,
-                    action_count,
-                    1.0,
-                    &device,
-                )?))
-                .optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-                .learning_rate(3e-4)
-                .build()?,
-        );
+        critics.push(OnlineTarget::new(DiscreteVectorHeadCritic::new(sac_mlp(
+            observation_size,
+            action_count,
+            1.0,
+            &device,
+        )?)));
+        critic_optimizers.push(AdamWConfig::new().with_weight_decay(0.0).init());
     }
     let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
         Param::from_tensor(Tensor::zeros([1], (&device, DTYPE))),
@@ -78,10 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut grapher = SACGrapher::new();
     let mut agent = SACAgent::builder()
         .dtype(DTYPE)
-        .policy(policy)
-        .actor_optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-        .actor_learning_rate(3e-4)
-        .critics(critics)
+        .policy_learning_rate(3e-4)
+        .critic_learning_rates(vec![3e-4, 3e-4])
         .entropy_configuration(entropy)
         .action_space(action_space)
         .observation_space(observation_space)
@@ -92,7 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .training_horizon(total_timesteps)
         .logger(&mut grapher)
         .build()?;
-    agent.learn(&mut env, total_timesteps)?;
+    let models = SACModels::builder()
+        .policy(&mut policy)
+        .policy_optimizer(&mut policy_optimizer)
+        .critics(&mut critics)
+        .critic_optimizers(&mut critic_optimizers)
+        .build();
+    agent.learn(models, &mut env, total_timesteps)?;
     grapher.display();
     Ok(())
 }

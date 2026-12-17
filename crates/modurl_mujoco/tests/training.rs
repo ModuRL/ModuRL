@@ -88,14 +88,12 @@ fn a2c_trains_with_mujoco_and_time_limit_truncations() {
     let device = Device::flex().autodiff();
     let mut environments =
         DeviceMultiGymWrapper::new(environments(), Device::flex(), device.clone());
-    let networks = SeparateA2CNetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            model(12, &device),
-            GaussianDistribution::default(),
-        ))
-        .critic_network(model(1, &device))
-        .actor_optimizer(SgdConfig::new().init())
-        .critic_optimizer(SgdConfig::new().init())
+    let mut actor =
+        ProbabilisticPolicyModel::new(model(12, &device), GaussianDistribution::default());
+    let mut critic = model(1, &device);
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critic_optimizer = SgdConfig::new().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(1e-3)
         .critic_learning_rate(1e-3)
         .build()
@@ -104,13 +102,19 @@ fn a2c_trains_with_mujoco_and_time_limit_truncations() {
     let mut agent = A2CAgent::builder()
         .action_space(environments.action_space())
         .observation_space(environments.observation_space())
-        .network_info(networks.into())
+        .network_config(network_config)
         .batch_size(4)
         .training_horizon(8)
         .logger(&mut logger)
         .build()
         .unwrap();
-    agent.learn(&mut environments, 8).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut environments, 8).unwrap();
     assert_eq!(logger.updates, 2);
     assert_eq!(logger.episodes, 4);
 }
@@ -120,14 +124,12 @@ fn ppo_trains_with_mujoco_and_time_limit_truncations() {
     let device = Device::flex().autodiff();
     let mut environments =
         DeviceMultiGymWrapper::new(environments(), Device::flex(), device.clone());
-    let networks = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            model(12, &device),
-            GaussianDistribution::default(),
-        ))
-        .critic_network(model(1, &device))
-        .actor_optimizer(SgdConfig::new().init())
-        .critic_optimizer(SgdConfig::new().init())
+    let mut actor =
+        ProbabilisticPolicyModel::new(model(12, &device), GaussianDistribution::default());
+    let mut critic = model(1, &device);
+    let mut actor_optimizer = SgdConfig::new().init();
+    let mut critic_optimizer = SgdConfig::new().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(1e-3)
         .critic_learning_rate(1e-3)
         .build()
@@ -136,7 +138,7 @@ fn ppo_trains_with_mujoco_and_time_limit_truncations() {
     let mut agent = PPOAgent::builder()
         .action_space(environments.action_space())
         .observation_space(environments.observation_space())
-        .network_info(networks)
+        .network_config(network_config)
         .batch_size(4)
         .mini_batch_size(4)
         .num_epochs(1)
@@ -144,7 +146,13 @@ fn ppo_trains_with_mujoco_and_time_limit_truncations() {
         .logger(&mut logger)
         .build()
         .unwrap();
-    agent.learn(&mut environments, 8).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut environments, 8).unwrap();
     assert_eq!(logger.updates, 2);
     assert_eq!(logger.episodes, 4);
 }

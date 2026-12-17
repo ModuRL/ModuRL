@@ -512,7 +512,7 @@ pub struct PPOAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2
     ent_coef: f64,
     action_space: AS,
     observation_space: OS,
-    network_info: G::Network,
+    network_config: G::Network,
     rollout_buffer: Vec<PPOExperience<G::Observation, G::Action>>,
     mini_batch_size: usize,
     num_epochs: usize,
@@ -526,11 +526,6 @@ pub struct PPOAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2
 }
 
 impl<G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'_, G, OS, AS, GE, I, A> {
-    /// Returns the owned network configuration for model inspection and checkpoint snapshots.
-    pub fn network(&self) -> &G::Network {
-        &self.network_info
-    }
-
     pub fn get_action_space(&self) -> &AS {
         &self.action_space
     }
@@ -564,7 +559,7 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
     pub fn new<N, const L: usize>(
         action_space: AS,
         observation_space: OS,
-        network_info: N,
+        network_config: N,
         #[builder(default = true)] clipped: bool,
         // PPO2/CleanRL-style value-loss clipping. Disabled by default because
         // its usefulness is task- and reward-scale-dependent.
@@ -639,7 +634,7 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
             normalize_returns,
             vf_coef,
             ent_coef,
-            network_info,
+            network_config,
             action_space,
             observation_space,
             rollout_buffer: Vec::new(),
@@ -660,7 +655,6 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
     }
 }
 
-#[bon]
 impl<'a, N, OS, AS, GE, I, const L: usize, const A: usize>
     PPOAgent<'a, PPOModelGroup<N, OS::Batch, N::Latent, Tensor<L>>, OS, AS, GE, I, A>
 where
@@ -677,13 +671,16 @@ where
     )]
     /// Updates training models from prepared rollout statistics and explained variance `[1]`.
     /// Rollout tensors preserve their native observation kind, reward dtype, and device.
-    fn optimize<const BL: usize>(
+    fn optimize<'m, const BL: usize>(
         &mut self,
+        models: &mut N::TrainModels<'m>,
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
+        N: 'm,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
+        self.network_config.ensure_train(models);
         let batch = PPOExperience::<OS::Batch, Tensor<L>>::batch(&self.rollout_buffer)?;
         let all_observations = batch.observations;
         let all_actions = batch.actions.flatten::<L>(0, 1);
@@ -727,20 +724,20 @@ where
                     .as_ref()
                     .map(|old_values| old_values.clone().select(0, batch_indices));
 
-                let ppo_losses = self
-                    .compute_loss()
-                    .observations(batch_observations)
-                    .actions(batch_actions)
-                    .old_log_probs(batch_log_probs.detach())
-                    .advantages(batch_advantages)
-                    .returns(batch_returns)
-                    .rewards(batch_rewards)
-                    .maybe_old_values(batch_old_values.map(|old_values| old_values.detach()))
-                    .explained_variance(rollout_explained_variance.clone())
-                    .clip_range(clip_range)
-                    .call()?;
+                let ppo_losses = self.compute_loss(
+                    models,
+                    batch_observations,
+                    batch_actions,
+                    batch_log_probs.detach(),
+                    batch_advantages,
+                    batch_returns,
+                    batch_rewards,
+                    batch_old_values.map(|old_values| old_values.detach()),
+                    rollout_explained_variance.clone(),
+                    clip_range,
+                )?;
 
-                self.backpropagate_loss(ppo_losses.clone())?;
+                self.backpropagate_loss(models, ppo_losses.clone())?;
                 device.flush().map_err(TensorReadError::from)?;
             }
         }
@@ -762,7 +759,7 @@ where
     /// Reuses stored collection values and evaluates only the final next-observation batch without autodiff.
     fn add_advantages_and_returns(
         &mut self,
-        validation: &N,
+        valid: &N::ValidModels,
     ) -> Result<Tensor<1>, PPOError<N::Error, GE, AS::Error>> {
         let experiences = &self.rollout_buffer;
         let values_tensor: Tensor<3> =
@@ -771,13 +768,14 @@ where
         let values_tensor =
             values_tensor.reshape([experiences.len(), final_experience.rewards.dims()[0], 1]);
         let bootstrapped_observations = final_experience.next_observations.clone();
-        let latent_bootstrapped_observations = validation
-            .forward_observations(bootstrapped_observations.without_autodiff())
+        let latent_bootstrapped_observations = self
+            .network_config
+            .forward_observations_valid(valid, bootstrapped_observations.without_autodiff())
             .map_err(PPOError::NetworkError)?;
 
         let bootstrapped_values = self
-            .critic_network_forward(
-                validation,
+            .critic_network_forward_valid(
+                valid,
                 &latent_bootstrapped_observations,
                 final_experience.rewards.dtype(),
             )?
@@ -852,20 +850,47 @@ where
 
     /// Maps observation batches `OS::Batch` to `N::Latent` model inputs, preserving the batch axis.
     /// Shared models compute latent features; separate models pass observations through with `N::Latent = OS::Batch`.
-    fn latent_observations(&self, observations: OS::Batch) -> Result<N::Latent, N::Error> {
-        self.network_info.forward_observations(observations)
+    fn latent_observations<'m>(
+        &self,
+        models: &N::TrainModels<'m>,
+        observations: OS::Batch,
+    ) -> Result<N::Latent, N::Error>
+    where
+        N: 'm,
+    {
+        self.network_config
+            .forward_observations(models, observations)
+    }
+
+    /// Forwards `N::Latent` model inputs in validation mode and returns critic values shaped `[batch, 1]`.
+    fn critic_network_forward_valid(
+        &self,
+        valid: &N::ValidModels,
+        observations: &N::Latent,
+        reward_dtype: DType,
+    ) -> Result<Tensor<2>, PPOError<N::Error, GE, AS::Error>> {
+        let values = self
+            .network_config
+            .forward_values_valid(valid, observations.clone())
+            .map_err(PPOError::NetworkError)?;
+        Self::check_critic_dtype(&values, reward_dtype)?;
+        Ok(values)
     }
 
     /// Forwards `N::Latent` model inputs and returns critic values shaped `[batch, 1]`.
     /// Rejects outputs that differ from the environment reward dtype; all tensors share a device.
-    fn critic_network_forward(
+    fn critic_network_forward<'m>(
         &self,
-        network: &N,
+        models: &N::TrainModels<'m>,
         observations: &N::Latent,
         reward_dtype: DType,
-    ) -> Result<Tensor<2>, PPOError<N::Error, GE, AS::Error>> {
-        let values = network
-            .forward_values(observations.clone())
+    ) -> Result<Tensor<2>, PPOError<N::Error, GE, AS::Error>>
+    where
+        N: 'm,
+    {
+        let values = self
+            .network_config
+            .forward_values(models, observations.clone())
             .map_err(PPOError::NetworkError)?;
         Self::check_critic_dtype(&values, reward_dtype)?;
         Ok(values)
@@ -891,7 +916,7 @@ where
     /// True termination suppresses bootstrapping, including transitions that also truncate.
     fn bootstrap_truncated_rewards(
         &mut self,
-        validation: &N,
+        valid: &N::ValidModels,
         rewards: Tensor<2>,
         transition_next_observations: &OS::Batch,
         terminated: &[bool],
@@ -924,11 +949,12 @@ where
             transition_next_observations.clone(),
             truncated_indices.clone(),
         )?;
-        let latent_observations = validation
-            .forward_observations(truncated_next_observations.without_autodiff())
+        let latent_observations = self
+            .network_config
+            .forward_observations_valid(valid, truncated_next_observations.without_autodiff())
             .map_err(PPOError::NetworkError)?;
         let terminal_values = self
-            .critic_network_forward(validation, &latent_observations, rewards.dtype())?
+            .critic_network_forward_valid(valid, &latent_observations, rewards.dtype())?
             .detach();
         Ok(rewards.select_assign(
             0,
@@ -941,13 +967,17 @@ where
     /// Evaluates rank-L `actions` `[batch, ...action_shape]` for latent or raw
     /// rank-H `observations` `[batch, ...model_input_shape]`, returning log probabilities and entropy `[batch, 1]`.
     /// Inputs share the model's Float dtype and device; evaluation retains parameter gradients.
-    fn actor_network_log_prob_and_entropy(
+    fn actor_network_log_prob_and_entropy<'m>(
         &mut self,
+        models: &N::TrainModels<'m>,
         observations: &N::Latent,
         actions: &Tensor<L>,
-    ) -> Result<(Tensor<2>, Tensor<2>), N::Error> {
-        self.network_info
-            .log_prob_and_entropy(observations.clone(), actions.clone())
+    ) -> Result<(Tensor<2>, Tensor<2>), N::Error>
+    where
+        N: 'm,
+    {
+        self.network_config
+            .log_prob_and_entropy(models, observations.clone(), actions.clone())
     }
 
     #[cfg_attr(
@@ -959,7 +989,7 @@ where
             skip_all
         )
     )]
-    #[builder]
+    #[allow(clippy::too_many_arguments)]
     /// Computes losses from `observations` `[batch, ...observation_shape]`, `actions`
     /// `[batch, ...action_shape]`, and scalar statistics (`old_log_probs`,
     /// `advantages`, `returns`, and `rewards`) shaped `[batch, 1]`. `old_values`
@@ -968,8 +998,9 @@ where
     /// Advantages are cast to the policy dtype for the surrogate.
     /// Policy actions and log probabilities retain their policy dtype. All tensors share a device.
     /// Detaches rollout estimates while retaining gradients through current model predictions.
-    fn compute_loss(
+    fn compute_loss<'m>(
         &mut self,
+        models: &N::TrainModels<'m>,
         observations: OS::Batch,
         actions: Tensor<L>,
         old_log_probs: Tensor<2>,
@@ -979,7 +1010,10 @@ where
         old_values: Option<Tensor<2>>,
         explained_variance: Tensor<1>,
         clip_range: f64,
-    ) -> Result<PPOLosses, PPOError<N::Error, GE, AS::Error>> {
+    ) -> Result<PPOLosses, PPOError<N::Error, GE, AS::Error>>
+    where
+        N: 'm,
+    {
         let advantages = if self.normalize_advantage {
             normalize_tensor(&advantages)
         } else {
@@ -988,11 +1022,11 @@ where
         .detach();
 
         let latent_observations = self
-            .latent_observations(observations)
+            .latent_observations(models, observations)
             .map_err(PPOError::NetworkError)?;
 
         let (log_probs, entropy) = self
-            .actor_network_log_prob_and_entropy(&latent_observations, &actions)
+            .actor_network_log_prob_and_entropy(models, &latent_observations, &actions)
             .map_err(PPOError::NetworkError)?;
 
         let log_ratio = log_probs - old_log_probs.detach();
@@ -1024,8 +1058,7 @@ where
             }
         };
 
-        let values =
-            self.critic_network_forward(&self.network_info, &latent_observations, rewards.dtype())?;
+        let values = self.critic_network_forward(models, &latent_observations, rewards.dtype())?;
 
         let entropy_loss = entropy.mean();
 
@@ -1083,12 +1116,21 @@ where
     )]
     /// Updates model parameters from actor and critic losses `[1]`.
     /// Shared training clips one norm across all models; separate training uses one combined norm or two independent norms.
-    fn backpropagate_loss(
+    fn backpropagate_loss<'m>(
         &mut self,
+        models: &mut N::TrainModels<'m>,
         losses: PPOLosses,
-    ) -> Result<(), PPOError<N::Error, GE, AS::Error>> {
-        self.network_info
-            .backpropagate_loss(losses.actor_loss, losses.critic_loss, self.gradient_clip)
+    ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
+    where
+        N: 'm,
+    {
+        self.network_config
+            .backpropagate_loss(
+                models,
+                losses.actor_loss,
+                losses.critic_loss,
+                self.gradient_clip,
+            )
             .map_err(PPOError::NetworkError)
     }
 
@@ -1096,21 +1138,23 @@ where
     /// All tensors preserve the leading environment axis; log probabilities and critic values are detached `[environment_count, 1]`.
     fn sample_collection_action(
         &mut self,
-        validation: &N,
+        valid: &N::ValidModels,
         observations: &OS::Batch,
     ) -> Result<PPOCollectionAction<AS, L>, PPOError<N::Error, GE, AS::Error>> {
-        let latent_observations = validation
-            .forward_observations(observations.clone().without_autodiff())
+        let latent_observations = self
+            .network_config
+            .forward_observations_valid(valid, observations.clone().without_autodiff())
             .map_err(PPOError::NetworkError)?;
-        let policy_actions = validation
-            .sample(latent_observations.clone())
+        let policy_actions = self
+            .network_config
+            .sample_valid(valid, latent_observations.clone())
             .map_err(PPOError::NetworkError)?;
         let environment_actions = self
             .action_space
             .tensor_from_neurons(policy_actions.clone())
             .map_err(PPOError::SpaceError)?;
         self.collection_action(
-            validation,
+            valid,
             &latent_observations,
             policy_actions,
             environment_actions,
@@ -1120,16 +1164,18 @@ where
     /// Evaluates policy actions and observations with leading shape `[num_envs, ...]`.
     fn collection_action(
         &self,
-        validation: &N,
+        valid: &N::ValidModels,
         latent_observations: &N::Latent,
         policy_actions: Tensor<L>,
         environment_actions: AS::Batch,
     ) -> Result<PPOCollectionAction<AS, L>, PPOError<N::Error, GE, AS::Error>> {
-        let values = validation
-            .forward_values(latent_observations.clone())
+        let values = self
+            .network_config
+            .forward_values_valid(valid, latent_observations.clone())
             .map_err(PPOError::NetworkError)?;
-        let (log_probs, _) = validation
-            .log_prob_and_entropy(latent_observations.clone(), policy_actions.clone())
+        let (log_probs, _) = self
+            .network_config
+            .log_prob_and_entropy_valid(valid, latent_observations.clone(), policy_actions.clone())
             .map_err(PPOError::NetworkError)?;
         Ok(PPOCollectionAction {
             policy_actions,
@@ -1140,7 +1186,7 @@ where
     }
 
     fn update_learning_rates(&mut self) {
-        self.network_info
+        self.network_config
             .update_learning_rates(&self.schedule_progress);
     }
 
@@ -1193,7 +1239,7 @@ where
         &mut self,
         learning_rate: impl ParameterSchedule + Send + Sync + 'static,
     ) -> Result<(), PPOConfigurationError> {
-        self.network_info
+        self.network_config
             .set_learning_rate(Arc::new(learning_rate), &self.schedule_progress)
     }
 
@@ -1203,16 +1249,21 @@ where
     /// stochastic and continue to use [`Agent::act`]. `observation` is shaped
     /// `[batch, ...observation_shape]`; the returned environment action is
     /// `[batch, ...action_shape]`.
-    pub fn act_deterministic(
+    pub fn act_deterministic<'m>(
         &mut self,
+        models: N::ActModels<'m>,
         observation: &OS::Batch,
-    ) -> Result<AS::Batch, PPOError<N::Error, GE, AS::Error>> {
-        let validation = self.network_info.valid();
-        let latent_observations = validation
-            .forward_observations(observation.clone().without_autodiff())
+    ) -> Result<AS::Batch, PPOError<N::Error, GE, AS::Error>>
+    where
+        N: 'm,
+    {
+        let latent_observations = self
+            .network_config
+            .forward_observations_act(&models, observation.clone().without_autodiff())
             .map_err(PPOError::NetworkError)?;
-        let neurons = validation
-            .mode(latent_observations)
+        let neurons = self
+            .network_config
+            .mode_act(&models, latent_observations)
             .map_err(PPOError::NetworkError)?;
         self.action_space
             .tensor_from_neurons(neurons)
@@ -1274,14 +1325,14 @@ where
     /// Uses the supplied validation view without changing the training models, including on errors.
     fn collect_rollout(
         &mut self,
-        validation: &N,
+        valid: &N::ValidModels,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         next_observations: &mut OS::Batch,
     ) -> Result<usize, PPOError<N::Error, GE, AS::Error>> {
         let environment_count = env.num_envs();
         while self.rollout_buffer.len() * environment_count < self.batch_size {
             let observations = next_observations.clone();
-            let collection_action = self.sample_collection_action(validation, &observations)?;
+            let collection_action = self.sample_collection_action(valid, &observations)?;
             let step_info = env
                 .step(collection_action.environment_actions.clone())
                 .map_err(PPOError::GymError)?;
@@ -1291,17 +1342,19 @@ where
                 &step_info,
             )?;
             *next_observations =
-                self.store_timestep(validation, &observations, collection_action, step_info)?;
+                self.store_timestep(valid, &observations, collection_action, step_info)?;
         }
 
         Ok(self.rollout_buffer.len() * environment_count)
     }
 
-    fn train_if_rollout_full<const BL: usize>(
+    fn train_if_rollout_full<'m, const BL: usize>(
         &mut self,
+        models: &mut N::TrainModels<'m>,
         environment_count: usize,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
+        N: 'm,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         let collected = self.rollout_buffer.len() * environment_count;
@@ -1309,11 +1362,9 @@ where
             return Ok(());
         }
         let result = (|| {
-            let explained_variance = {
-                let validation = self.network_info.valid();
-                self.add_advantages_and_returns(&validation)?
-            };
-            self.train_on_collected_rollout(collected, explained_variance)
+            let valid = self.network_config.valid_models(models);
+            let explained_variance = self.add_advantages_and_returns(&valid)?;
+            self.train_on_collected_rollout(models, collected, explained_variance)
         })();
         if result.is_err() {
             self.rollout_buffer.clear();
@@ -1358,7 +1409,7 @@ where
     /// Stores one already-validated caller or environment transition with batch shape `[num_envs, ...]`.
     fn store_timestep(
         &mut self,
-        validation: &N,
+        valid: &N::ValidModels,
         observations: &OS::Batch,
         collection_action: PPOCollectionAction<AS, L>,
         step: MultiGymStepInfo<I, OS::Batch>,
@@ -1386,7 +1437,7 @@ where
             first_collection_timestep,
         )?;
         let training_rewards = self.bootstrap_truncated_rewards(
-            validation,
+            valid,
             rewards.clone().detach(),
             &training_next_observations,
             &terminated,
@@ -1409,12 +1460,14 @@ where
     }
 
     /// Advances collection progress and trains with explained variance `[1]` from detached rollout values.
-    fn train_on_collected_rollout<const BL: usize>(
+    fn train_on_collected_rollout<'m, const BL: usize>(
         &mut self,
+        models: &mut N::TrainModels<'m>,
         collected_timesteps: usize,
         rollout_explained_variance: Tensor<1>,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
+        N: 'm,
         Tensor<L>: NextRank<Next = Tensor<BL>>,
     {
         self.schedule_progress.advance_steps(collected_timesteps);
@@ -1422,7 +1475,7 @@ where
         if let Some(logging_info) = &mut self.logging_info {
             logging_info.timestep = self.schedule_progress.elapsed_steps();
         }
-        self.optimize(rollout_explained_variance)
+        self.optimize(models, rollout_explained_variance)
     }
 }
 
@@ -1442,20 +1495,33 @@ where
     type ObservationSpace = OS;
     type ActContext<'c> = ();
     type TrainingActions = PolicySamples<AS, PPOError<N::Error, GE, AS::Error>, L, A>;
+    type ActModels<'m>
+        = N::ActModels<'m>
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = N::TrainModels<'m>
+    where
+        Self: 'm;
 
     /// Selects policy samples `[batch, ...policy_shape]` for observations
     /// `[batch, ...observation_shape]`.
-    fn act_for_training(
+    fn act_for_training<'m>(
         &mut self,
+        models: Self::ActModels<'m>,
         observation: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Self::TrainingActions, Self::Error> {
-        let validation = self.network_info.valid();
-        let latent_observations = validation
-            .forward_observations(observation.clone().without_autodiff())
+    ) -> Result<Self::TrainingActions, Self::Error>
+    where
+        Self: 'm,
+    {
+        let latent_observations = self
+            .network_config
+            .forward_observations_act(&models, observation.clone().without_autodiff())
             .map_err(PPOError::NetworkError)?;
-        let neurons = validation
-            .sample(latent_observations)
+        let neurons = self
+            .network_config
+            .sample_act(&models, latent_observations)
             .map_err(PPOError::NetworkError)?;
         Ok(PolicySamples::new(
             neurons,
@@ -1475,11 +1541,15 @@ where
     )]
     /// Trains with rank-O observation batches `[num_envs, ...observation_shape]`.
     /// Terminal observations omit the batch axis and preserve the environment observation kind, dtype, and device.
-    fn learn(
+    fn learn<'m>(
         &mut self,
+        mut models: Self::TrainModels<'m>,
         env: &mut Self::Env<'_>,
         num_timesteps: usize,
-    ) -> Result<(), PPOError<N::Error, GE, AS::Error>> {
+    ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
+    where
+        Self: 'm,
+    {
         let mut elapsed_timesteps = 0;
         let mut next_observations = self.prepare_rollout_collection(env)?;
         self.schedule_progress.default_horizon(num_timesteps);
@@ -1487,11 +1557,9 @@ where
 
         let result: Result<(), PPOError<N::Error, GE, AS::Error>> = (|| {
             while elapsed_timesteps < num_timesteps {
-                let validation = self.network_info.valid();
-                elapsed_timesteps +=
-                    self.collect_rollout(&validation, env, &mut next_observations)?;
-                drop(validation);
-                self.train_if_rollout_full(environment_count)?;
+                let valid = self.network_config.valid_models(&models);
+                elapsed_timesteps += self.collect_rollout(&valid, env, &mut next_observations)?;
+                self.train_if_rollout_full(&mut models, environment_count)?;
             }
             Ok(())
         })();
@@ -1505,12 +1573,16 @@ where
 
     /// Stores a caller-collected batch with observation shape `[num_envs, ...observation_shape]`.
     /// Schedules need `training_horizon`; `learn` discards a partial caller-collected rollout.
-    fn learn_from_timesteps(
+    fn learn_from_timesteps<'m>(
         &mut self,
+        mut models: Self::TrainModels<'m>,
         observations: &OS::Batch,
         training_actions: Self::TrainingActions,
         step: MultiGymStepInfo<I, OS::Batch>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
         let environment_count =
             Self::validate_timestep_batch(observations, &training_actions.neurons, &step)?;
         self.validate_environment_count(environment_count)?;
@@ -1525,21 +1597,20 @@ where
             }
         }
         self.prepare_episode_tracker(environment_count);
-        {
-            let validation = self.network_info.valid();
-            let latent_observations = validation
-                .forward_observations(observations.clone().without_autodiff())
-                .map_err(PPOError::NetworkError)?;
-            let environment_actions = training_actions.to_environment_actions()?;
-            let collection_action = self.collection_action(
-                &validation,
-                &latent_observations,
-                training_actions.neurons,
-                environment_actions,
-            )?;
-            self.store_timestep(&validation, observations, collection_action, step)?;
-        }
-        self.train_if_rollout_full(environment_count)?;
+        let valid = self.network_config.valid_models(&models);
+        let latent_observations = self
+            .network_config
+            .forward_observations_valid(&valid, observations.clone().without_autodiff())
+            .map_err(PPOError::NetworkError)?;
+        let environment_actions = training_actions.to_environment_actions()?;
+        let collection_action = self.collection_action(
+            &valid,
+            &latent_observations,
+            training_actions.neurons,
+            environment_actions,
+        )?;
+        self.store_timestep(&valid, observations, collection_action, step)?;
+        self.train_if_rollout_full(&mut models, environment_count)?;
         Ok(())
     }
 }

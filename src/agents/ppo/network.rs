@@ -1,8 +1,8 @@
 use bon::bon;
 use burn::{
-    module::{Module, ModuleMapper, ModuleVisitor, Param},
+    module::{Module, ModuleVisitor, Param},
     optim::{GradientsParams, ModuleOptimizer},
-    tensor::{Device, Tensor},
+    tensor::Tensor,
 };
 use std::{marker::PhantomData, sync::Arc};
 
@@ -32,197 +32,131 @@ impl ModuleVisitor for PPOGradientSelection<'_> {
     }
 }
 
-/// Owns a shared model whose output feeds both actor and critic heads.
-/// One optimizer updates all three models using one learning rate and schedule.
-/// Module operations affect the models. Validation snapshots clone optimizer state and share schedules.
-/// Learning-rate schedules must implement `Send + Sync`.
-#[derive(Clone)]
-pub struct SharedPPONetwork<T: Module, A: Module, C: Module> {
-    optimizer: ModuleOptimizer,
-    learning_rate: f64,
-    learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
-    model: (T, A, C),
+/// Borrowed shared backbone and actor head passed into PPO/A2C `act`, `act_for_training`, and `act_deterministic`.
+#[derive(bon::Builder)]
+pub struct SharedPPOActModels<'m, T, A> {
+    pub(crate) shared: &'m T,
+    pub(crate) actor: &'m A,
 }
 
-impl<T: Module, A: Module, C: Module> std::fmt::Debug for SharedPPONetwork<T, A, C> {
+/// Borrowed shared backbone, actor head, critic head, and optimizer passed into PPO/A2C `learn` / `learn_from_timesteps`.
+#[derive(bon::Builder)]
+pub struct SharedPPOModels<'m, T, A, C> {
+    pub(crate) shared: &'m mut T,
+    pub(crate) actor: &'m mut A,
+    pub(crate) critic: &'m mut C,
+    pub(crate) optimizer: &'m mut ModuleOptimizer,
+}
+
+/// Borrowed separate actor, critic, and optimizers passed into PPO/A2C `learn` / `learn_from_timesteps`.
+#[derive(bon::Builder)]
+pub struct SeparatePPOModels<'m, A, C> {
+    pub(crate) actor: &'m mut A,
+    pub(crate) actor_optimizer: &'m mut ModuleOptimizer,
+    pub(crate) critic: &'m mut C,
+    pub(crate) critic_optimizer: &'m mut ModuleOptimizer,
+}
+
+/// Configuration for a shared-backbone PPO/A2C network whose models and optimizer are borrowed per call.
+/// One optimizer updates all three models using one learning rate and schedule.
+/// Learning-rate schedules must implement `Send + Sync`.
+pub struct SharedPPOConfig<T: Module, A: Module, C: Module> {
+    learning_rate: f64,
+    learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
+    _models: PhantomData<(T, A, C)>,
+}
+
+impl<T: Module, A: Module, C: Module> Clone for SharedPPOConfig<T, A, C> {
+    fn clone(&self) -> Self {
+        Self {
+            learning_rate: self.learning_rate,
+            learning_rate_schedule: Arc::clone(&self.learning_rate_schedule),
+            _models: PhantomData,
+        }
+    }
+}
+
+impl<T: Module, A: Module, C: Module> std::fmt::Debug for SharedPPOConfig<T, A, C> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SharedPPONetwork")
-            .field("model", &self.model)
+            .debug_struct("SharedPPOConfig")
+            .field("learning_rate", &self.learning_rate)
             .finish_non_exhaustive()
     }
 }
 
-impl<T: Module, A: Module, C: Module> Module for SharedPPONetwork<T, A, C> {
-    fn collect_devices(&self, devices: Vec<Device>) -> Vec<Device> {
-        self.model.collect_devices(devices)
-    }
-
-    fn fork(mut self, device: &Device) -> Self {
-        self.model = self.model.fork(device);
-        self
-    }
-
-    fn to_device(mut self, device: &Device) -> Self {
-        self.model = self.model.to_device(device);
-        self
-    }
-
-    fn visit<Visitor: ModuleVisitor>(&self, visitor: &mut Visitor) {
-        self.model.visit(visitor);
-    }
-
-    fn map<Mapper: ModuleMapper>(mut self, mapper: &mut Mapper) -> Self {
-        self.model = self.model.map(mapper);
-        self
-    }
-
-    fn train(mut self) -> Self {
-        self.model = self.model.train();
-        self
-    }
-
-    fn valid(&self) -> Self {
-        Self {
-            model: self.model.valid(),
-            ..self.clone()
-        }
-    }
-
-    fn materialize(mut self) -> Self {
-        self.model = self.model.materialize();
-        self
-    }
-}
-
 #[bon]
-impl<T: Module, A: Module, C: Module> SharedPPONetwork<T, A, C> {
-    /// Returns a snapshot of the shared model, actor head, and critic head, in that order.
-    /// Parameter tensors retain their shape, dtype, device, and current values.
-    pub fn models(&self) -> (T, A, C) {
-        self.model.clone()
-    }
-
-    /// Owns the models and optimizer, and enables training on the models.
-    /// Model input and output contracts must agree. Models must share a device; Critic outputs and PPO statistics must use the environment reward dtype.
+impl<T: Module, A: Module, C: Module> SharedPPOConfig<T, A, C> {
+    /// Creates a shared-backbone PPO/A2C configuration.
     /// `learning_rate` is a fixed `f64` or a schedule; rejects a nonpositive or non-finite initial rate.
     #[builder]
     pub fn new(
-        #[builder(into)] optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
         learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-        shared_network: T,
-        critic_head: C,
-        actor_head: A,
     ) -> Result<Self, PPOConfigurationError> {
         Ok(Self {
-            optimizer,
             learning_rate: initial_learning_rate(&*learning_rate)?,
             learning_rate_schedule: learning_rate,
-            model: (shared_network, actor_head, critic_head).train(),
+            _models: PhantomData,
         })
     }
 }
 
-/// Owns separate actor and critic models with independently configurable optimizers, rates, and schedules.
+/// Configuration for separate actor and critic PPO/A2C models borrowed per call.
 /// `combined_loss` selects a shared gradient-clipping norm instead of independent actor and critic norms.
-/// Module operations affect the models. Validation snapshots clone optimizer state and share schedules.
 /// Learning-rate schedules must implement `Send + Sync`.
-#[derive(Clone)]
-pub struct SeparatePPONetwork<A: Module, C: Module> {
-    actor_optimizer: ModuleOptimizer,
-    critic_optimizer: ModuleOptimizer,
+pub struct SeparatePPOConfig<A: Module, C: Module> {
     actor_learning_rate: f64,
     critic_learning_rate: f64,
     actor_learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
     critic_learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
-    model: (A, C),
     combined_loss: bool,
+    _models: PhantomData<(A, C)>,
 }
 
-impl<A: Module, C: Module> std::fmt::Debug for SeparatePPONetwork<A, C> {
+impl<A: Module, C: Module> Clone for SeparatePPOConfig<A, C> {
+    fn clone(&self) -> Self {
+        Self {
+            actor_learning_rate: self.actor_learning_rate,
+            critic_learning_rate: self.critic_learning_rate,
+            actor_learning_rate_schedule: Arc::clone(&self.actor_learning_rate_schedule),
+            critic_learning_rate_schedule: Arc::clone(&self.critic_learning_rate_schedule),
+            combined_loss: self.combined_loss,
+            _models: PhantomData,
+        }
+    }
+}
+
+impl<A: Module, C: Module> std::fmt::Debug for SeparatePPOConfig<A, C> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("SeparatePPONetwork")
-            .field("model", &self.model)
+            .debug_struct("SeparatePPOConfig")
+            .field("actor_learning_rate", &self.actor_learning_rate)
+            .field("critic_learning_rate", &self.critic_learning_rate)
+            .field("combined_loss", &self.combined_loss)
             .finish_non_exhaustive()
     }
 }
 
-impl<A: Module, C: Module> Module for SeparatePPONetwork<A, C> {
-    fn collect_devices(&self, devices: Vec<Device>) -> Vec<Device> {
-        self.model.collect_devices(devices)
-    }
-
-    fn fork(mut self, device: &Device) -> Self {
-        self.model = self.model.fork(device);
-        self
-    }
-
-    fn to_device(mut self, device: &Device) -> Self {
-        self.model = self.model.to_device(device);
-        self
-    }
-
-    fn visit<Visitor: ModuleVisitor>(&self, visitor: &mut Visitor) {
-        self.model.visit(visitor);
-    }
-
-    fn map<Mapper: ModuleMapper>(mut self, mapper: &mut Mapper) -> Self {
-        self.model = self.model.map(mapper);
-        self
-    }
-
-    fn train(mut self) -> Self {
-        self.model = self.model.train();
-        self
-    }
-
-    fn valid(&self) -> Self {
-        Self {
-            model: self.model.valid(),
-            ..self.clone()
-        }
-    }
-
-    fn materialize(mut self) -> Self {
-        self.model = self.model.materialize();
-        self
-    }
-}
-
 #[bon]
-impl<A: Module, C: Module> SeparatePPONetwork<A, C> {
-    /// Returns a snapshot of the actor and critic models, in that order.
-    /// Parameter tensors retain their shape, dtype, device, and current values.
-    pub fn models(&self) -> (A, C) {
-        self.model.clone()
-    }
-
-    /// Owns the models and optimizers, and enables training on both models.
-    /// Models must accept the same native observation kind and share a device. Critic outputs and PPO statistics must use the environment reward dtype.
+impl<A: Module, C: Module> SeparatePPOConfig<A, C> {
+    /// Creates a separate actor/critic PPO/A2C configuration.
     /// Learning rates are fixed `f64`s or schedules; rejects nonpositive or non-finite initial rates.
     #[builder]
     pub fn new(
-        #[builder(into)] actor_optimizer: ModuleOptimizer,
-        #[builder(into)] critic_optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
         actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
         critic_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-        actor_network: A,
-        critic_network: C,
         #[builder(default = false)] combined_loss: bool,
     ) -> Result<Self, PPOConfigurationError> {
         Ok(Self {
-            actor_optimizer,
-            critic_optimizer,
             actor_learning_rate: initial_learning_rate(&*actor_learning_rate)?,
             critic_learning_rate: initial_learning_rate(&*critic_learning_rate)?,
             actor_learning_rate_schedule: actor_learning_rate,
             critic_learning_rate_schedule: critic_learning_rate,
-            model: (actor_network, critic_network).train(),
             combined_loss,
+            _models: PhantomData,
         })
     }
 }
@@ -231,51 +165,132 @@ fn initial_learning_rate(schedule: &dyn ParameterSchedule) -> Result<f64, PPOCon
     checked_learning_rate(schedule.value(0.0)).ok_or(PPOConfigurationError::InvalidLearningRate)
 }
 
-/// Executes an owned PPO network configuration with observation batch `O` and policy action rank `L`.
+/// Executes a PPO/A2C network configuration with borrowed models, observation batch `O`, and policy action rank `L`.
 /// Validation inputs must have autodiff removed explicitly.
-pub trait PPONetwork<O: ObservationBatch, const L: usize>: Module {
+pub trait PPONetwork<O: ObservationBatch, const L: usize> {
     type Latent: Clone;
     type Error: std::fmt::Debug;
 
-    /// Supplies the network and native execution types used to construct an agent.
-    /// Use `PPOModelGroup<Self, O, Self::Latent, Tensor<L>>`
-    /// for the observation batch, latent representation, and policy-action batch.
+    /// Borrowed models required for inference (`act`, `act_for_training`, `act_deterministic`).
+    type ActModels<'m>
+    where
+        Self: 'm;
+
+    /// Borrowed models and optimizers required for training (`learn`, `learn_from_timesteps`).
+    type TrainModels<'m>
+    where
+        Self: 'm;
+
+    /// Validation-mode snapshot of the borrowed models used during rollout collection and bootstrapping.
+    type ValidModels;
+
+    /// Supplies the network configuration and native execution types used to construct an agent.
     type ModelGroup: PPOModelTypes<Network = Self, Observation = O, Error = Self::Error>;
 
-    /// Maps batched observations `O` to head inputs `Self::Latent`.
-    /// Preserves the batch axis. Models own kind and dtype conversions; separate configurations return the input unchanged.
-    fn forward_observations(&self, observations: O) -> Result<Self::Latent, Self::Error>;
+    /// Creates a validation-mode snapshot of the borrowed training models.
+    fn valid_models<'m>(&self, models: &Self::TrainModels<'m>) -> Self::ValidModels
+    where
+        Self: 'm;
 
-    /// Returns Float values [batch_size, 1] from head inputs `Self::Latent`.
-    /// The critic determines dtype. Training retains model gradients; validation views disable autodiff.
-    /// Inputs and model parameters must share a device.
-    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error>;
+    /// Ensures the borrowed training models are in training mode.
+    fn ensure_train<'m>(&self, models: &mut Self::TrainModels<'m>)
+    where
+        Self: 'm;
 
-    /// Samples Float policy actions [batch_size, ...action_shape] from head inputs `Self::Latent`.
-    /// The policy determines action dtype; the batch axis and model gradient connections remain available.
-    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error>;
-
-    /// Returns modal Float policy actions [batch_size, ...action_shape] from head inputs `Self::Latent`.
-    /// Preserves the batch axis. The policy defines action dtype and device requirements.
-    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error>;
-
-    /// Evaluates Float policy actions [batch_size, ...action_shape] for head inputs `Self::Latent`.
-    /// Returns log probabilities and entropy [batch_size, 1], preserving dtype and training gradients.
-    fn log_prob_and_entropy(
+    /// Maps batched observations `O` to head inputs `Self::Latent` in validation mode for inference.
+    fn forward_observations_act<'m>(
         &self,
+        models: &Self::ActModels<'m>,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm;
+
+    /// Samples Float policy actions `[batch_size, ...action_shape]` in validation mode for inference.
+    fn sample_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm;
+
+    /// Returns modal Float policy actions `[batch_size, ...action_shape]` in validation mode for inference.
+    fn mode_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm;
+
+    /// Maps batched observations `O` to head inputs `Self::Latent` using a validation snapshot.
+    fn forward_observations_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error>;
+
+    /// Returns Float values `[batch_size, 1]` using a validation snapshot.
+    fn forward_values_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error>;
+
+    /// Samples Float policy actions `[batch_size, ...action_shape]` using a validation snapshot.
+    fn sample_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>;
+
+    /// Evaluates Float policy actions `[batch_size, ...action_shape]` using a validation snapshot.
+    fn log_prob_and_entropy_valid(
+        &self,
+        valid: &Self::ValidModels,
         observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>;
 
-    /// Updates owned parameters from actor and critic losses `[1]`, preserving the configuration's clipping and optimizer behavior.
-    /// Losses must come from the owned models on their device.
-    /// Built-in networks reject a negative or non-finite `gradient_clip` before updating parameters.
-    fn backpropagate_loss(
+    /// Maps batched observations `O` to head inputs `Self::Latent` during optimization.
+    fn forward_observations<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm;
+
+    /// Returns Float values `[batch_size, 1]` during optimization.
+    fn forward_values<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error>
+    where
+        Self: 'm;
+
+    /// Evaluates Float policy actions `[batch_size, ...action_shape]` during optimization.
+    fn log_prob_and_entropy<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+        actions: Tensor<L>,
+    ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>
+    where
+        Self: 'm;
+
+    /// Updates borrowed parameters from actor and critic losses `[1]`.
+    fn backpropagate_loss<'m>(
         &mut self,
+        models: &mut Self::TrainModels<'m>,
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm;
 
     /// Updates each learning rate from its schedule at the current training progress.
     fn update_learning_rates(&mut self, progress: &ScheduleProgress);
@@ -289,7 +304,7 @@ pub trait PPONetwork<O: ObservationBatch, const L: usize>: Module {
     ) -> Result<(), PPOConfigurationError>;
 }
 
-impl<T, P, C, O, const L: usize> PPONetwork<O, L> for SharedPPONetwork<T, P, C>
+impl<T, P, C, O, const L: usize> PPONetwork<O, L> for SharedPPOConfig<T, P, C>
 where
     O: ObservationBatch,
     T: Module + Forward<O, Output = P::Observation, Error: std::fmt::Debug>,
@@ -298,61 +313,199 @@ where
     C: Module + Forward<P::Observation, Output = Tensor<2>, Error: std::fmt::Debug>,
 {
     type ModelGroup = PPOModelGroup<Self, O, P::Observation, Tensor<L>>;
-
     type Latent = P::Observation;
     type Error = PPONetworkError<P::Error, C::Error, T::Error>;
+    type ActModels<'m>
+        = SharedPPOActModels<'m, T, P>
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = SharedPPOModels<'m, T, P, C>
+    where
+        Self: 'm;
+    type ValidModels = (T, P, C);
 
-    /// Forwards batched observations `O` through the shared model into head inputs `P::Observation`, preserving batch size.
-    /// Retains the model gradient graph.
-    fn forward_observations(&self, observations: O) -> Result<Self::Latent, Self::Error> {
-        let model = &self.model.0;
-        model.forward(observations).map_err(PPONetworkError::Shared)
+    fn valid_models<'m>(&self, models: &Self::TrainModels<'m>) -> Self::ValidModels
+    where
+        Self: 'm,
+    {
+        (
+            models.shared.valid(),
+            models.actor.valid(),
+            models.critic.valid(),
+        )
     }
 
-    /// Returns Float critic values [batch_size, 1] from head inputs, preserving critic dtype and training gradients.
-    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error> {
-        let model = &self.model.2;
-        model.forward(observations).map_err(PPONetworkError::Critic)
+    fn ensure_train<'m>(&self, models: &mut Self::TrainModels<'m>)
+    where
+        Self: 'm,
+    {
+        *models.shared = models.shared.clone().train();
+        *models.actor = models.actor.clone().train();
+        *models.critic = models.critic.clone().train();
     }
 
-    /// Samples rank-L Float actions from head inputs, preserving policy dtype.
-    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
-        let model = &self.model.1;
-        model.sample(observations).map_err(PPONetworkError::Policy)
-    }
-
-    /// Returns rank-L modal Float actions from head inputs, preserving policy dtype.
-    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
-        let model = &self.model.1;
-        model.mode(observations).map_err(PPONetworkError::Policy)
-    }
-
-    /// Evaluates rank-L Float actions for head inputs, returning policy statistics [batch_size, 1].
-    /// Retains training gradients and dtype; input and action batch sizes and devices must match.
-    fn log_prob_and_entropy(
+    fn forward_observations_act<'m>(
         &self,
+        models: &Self::ActModels<'m>,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .shared
+            .valid()
+            .forward(observations)
+            .map_err(PPONetworkError::Shared)
+    }
+
+    fn sample_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .actor
+            .valid()
+            .sample(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn mode_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .actor
+            .valid()
+            .mode(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn forward_observations_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error> {
+        valid
+            .0
+            .forward(observations)
+            .map_err(PPONetworkError::Shared)
+    }
+
+    fn forward_values_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error> {
+        valid
+            .2
+            .forward(observations)
+            .map_err(PPONetworkError::Critic)
+    }
+
+    fn sample_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error> {
+        valid
+            .1
+            .sample(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    /// Evaluates log probabilities `[batch, 1]` and entropy `[batch, 1]` on validation models for rank-L actions.
+    fn log_prob_and_entropy_valid(
+        &self,
+        valid: &Self::ValidModels,
         observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error> {
-        let model = &self.model.1;
-        model
+        valid
+            .1
+            .log_prob_and_entropy(observations, actions)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn forward_observations<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: O,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .shared
+            .forward(observations)
+            .map_err(PPONetworkError::Shared)
+    }
+
+    fn forward_values<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .critic
+            .forward(observations)
+            .map_err(PPONetworkError::Critic)
+    }
+
+    /// Evaluates log probabilities `[batch, 1]` and entropy `[batch, 1]` on training models for rank-L actions.
+    fn log_prob_and_entropy<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+        actions: Tensor<L>,
+    ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .actor
             .log_prob_and_entropy(observations, actions)
             .map_err(PPONetworkError::Policy)
     }
 
     /// Updates the shared model and both heads from losses `[1]`, clipping one global norm before a single optimizer step.
-    fn backpropagate_loss(
+    fn backpropagate_loss<'m>(
         &mut self,
+        models: &mut Self::TrainModels<'m>,
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
         let total_loss = actor_loss + critic_loss;
-        let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &self.model);
-        clip_gradients(&self.model, &mut total_grad, gradient_clip)?;
-        self.model = self
-            .optimizer
-            .step(self.learning_rate, self.model.clone(), total_grad);
+        let tuple_model = (
+            models.shared.clone(),
+            models.actor.clone(),
+            models.critic.clone(),
+        );
+        let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &tuple_model);
+        clip_gradients(&tuple_model, &mut total_grad, gradient_clip)?;
+        let (shared, actor, critic) =
+            models
+                .optimizer
+                .step(self.learning_rate, tuple_model, total_grad);
+        *models.shared = shared;
+        *models.actor = actor;
+        *models.critic = critic;
         Ok(())
     }
 
@@ -372,101 +525,213 @@ where
     }
 }
 
-impl<P, C, const L: usize> PPONetwork<P::Observation, L> for SeparatePPONetwork<P, C>
+impl<P, C, const L: usize> PPONetwork<P::Observation, L> for SeparatePPOConfig<P, C>
 where
     P: Module + ProbabilisticPolicy<L, Error: std::fmt::Debug>,
     Tensor<L>: NextRank,
     C: Module + Forward<P::Observation, Output = Tensor<2>, Error: std::fmt::Debug>,
 {
     type ModelGroup = PPOModelGroup<Self, P::Observation, P::Observation, Tensor<L>>;
-
     type Latent = P::Observation;
     type Error = PPONetworkError<P::Error, C::Error>;
+    type ActModels<'m>
+        = &'m P
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = SeparatePPOModels<'m, P, C>
+    where
+        Self: 'm;
+    type ValidModels = (P, C);
 
-    /// Returns batched observations unchanged, preserving kind, dtype, device, and gradients.
-    fn forward_observations(
+    fn valid_models<'m>(&self, models: &Self::TrainModels<'m>) -> Self::ValidModels
+    where
+        Self: 'm,
+    {
+        (models.actor.valid(), models.critic.valid())
+    }
+
+    fn ensure_train<'m>(&self, models: &mut Self::TrainModels<'m>)
+    where
+        Self: 'm,
+    {
+        *models.actor = models.actor.clone().train();
+        *models.critic = models.critic.clone().train();
+    }
+
+    fn forward_observations_act<'m>(
         &self,
+        _models: &Self::ActModels<'m>,
+        observations: P::Observation,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm,
+    {
+        Ok(observations)
+    }
+
+    fn sample_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .valid()
+            .sample(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn mode_act<'m>(
+        &self,
+        models: &Self::ActModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .valid()
+            .mode(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn forward_observations_valid(
+        &self,
+        _valid: &Self::ValidModels,
         observations: P::Observation,
     ) -> Result<Self::Latent, Self::Error> {
         Ok(observations)
     }
 
-    /// Returns Float critic values [batch_size, 1] from batched observations, preserving critic dtype and training gradients.
-    fn forward_values(&self, observations: Self::Latent) -> Result<Tensor<2>, Self::Error> {
-        let model = &self.model.1;
-        model.forward(observations).map_err(PPONetworkError::Critic)
-    }
-
-    /// Samples rank-L Float actions from batched observations. Preserves policy dtype.
-    fn sample(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
-        let model = &self.model.0;
-        model.sample(observations).map_err(PPONetworkError::Policy)
-    }
-
-    /// Returns rank-L modal Float actions from batched observations. Preserves policy dtype.
-    fn mode(&self, observations: Self::Latent) -> Result<Tensor<L>, Self::Error> {
-        let model = &self.model.0;
-        model.mode(observations).map_err(PPONetworkError::Policy)
-    }
-
-    /// Evaluates rank-L Float actions for batched observations, returning policy statistics [batch_size, 1].
-    /// Retains policy gradients and dtype; input and action batch sizes and devices must match.
-    fn log_prob_and_entropy(
+    fn forward_values_valid(
         &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error> {
+        valid
+            .1
+            .forward(observations)
+            .map_err(PPONetworkError::Critic)
+    }
+
+    fn sample_valid(
+        &self,
+        valid: &Self::ValidModels,
+        observations: Self::Latent,
+    ) -> Result<Tensor<L>, Self::Error> {
+        valid
+            .0
+            .sample(observations)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    /// Evaluates log probabilities `[batch, 1]` and entropy `[batch, 1]` on validation models for rank-L actions.
+    fn log_prob_and_entropy_valid(
+        &self,
+        valid: &Self::ValidModels,
         observations: Self::Latent,
         actions: Tensor<L>,
     ) -> Result<(Tensor<2>, Tensor<2>), Self::Error> {
-        let model = &self.model.0;
-        model
+        valid
+            .0
+            .log_prob_and_entropy(observations, actions)
+            .map_err(PPONetworkError::Policy)
+    }
+
+    fn forward_observations<'m>(
+        &self,
+        _models: &Self::TrainModels<'m>,
+        observations: P::Observation,
+    ) -> Result<Self::Latent, Self::Error>
+    where
+        Self: 'm,
+    {
+        Ok(observations)
+    }
+
+    fn forward_values<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+    ) -> Result<Tensor<2>, Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .critic
+            .forward(observations)
+            .map_err(PPONetworkError::Critic)
+    }
+
+    /// Evaluates log probabilities `[batch, 1]` and entropy `[batch, 1]` on training models for rank-L actions.
+    fn log_prob_and_entropy<'m>(
+        &self,
+        models: &Self::TrainModels<'m>,
+        observations: Self::Latent,
+        actions: Tensor<L>,
+    ) -> Result<(Tensor<2>, Tensor<2>), Self::Error>
+    where
+        Self: 'm,
+    {
+        models
+            .actor
             .log_prob_and_entropy(observations, actions)
             .map_err(PPONetworkError::Policy)
     }
 
     /// Updates separate models from losses `[1]`, using the configured combined or independent clipping norms.
-    fn backpropagate_loss(
+    fn backpropagate_loss<'m>(
         &mut self,
+        models: &mut Self::TrainModels<'m>,
         actor_loss: Tensor<1>,
         critic_loss: Tensor<1>,
         gradient_clip: f64,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
         match self.combined_loss {
             true => {
                 let total_loss = actor_loss + critic_loss;
-                let models = self.model.clone();
-                let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &models);
-                clip_gradients(&models, &mut total_grad, gradient_clip)?;
+                let tuple_model = (models.actor.clone(), models.critic.clone());
+                let mut total_grad =
+                    GradientsParams::from_grads(total_loss.backward(), &tuple_model);
+                clip_gradients(&tuple_model, &mut total_grad, gradient_clip)?;
                 let mut actor_gradients = PPOGradientSelection {
                     gradients: &total_grad,
                     selected: GradientsParams::new(),
                 };
-                self.model.0.visit(&mut actor_gradients);
-                self.model.0 = self.actor_optimizer.step(
+                models.actor.visit(&mut actor_gradients);
+                *models.actor = models.actor_optimizer.step(
                     self.actor_learning_rate,
-                    self.model.0.clone(),
+                    models.actor.clone(),
                     actor_gradients.selected,
                 );
-                self.model.1 = self.critic_optimizer.step(
+                *models.critic = models.critic_optimizer.step(
                     self.critic_learning_rate,
-                    self.model.1.clone(),
+                    models.critic.clone(),
                     total_grad,
                 );
             }
             false => {
                 let mut actor_grad =
-                    GradientsParams::from_grads(actor_loss.backward(), &self.model.0);
-                clip_gradients(&self.model.0, &mut actor_grad, gradient_clip)?;
-                self.model.0 = self.actor_optimizer.step(
+                    GradientsParams::from_grads(actor_loss.backward(), models.actor);
+                clip_gradients(models.actor, &mut actor_grad, gradient_clip)?;
+                *models.actor = models.actor_optimizer.step(
                     self.actor_learning_rate,
-                    self.model.0.clone(),
+                    models.actor.clone(),
                     actor_grad,
                 );
 
                 let mut critic_grad =
-                    GradientsParams::from_grads(critic_loss.backward(), &self.model.1);
-                clip_gradients(&self.model.1, &mut critic_grad, gradient_clip)?;
-                self.model.1 = self.critic_optimizer.step(
+                    GradientsParams::from_grads(critic_loss.backward(), models.critic);
+                clip_gradients(models.critic, &mut critic_grad, gradient_clip)?;
+                *models.critic = models.critic_optimizer.step(
                     self.critic_learning_rate,
-                    self.model.1.clone(),
+                    models.critic.clone(),
                     critic_grad,
                 );
             }
@@ -494,7 +759,7 @@ where
     }
 }
 
-/// Groups the owned network configuration and native execution tensor types without adding execution methods.
+/// Groups the network configuration and native execution tensor types without adding execution methods.
 pub trait PPOModelTypes {
     type Network;
     type Observation: ObservationBatch;
@@ -503,7 +768,6 @@ pub trait PPOModelTypes {
 }
 
 /// A type-only group for the network configuration and native observation, latent, and policy-action tensors.
-/// PPO stores the actual models and tensors directly; this group contains no runtime values.
 pub struct PPOModelGroup<N, O = Tensor<2>, H = O, L = Tensor<2>> {
     types: PhantomData<(N, O, H, L)>,
 }
@@ -539,9 +803,9 @@ where
 #[cfg(test)]
 mod tests {
     use burn::{
-        module::{Module, ModuleVisitor, Param, ParamGroup},
-        nn::{Dropout, DropoutConfig, Initializer, Linear, LinearConfig, Relu},
-        optim::{AdamConfig, GradientsParams, SgdConfig},
+        module::{Module, ModuleVisitor, Param},
+        nn::{Initializer, Linear, LinearConfig, Relu},
+        optim::{ModuleOptimizer, SgdConfig},
         tensor::{DType, Device, Tensor},
     };
 
@@ -550,14 +814,15 @@ mod tests {
         tests::{NoopLogger, TwoStepTestGym, assert_close, mlp},
     };
     use super::{
-        PPOConfigurationError, PPONetwork, PPONetworkError, SeparatePPONetwork, SharedPPONetwork,
+        PPOConfigurationError, PPONetwork, PPONetworkError, SeparatePPOConfig, SeparatePPOModels,
+        SharedPPOActModels, SharedPPOConfig, SharedPPOModels,
     };
     use crate::{
         ClipGradientsError,
         agents::Agent,
         distributions::{CategoricalDistribution, GaussianDistribution},
         gym::{MultiGym, VectorizedGymWrapper},
-        models::{Forward, probabilistic_model::ProbabilisticPolicyModel},
+        models::probabilistic_model::ProbabilisticPolicyModel,
         parameter_schedule::{LinearSchedule, ScheduleProgress},
         spaces::BoxSpace,
     };
@@ -570,227 +835,8 @@ mod tests {
             .valid()
     }
 
-    #[derive(Module, Debug)]
-    struct DropoutTrunk {
-        dropout: Dropout,
-    }
-
-    impl Forward<Tensor<2>> for DropoutTrunk {
-        type Output = Tensor<2>;
-        type Error = Infallible;
-
-        /// Applies dropout to `[batch_size, features]`, preserving shape, dtype, and device.
-        fn forward(&self, observations: Tensor<2>) -> Result<Tensor<2>, Self::Error> {
-            Ok(self.dropout.forward(observations))
-        }
-    }
-
-    #[test]
-    fn networks_traverse_and_map_parameters() {
-        let device = Device::flex().autodiff();
-        let shared = SharedPPONetwork::builder()
-            .shared_network(layer(&device))
-            .actor_head(layer(&device))
-            .critic_head(layer(&device))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .build()
-            .unwrap();
-        assert_eq!(shared.num_params(), 18);
-        assert_eq!(shared.devices(), vec![device.clone()]);
-        let frozen = shared.freeze_group(ParamGroup::from_path("1.weight"));
-        assert!(!frozen.model.1.weight.is_require_grad());
-        assert!(frozen.model.0.weight.is_require_grad());
-        assert!(frozen.model.2.weight.is_require_grad());
-
-        let separate = SeparatePPONetwork::builder()
-            .actor_network(layer(&device))
-            .critic_network(layer(&device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(0.01)
-            .critic_learning_rate(0.01)
-            .build()
-            .unwrap();
-        assert_eq!(separate.num_params(), 12);
-        let frozen = separate.freeze_group(ParamGroup::from_path("1.weight"));
-        assert!(frozen.model.0.weight.is_require_grad());
-        assert!(!frozen.model.1.weight.is_require_grad());
-    }
-
-    #[test]
-    fn validation_networks_share_captured_schedules() {
-        let start = 0.01;
-        let shared = SharedPPONetwork::builder()
-            .shared_network(Relu)
-            .actor_head(Relu)
-            .critic_head(Relu)
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(move |progress| start * (1.0 - progress))
-            .build()
-            .unwrap();
-        let validation = shared.valid();
-        assert!(std::sync::Arc::ptr_eq(
-            &shared.learning_rate_schedule,
-            &validation.learning_rate_schedule,
-        ));
-        assert_eq!(validation.learning_rate_schedule.value(0.5), 0.005);
-
-        let separate = SeparatePPONetwork::builder()
-            .actor_network(Relu)
-            .critic_network(Relu)
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(move |progress| start * (1.0 - progress))
-            .critic_learning_rate(move |progress| start * (1.0 - progress))
-            .build()
-            .unwrap();
-        let validation = separate.valid();
-        assert!(std::sync::Arc::ptr_eq(
-            &separate.actor_learning_rate_schedule,
-            &validation.actor_learning_rate_schedule,
-        ));
-        assert!(std::sync::Arc::ptr_eq(
-            &separate.critic_learning_rate_schedule,
-            &validation.critic_learning_rate_schedule,
-        ));
-    }
-
-    #[test]
-    fn validation_views_preserve_training_flags_and_frozen_parameters() {
-        let device = Device::flex().autodiff().gradient_checkpointing();
-        let network = SharedPPONetwork::builder()
-            .shared_network(DropoutTrunk {
-                dropout: DropoutConfig::new(0.5).init(),
-            })
-            .actor_head(ProbabilisticPolicyModel::new(
-                layer(&device),
-                CategoricalDistribution,
-            ))
-            .critic_head(
-                LinearConfig::new(2, 1)
-                    .with_initializer(Initializer::Constant { value: 0.5 })
-                    .init(&device)
-                    .no_grad(),
-            )
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .build()
-            .unwrap();
-        let critic_id = network.model.2.weight.id;
-        let observations = Tensor::<2>::ones([2, 2], &device);
-
-        {
-            let validation = Module::valid(&network);
-            assert!(!validation.model.0.dropout.training.is_enabled());
-            assert!(network.model.0.dropout.training.is_enabled());
-            assert_eq!(validation.model.2.weight.id, critic_id);
-            assert_eq!(
-                validation.model.2.weight.val().to_data(),
-                network.model.2.weight.val().to_data(),
-            );
-            let latent = validation
-                .forward_observations(observations.without_autodiff())
-                .unwrap();
-            assert!(!latent.device().is_autodiff());
-            assert_eq!(latent.to_data().try_to_vec::<f32>().unwrap(), [1.0; 4]);
-        }
-
-        assert!(network.model.0.dropout.training.is_enabled());
-        assert!(!network.model.2.weight.is_require_grad());
-        assert_eq!(network.model.2.weight.id, critic_id);
-        assert_eq!(
-            network
-                .model
-                .2
-                .weight
-                .val()
-                .device()
-                .gradient_checkpointing_strategy(),
-            device.gradient_checkpointing_strategy(),
-        );
-    }
-
-    #[test]
-    fn shared_validation_views_disable_gradients_and_refresh_after_updates() {
-        let device = Device::flex().autodiff();
-        let mut network = SharedPPONetwork::builder()
-            .shared_network(layer(&device))
-            .actor_head(ProbabilisticPolicyModel::new(
-                layer(&device),
-                CategoricalDistribution,
-            ))
-            .critic_head(
-                LinearConfig::new(2, 1)
-                    .with_initializer(Initializer::Constant { value: 0.5 })
-                    .init(&device),
-            )
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .build()
-            .unwrap();
-        let observations = Tensor::from_data([[1.0f32, 2.0], [3.0, 4.0]], &device);
-
-        let previous = {
-            let validation = Module::valid(&network);
-            let latent = PPONetwork::<Tensor<2>, 2>::forward_observations(
-                &validation,
-                observations.clone().without_autodiff(),
-            )
-            .unwrap();
-            let values =
-                PPONetwork::<Tensor<2>, 2>::forward_values(&validation, latent.clone()).unwrap();
-            let actions = PPONetwork::<Tensor<2>, 2>::mode(&validation, latent.clone()).unwrap();
-            let (log_probs, entropy) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
-                &validation,
-                latent.clone(),
-                actions,
-            )
-            .unwrap();
-            assert!(!latent.device().is_autodiff());
-            assert!(!values.is_require_grad());
-            assert!(!log_probs.is_require_grad());
-            assert!(!entropy.is_require_grad());
-            let previous = values.to_data().try_to_vec::<f32>().unwrap();
-            assert!(network.models().0.weight.is_require_grad());
-
-            previous
-        };
-
-        let latent =
-            PPONetwork::<Tensor<2>, 2>::forward_observations(&network, observations.clone())
-                .unwrap();
-        let values = PPONetwork::<Tensor<2>, 2>::forward_values(&network, latent.clone()).unwrap();
-        let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, latent.clone()).unwrap();
-        let (log_probs, _) =
-            PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, latent, actions).unwrap();
-        assert!(values.device().is_autodiff());
-        assert!(log_probs.device().is_autodiff());
-        PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
-            &mut network,
-            -log_probs.mean(),
-            values.square().mean(),
-            1.0,
-        )
-        .unwrap();
-
-        let validation = Module::valid(&network);
-        let latent = PPONetwork::<Tensor<2>, 2>::forward_observations(
-            &validation,
-            observations.without_autodiff(),
-        )
-        .unwrap();
-        let current = PPONetwork::<Tensor<2>, 2>::forward_values(&validation, latent)
-            .unwrap()
-            .to_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert!(
-            previous
-                .iter()
-                .zip(current)
-                .any(|(before, after)| (before - after).abs() > 1e-6)
-        );
+    fn sgd() -> ModuleOptimizer {
+        SgdConfig::new().init()
     }
 
     #[test]
@@ -798,29 +844,42 @@ mod tests {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
         for combined_loss in [false, true] {
-            let mut network = SeparatePPONetwork::builder()
-                .actor_network(ProbabilisticPolicyModel::new(
-                    layer(&device),
-                    CategoricalDistribution,
-                ))
-                .critic_network(LinearConfig::new(2, 1).init(&device))
-                .actor_optimizer(SgdConfig::new().init())
-                .critic_optimizer(SgdConfig::new().init())
+            let mut actor =
+                ProbabilisticPolicyModel::new(layer(&device), CategoricalDistribution).train();
+            let mut critic = LinearConfig::new(2, 1).init(&device).train();
+            let mut actor_opt = sgd();
+            let mut critic_opt = sgd();
+            let mut config = SeparatePPOConfig::builder()
                 .actor_learning_rate(0.01)
                 .critic_learning_rate(0.01)
                 .combined_loss(combined_loss)
                 .build()
                 .unwrap();
+            let mut models = SeparatePPOModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_opt)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_opt)
+                .build();
             let observations = Tensor::from_data([[1.0f32, 2.0]], &device);
             let values =
-                PPONetwork::<Tensor<2>, 2>::forward_values(&network, observations.clone()).unwrap();
-            let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, observations.clone()).unwrap();
-            let (log_probs, _) =
-                PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, observations, actions)
+                PPONetwork::<Tensor<2>, 2>::forward_values(&config, &models, observations.clone())
                     .unwrap();
+            let valid = PPONetwork::<Tensor<2>, 2>::valid_models(&config, &models);
+            let actions =
+                PPONetwork::<Tensor<2>, 2>::sample_valid(&config, &valid, observations.clone())
+                    .unwrap();
+            let (log_probs, _) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
+                &config,
+                &models,
+                observations,
+                actions,
+            )
+            .unwrap();
             assert!(matches!(
                 PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
-                    &mut network,
+                    &mut config,
+                    &mut models,
                     -log_probs.mean(),
                     values.square().mean(),
                     f64::NAN,
@@ -836,14 +895,12 @@ mod tests {
     fn separate_validation_views_preserve_training_models_and_gradient_flow() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let mut network = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                layer(&device),
-                CategoricalDistribution,
-            ))
-            .critic_network(LinearConfig::new(2, 1).init(&device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor =
+            ProbabilisticPolicyModel::new(layer(&device), CategoricalDistribution).train();
+        let mut critic = LinearConfig::new(2, 1).init(&device).train();
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let mut config = SeparatePPOConfig::builder()
             .actor_learning_rate(0.01)
             .critic_learning_rate(0.01)
             .build()
@@ -851,19 +908,28 @@ mod tests {
         let observations = Tensor::from_data([[1.0f32, 2.0], [3.0, 4.0]], &device);
 
         {
-            let validation = Module::valid(&network);
-            let values = PPONetwork::<Tensor<2>, 2>::forward_values(
-                &validation,
+            let models = SeparatePPOModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_opt)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_opt)
+                .build();
+            let valid = PPONetwork::<Tensor<2>, 2>::valid_models(&config, &models);
+            let values = PPONetwork::<Tensor<2>, 2>::forward_values_valid(
+                &config,
+                &valid,
                 observations.clone().without_autodiff(),
             )
             .unwrap();
-            let actions = PPONetwork::<Tensor<2>, 2>::mode(
-                &validation,
+            let actions = PPONetwork::<Tensor<2>, 2>::sample_valid(
+                &config,
+                &valid,
                 observations.clone().without_autodiff(),
             )
             .unwrap();
-            let (log_probs, entropy) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
-                &validation,
+            let (log_probs, entropy) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy_valid(
+                &config,
+                &valid,
                 observations.clone().without_autodiff(),
                 actions,
             )
@@ -871,40 +937,41 @@ mod tests {
             assert!(!values.device().is_autodiff());
             assert!(!log_probs.is_require_grad());
             assert!(!entropy.is_require_grad());
-            assert!(network.models().1.weight.is_require_grad());
         }
+        assert!(critic.weight.is_require_grad());
 
+        let before = critic.weight.val().to_data().try_to_vec::<f32>().unwrap();
+        let mut models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build();
         let values =
-            PPONetwork::<Tensor<2>, 2>::forward_values(&network, observations.clone()).unwrap();
-        let actions = PPONetwork::<Tensor<2>, 2>::mode(&network, observations.clone()).unwrap();
-        let (log_probs, _) =
-            PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(&network, observations, actions)
+            PPONetwork::<Tensor<2>, 2>::forward_values(&config, &models, observations.clone())
                 .unwrap();
+        let valid = PPONetwork::<Tensor<2>, 2>::valid_models(&config, &models);
+        let actions =
+            PPONetwork::<Tensor<2>, 2>::sample_valid(&config, &valid, observations.clone())
+                .unwrap();
+        let (log_probs, _) = PPONetwork::<Tensor<2>, 2>::log_prob_and_entropy(
+            &config,
+            &models,
+            observations,
+            actions,
+        )
+        .unwrap();
         assert!(values.device().is_autodiff());
         assert!(log_probs.device().is_autodiff());
-        let before = network
-            .models()
-            .1
-            .weight
-            .val()
-            .to_data()
-            .try_to_vec::<f32>()
-            .unwrap();
         PPONetwork::<Tensor<2>, 2>::backpropagate_loss(
-            &mut network,
+            &mut config,
+            &mut models,
             -log_probs.mean(),
             values.square().mean(),
             1.0,
         )
         .unwrap();
-        let after = network
-            .models()
-            .1
-            .weight
-            .val()
-            .to_data()
-            .try_to_vec::<f32>()
-            .unwrap();
+        let after = critic.weight.val().to_data().try_to_vec::<f32>().unwrap();
         assert!(
             before
                 .iter()
@@ -914,96 +981,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_builder_owns_models_and_enables_parameter_gradients() {
-        let device = Device::flex().autodiff();
-        let network = SharedPPONetwork::builder()
-            .shared_network(layer(&device))
-            .actor_head(layer(&device))
-            .critic_head(layer(&device))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(|progress| 0.001 * (1.0 - progress))
-            .build()
-            .unwrap();
-        let mut network = network;
-
-        assert!(network.model.0.weight.val().is_require_grad());
-        assert!(network.model.1.weight.val().is_require_grad());
-        assert!(network.model.2.weight.val().is_require_grad());
-        assert_eq!(network.learning_rate, 0.001);
-        assert_eq!(network.learning_rate_schedule.value(0.5), 0.0005);
-
-        let models = (network.model.0, network.model.1, network.model.2);
-        let loss =
-            models.0.weight.val().sum() + models.1.weight.val().sum() + models.2.weight.val().sum();
-        let gradients = GradientsParams::from_grads(loss.backward(), &models);
-        let models = network
-            .optimizer
-            .step(network.learning_rate, models, gradients);
-        for model in [models.0, models.1, models.2] {
-            assert!(
-                (model.weight.val().into_data().try_to_vec::<f32>().unwrap()[0] - 0.499).abs()
-                    < 1e-6
-            );
-        }
-    }
-
-    #[test]
-    fn separate_builder_preserves_independent_rates_and_combined_loss() {
-        let device = Device::flex().autodiff();
-        let network = SeparatePPONetwork::builder()
-            .actor_network(layer(&device))
-            .critic_network(layer(&device))
-            .actor_optimizer(AdamConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(|progress| 0.001 * (1.0 - progress))
-            .critic_learning_rate(|progress| 0.002 * (1.0 - progress))
-            .combined_loss(true)
-            .build()
-            .unwrap();
-        let mut network = network;
-
-        assert!(network.model.0.weight.val().is_require_grad());
-        assert!(network.model.1.weight.val().is_require_grad());
-        assert_eq!(network.actor_learning_rate, 0.001);
-        assert_eq!(network.critic_learning_rate, 0.002);
-        assert_eq!(network.actor_learning_rate_schedule.value(0.5), 0.0005);
-        assert_eq!(network.critic_learning_rate_schedule.value(0.5), 0.001);
-        assert!(network.combined_loss);
-
-        let actor_gradients = GradientsParams::from_grads(
-            network.model.0.weight.val().sum().backward(),
-            &network.model.0,
-        );
-        let critic_gradients = GradientsParams::from_grads(
-            network.model.1.weight.val().sum().backward(),
-            &network.model.1,
-        );
-        let actor = network.actor_optimizer.step(
-            network.actor_learning_rate,
-            network.model.0,
-            actor_gradients,
-        );
-        let critic = network.critic_optimizer.step(
-            network.critic_learning_rate,
-            network.model.1,
-            critic_gradients,
-        );
-        assert!(
-            (actor.weight.val().into_data().try_to_vec::<f32>().unwrap()[0] - 0.499).abs() < 1e-6
-        );
-        assert!(
-            (critic.weight.val().into_data().try_to_vec::<f32>().unwrap()[0] - 0.498).abs() < 1e-6
-        );
-    }
-
-    #[test]
-    fn network_builders_reject_invalid_learning_rates() {
+    fn config_builders_reject_invalid_learning_rates() {
         for rate in [0.0, -0.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let shared = SharedPPONetwork::builder()
-                .shared_network(Relu)
-                .actor_head(Relu)
-                .critic_head(Relu)
-                .optimizer(SgdConfig::new().init())
+            let shared = SharedPPOConfig::<Relu, Relu, Relu>::builder()
                 .learning_rate(rate)
                 .build();
             assert!(matches!(
@@ -1012,11 +992,7 @@ mod tests {
             ));
 
             for (actor_rate, critic_rate) in [(rate, 0.001), (0.001, rate)] {
-                let separate = SeparatePPONetwork::builder()
-                    .actor_network(Relu)
-                    .critic_network(Relu)
-                    .actor_optimizer(SgdConfig::new().init())
-                    .critic_optimizer(SgdConfig::new().init())
+                let separate = SeparatePPOConfig::<Relu, Relu>::builder()
                     .actor_learning_rate(actor_rate)
                     .critic_learning_rate(critic_rate)
                     .build();
@@ -1033,7 +1009,7 @@ mod tests {
         struct Parameters(Vec<f32>);
 
         impl ModuleVisitor for Parameters {
-            /// Reads each rank-D Float parameter to the host in visit order, preserving its shape and the model.
+            /// Visits rank-D Float parameter values while preserving their tensor shape.
             fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
                 self.0
                     .extend(param.val().into_data().try_to_vec::<f32>().unwrap());
@@ -1042,18 +1018,16 @@ mod tests {
         let device = Device::flex().autodiff();
         let mut updates = Vec::new();
         for combined in [false, true] {
-            let actor =
+            let mut actor =
                 ProbabilisticPolicyModel::new(mlp(4, 6, &device), GaussianDistribution::default());
-            let critic = mlp(4, 1, &device);
+            let mut critic = mlp(4, 1, &device);
+            let mut actor_opt = sgd();
+            let mut critic_opt = sgd();
             let mut before_actor = Parameters(Vec::new());
             let mut before_critic = Parameters(Vec::new());
             actor.visit(&mut before_actor);
             critic.visit(&mut before_critic);
-            let networks = SeparatePPONetwork::builder()
-                .actor_network(actor)
-                .critic_network(critic)
-                .actor_optimizer(SgdConfig::new().init())
-                .critic_optimizer(SgdConfig::new().init())
+            let config = SeparatePPOConfig::builder()
                 .actor_learning_rate(0.01)
                 .critic_learning_rate(0.02)
                 .combined_loss(combined)
@@ -1067,30 +1041,37 @@ mod tests {
                     &device,
                 ))
                 .observation_space(BoxSpace::new_unbounded([1, 4], &device))
-                .network_info(networks)
+                .network_config(config)
                 .normalize_advantage(false)
                 .gradient_clip(100.0)
                 .training_horizon(1)
                 .build()
                 .unwrap();
+            let mut models = SeparatePPOModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_opt)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_opt)
+                .build();
             let losses = agent
-                .compute_loss()
-                .observations(Tensor::ones([2, 4], (&device, DType::F32)))
-                .actions(Tensor::full([2, 3], 0.1, (&device, DType::F32)))
-                .old_log_probs(Tensor::zeros([2, 1], (&device, DType::F32)))
-                .advantages(Tensor::ones([2, 1], (&device, DType::F32)))
-                .returns(Tensor::ones([2, 1], (&device, DType::F32)))
-                .rewards(Tensor::ones([2, 1], (&device, DType::F32)))
-                .explained_variance(Tensor::zeros([1], (&device, DType::F32)))
-                .clip_range(0.2)
-                .call()
+                .compute_loss(
+                    &models,
+                    Tensor::ones([2, 4], (&device, DType::F32)),
+                    Tensor::full([2, 3], 0.1, (&device, DType::F32)),
+                    Tensor::zeros([2, 1], (&device, DType::F32)),
+                    Tensor::ones([2, 1], (&device, DType::F32)),
+                    Tensor::ones([2, 1], (&device, DType::F32)),
+                    Tensor::ones([2, 1], (&device, DType::F32)),
+                    None,
+                    Tensor::zeros([1], (&device, DType::F32)),
+                    0.2,
+                )
                 .unwrap();
-            agent.backpropagate_loss(losses).unwrap();
-            let network = &agent.network_info;
+            agent.backpropagate_loss(&mut models, losses).unwrap();
             let mut after_actor = Parameters(Vec::new());
             let mut after_critic = Parameters(Vec::new());
-            network.model.0.visit(&mut after_actor);
-            network.model.1.visit(&mut after_critic);
+            actor.visit(&mut after_actor);
+            critic.visit(&mut after_critic);
             assert_ne!(before_actor.0, after_actor.0);
             assert_ne!(before_critic.0, after_critic.0);
             updates.push((after_actor.0, after_critic.0));
@@ -1108,12 +1089,11 @@ mod tests {
         ]
         .try_into()
         .unwrap();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SharedPPONetwork::builder()
-            .shared_network(mlp(4, 4, &device))
-            .actor_head(actor)
-            .critic_head(mlp(4, 1, &device))
-            .optimizer(SgdConfig::new().init())
+        let mut shared = mlp(4, 4, &device);
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::builder()
             .learning_rate(LinearSchedule::new(1e-3, 1e-4))
             .build()
             .unwrap();
@@ -1121,7 +1101,7 @@ mod tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1129,25 +1109,57 @@ mod tests {
             .logger(&mut logger)
             .build()
             .unwrap();
-        agent.learn(&mut env, 2).unwrap();
+        agent
+            .learn(
+                SharedPPOModels::builder()
+                    .shared(&mut shared)
+                    .actor(&mut actor)
+                    .critic(&mut critic)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
         let observations = agent.current_observations.as_ref().unwrap().clone();
-        assert_eq!(agent.act(&observations, &mut ()).unwrap().dims(), [2, 1]);
         assert_eq!(
-            agent.act_deterministic(&observations).unwrap().dims(),
+            agent
+                .act(
+                    SharedPPOActModels::builder()
+                        .shared(&shared)
+                        .actor(&actor)
+                        .build(),
+                    &observations,
+                    &mut (),
+                )
+                .unwrap()
+                .dims(),
+            [2, 1]
+        );
+        assert_eq!(
+            agent
+                .act_deterministic(
+                    SharedPPOActModels::builder()
+                        .shared(&shared)
+                        .actor(&actor)
+                        .build(),
+                    &observations,
+                )
+                .unwrap()
+                .dims(),
             [2, 1]
         );
         assert_eq!(agent.episode_tracker.environment_count(), 2);
-        let network = &agent.network_info;
-        assert_close(network.learning_rate, 0.00082);
+        assert_close(agent.network_config.learning_rate, 0.00082);
         agent
             .set_learning_rate(LinearSchedule::new(0.5, 0.0))
             .unwrap();
-        assert_close(agent.network_info.learning_rate, 0.4);
+        assert_close(agent.network_config.learning_rate, 0.4);
         assert!(matches!(
             agent.set_learning_rate(-1.0),
             Err(PPOConfigurationError::InvalidLearningRate)
         ));
-        assert_close(agent.network_info.learning_rate, 0.4);
+        assert_close(agent.network_config.learning_rate, 0.4);
         agent.reset_current_observations();
         assert!(agent.current_observations.is_none());
         assert_eq!(agent.episode_tracker.environment_count(), 0);
@@ -1164,12 +1176,11 @@ mod tests {
         ]
         .try_into()
         .unwrap();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SeparatePPONetwork::builder()
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_network(actor)
-            .critic_network(mlp(4, 1, &device))
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(LinearSchedule::new(1e-3, 1e-4))
             .critic_learning_rate(LinearSchedule::new(1e-3, 1e-4))
             .build()
@@ -1178,7 +1189,7 @@ mod tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1188,12 +1199,22 @@ mod tests {
             .build()
             .unwrap();
         for (steps, rate, clip) in [(2, 0.00082, 0.18), (4, 0.00064, 0.16)] {
-            agent.learn(&mut env, 2).unwrap();
+            agent
+                .learn(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &mut env,
+                    2,
+                )
+                .unwrap();
             assert_eq!(agent.schedule_progress.elapsed_steps(), steps);
             assert_close(agent.schedule_progress.parameter(&*agent.clip_range), clip);
-            let network = &agent.network_info;
-            assert_close(network.actor_learning_rate, rate);
-            assert_close(network.critic_learning_rate, rate);
+            assert_close(agent.network_config.actor_learning_rate, rate);
+            assert_close(agent.network_config.critic_learning_rate, rate);
             if steps == 2 {
                 let saved = agent.schedule_progress();
                 assert_eq!(saved.training_horizon(), Some(10));
@@ -1204,21 +1225,36 @@ mod tests {
             }
         }
         let observations = Tensor::zeros([2, 4], (&device, DType::F32));
-        assert_eq!(agent.act(&observations, &mut ()).unwrap().dims(), [2, 1]);
         assert_eq!(
-            agent.act_deterministic(&observations).unwrap().dims(),
+            agent.act(&actor, &observations, &mut ()).unwrap().dims(),
+            [2, 1]
+        );
+        assert_eq!(
+            agent
+                .act_deterministic(&actor, &observations)
+                .unwrap()
+                .dims(),
             [2, 1]
         );
         agent
             .set_learning_rate(LinearSchedule::new(0.5, 0.0))
             .unwrap();
-        let network = &agent.network_info;
-        assert_close(network.actor_learning_rate, 0.3);
-        assert_close(network.critic_learning_rate, 0.3);
-        agent.learn(&mut env, 2).unwrap();
-        let network = &agent.network_info;
-        assert_close(network.actor_learning_rate, 0.2);
-        assert_close(network.critic_learning_rate, 0.2);
+        assert_close(agent.network_config.actor_learning_rate, 0.3);
+        assert_close(agent.network_config.critic_learning_rate, 0.3);
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
+        assert_close(agent.network_config.actor_learning_rate, 0.2);
+        assert_close(agent.network_config.critic_learning_rate, 0.2);
         assert_eq!(logger.updates, 3);
     }
 
@@ -1235,19 +1271,18 @@ mod tests {
         };
         let mut invalid_env = env(3);
         let mut valid_env = env(2);
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SharedPPONetwork::builder()
-            .shared_network(mlp(4, 4, &device))
-            .actor_head(actor)
-            .critic_head(mlp(4, 1, &device))
-            .optimizer(SgdConfig::new().init())
+        let mut shared = mlp(4, 4, &device);
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::builder()
             .learning_rate(1e-3)
             .build()
             .unwrap();
         let mut agent = PPOAgent::builder()
             .action_space(valid_env.action_space())
             .observation_space(valid_env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1255,12 +1290,32 @@ mod tests {
             .build()
             .unwrap();
         assert!(matches!(
-            agent.learn(&mut invalid_env, 100),
+            agent.learn(
+                SharedPPOModels::builder()
+                    .shared(&mut shared)
+                    .actor(&mut actor)
+                    .critic(&mut critic)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &mut invalid_env,
+                100,
+            ),
             Err(super::super::PPOError::ConfigurationError(
                 PPOConfigurationError::BatchNotDivisibleByEnvironmentCount
             ))
         ));
-        agent.learn(&mut valid_env, 4).unwrap();
+        agent
+            .learn(
+                SharedPPOModels::builder()
+                    .shared(&mut shared)
+                    .actor(&mut actor)
+                    .critic(&mut critic)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &mut valid_env,
+                4,
+            )
+            .unwrap();
         assert_close(agent.schedule_progress.parameter(&*agent.clip_range), 0.1);
     }
 }

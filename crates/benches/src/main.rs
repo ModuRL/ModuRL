@@ -241,25 +241,19 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         cnn.num_params() + actor.num_params() + critic.num_params(),
         1_686_693
     );
-    let optimizer = AdamWConfig::new()
+    let mut cnn = cnn;
+    let mut actor = ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
+    let mut critic = critic;
+    let mut optimizer = AdamWConfig::new()
         .with_epsilon(1e-5)
         .with_weight_decay(0.0)
         .init();
-    let networks = SharedPPONetwork::builder()
-        .shared_network(cnn)
-        .actor_head(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .critic_head(critic)
-        .optimizer(optimizer)
-        .learning_rate(2.5e-4)
-        .build()?;
+    let network_config = SharedPPOConfig::builder().learning_rate(2.5e-4).build()?;
     let mut agent = debug_result(
         PPOAgent::builder()
             .action_space(action_space)
             .observation_space(envs.observation_space())
-            .network_info(networks)
+            .network_config(network_config)
             .batch_size(PPO_ROLLOUT_SIZE)
             .mini_batch_size(PPO_ROLLOUT_SIZE / 4)
             .num_epochs(4)
@@ -273,16 +267,49 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .training_horizon(args.warmup_steps + args.steps)
             .build(),
     )?;
-    debug_result(agent.learn(&mut envs, args.warmup_steps))?;
+    debug_result(
+        agent.learn(
+            SharedPPOModels::builder()
+                .shared(&mut cnn)
+                .actor(&mut actor)
+                .critic(&mut critic)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut envs,
+            args.warmup_steps,
+        ),
+    )?;
     device.sync()?;
     #[cfg(feature = "tracing")]
     if let Some(path) = &args.trace {
         return profile::record(path, device, args.trace_sync, || {
-            debug_result(agent.learn(&mut envs, args.steps))
+            debug_result(
+                agent.learn(
+                    SharedPPOModels::builder()
+                        .shared(&mut cnn)
+                        .actor(&mut actor)
+                        .critic(&mut critic)
+                        .optimizer(&mut optimizer)
+                        .build(),
+                    &mut envs,
+                    args.steps,
+                ),
+            )
         });
     }
     let start = Instant::now();
-    debug_result(agent.learn(&mut envs, args.steps))?;
+    debug_result(
+        agent.learn(
+            SharedPPOModels::builder()
+                .shared(&mut cnn)
+                .actor(&mut actor)
+                .critic(&mut critic)
+                .optimizer(&mut optimizer)
+                .build(),
+            &mut envs,
+            args.steps,
+        ),
+    )?;
     device.sync()?;
     Ok(start.elapsed().as_secs_f64())
 }
@@ -300,6 +327,7 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
     }
     let online = AtariQNetwork::new(device)?;
     assert_eq!(online.num_params(), 1_686_180);
+    let mut q_network = OnlineTarget::new(online);
     let horizon = args.warmup_steps + args.steps;
     let mut logger = DQNTimingLogger {
         device: device.clone(),
@@ -308,7 +336,7 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         sync_error: None,
         updates: 0,
     };
-    let optimizer = AdamWConfig::new()
+    let mut optimizer = AdamWConfig::new()
         .with_epsilon(1e-8)
         .with_weight_decay(0.0)
         .init();
@@ -316,9 +344,7 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         DQNAgent::builder()
             .action_space(envs.action_space())
             .observation_space(envs.observation_space())
-            .online_q_network(online)
             .logger(&mut logger)
-            .optimizer(optimizer)
             .learning_rate(1e-4)
             .replay_capacity(DQN_REPLAY_CAPACITY)
             .batch_size(32)
@@ -333,7 +359,11 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .replay_device(Device::flex())
             .build(),
     )?;
-    debug_result(agent.learn(&mut envs, horizon))?;
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    debug_result(agent.learn(models, &mut envs, horizon))?;
     device.sync()?;
     if let Some(error) = logger.sync_error {
         return Err(error.into());
@@ -495,7 +525,8 @@ mod tests {
         let device = Device::cuda(0).autodiff();
         let envs = VectorizedGymWrapper::new(vec![ByteGym]).unwrap();
         let mut envs = DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone());
-        let model = AtariQNetwork::new(&device).unwrap();
+        let mut q_network = OnlineTarget::new(AtariQNetwork::new(&device).unwrap());
+        let mut optimizer = AdamWConfig::new().init();
         let mut logger = DQNTimingLogger {
             device: device.clone(),
             warmup_steps: 2,
@@ -506,8 +537,6 @@ mod tests {
         let mut agent = DQNAgent::builder()
             .action_space(envs.action_space())
             .observation_space(envs.observation_space())
-            .online_q_network(model)
-            .optimizer(AdamWConfig::new().init())
             .learning_rate(1e-4)
             .replay_capacity(8)
             .batch_size(2)
@@ -519,7 +548,11 @@ mod tests {
             .replay_device(Device::flex())
             .build()
             .unwrap();
-        agent.learn(&mut envs, 4).unwrap();
+        let models = QModels::builder()
+            .network(&mut q_network)
+            .optimizer(&mut optimizer)
+            .build();
+        agent.learn(models, &mut envs, 4).unwrap();
         device.sync().unwrap();
         assert_eq!(logger.updates, 3);
         assert!(logger.start.is_some());
