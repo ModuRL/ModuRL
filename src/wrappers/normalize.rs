@@ -1,10 +1,13 @@
 //! Running observation and reward normalization wrappers.
 
+use std::path::Path;
+
 use crate::observation_batch::ObservationBatch;
 use crate::tensor_rank::TensorBatchTypes;
 use burn::{
     module::{Module, Param},
-    tensor::{DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
+    store::{ModuleRecord, RecordError},
+    tensor::{Bytes, DType, Device, Tensor, TensorData, TensorReadError, kind::Basic},
 };
 
 use crate::{
@@ -58,6 +61,25 @@ fn fixed(tensor: Tensor<1>) -> Param<Tensor<1>> {
 }
 
 impl RunningMeanStd {
+    /// Loads statistics into this template, keeping an in-memory snapshot of the checkpoint.
+    /// Like Burn, it tries the `.bpk` extension for a missing extensionless path.
+    pub fn try_load_file(self, path: impl AsRef<Path>) -> Result<Self, RecordError> {
+        let path = path.as_ref();
+        let resolved_path = if path.extension().is_none() && !path.exists() {
+            path.with_extension("bpk")
+        } else {
+            path.to_path_buf()
+        };
+        let bytes = std::fs::read(&resolved_path).map_err(|err| {
+            RecordError::Io(format!(
+                "I/O error: cannot read '{}': {err}",
+                resolved_path.display()
+            ))
+        })?;
+        let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(bytes))?;
+        self.try_load_record(record)
+    }
+
     /// Starts `size` components at zero mean and unit variance on `device`. This is also the
     /// template `try_load_file` loads saved statistics into; a file of another length is rejected.
     pub fn new(size: usize, device: &Device) -> Self {
@@ -510,14 +532,18 @@ pub struct NormalizeRewardGym<G> {
 }
 
 impl<G> NormalizeRewardGym<G> {
-    /// Rejects a non-finite `gamma` or one outside `0..=1`.
-    pub fn new(gym: G, gamma: f64) -> Result<Self, NormalizeRewardGymConfigurationError> {
+    /// Exports reward statistics on `device`. Rejects a non-finite `gamma` or one outside `0..=1`.
+    pub fn new(
+        gym: G,
+        gamma: f64,
+        device: &Device,
+    ) -> Result<Self, NormalizeRewardGymConfigurationError> {
         if !gamma.is_finite() || !(0.0..=1.0).contains(&gamma) {
             return Err(NormalizeRewardGymConfigurationError::InvalidGamma);
         }
         Ok(Self {
             gym,
-            device: Device::default(),
+            device: device.clone(),
             moments: RewardMoments {
                 mean: 0.0,
                 variance: 1.0,
@@ -558,7 +584,7 @@ impl<G> NormalizeRewardGym<G> {
     }
 
     /// The current running statistics of the discounted return, with one component, built from
-    /// the wrapper's host `f64` copy on the device of the installed statistics (Burn's default
+    /// the wrapper's host `f64` copy on the device of the installed statistics (the constructor's
     /// device otherwise), in `f64` where that device supports it.
     pub fn statistics(&self) -> RunningMeanStd {
         RunningMeanStd::from_moments(&self.device, self.moments)
@@ -697,6 +723,7 @@ mod tests {
         },
     };
     use burn::module::Module;
+    use burn::store::RecordError;
     use burn::tensor::{DType, Device, Tensor, TensorData};
 
     use proptest::{collection::vec, option, prelude::*};
@@ -748,7 +775,7 @@ mod tests {
     }
 
     /// Saves `statistics` with Burn and loads them into a fresh template, as the docs show.
-    /// Deletes the checkpoint on drop; Burn reads loaded tensors from it lazily.
+    /// Deletes the checkpoint on drop.
     struct Checkpoint(std::path::PathBuf);
 
     impl Drop for Checkpoint {
@@ -783,6 +810,27 @@ mod tests {
             .unwrap();
         assert_eq!(host(loaded.mean.val()), vec![1.0]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn burn_022_statistics_load_via_extension_fallback_and_outlive_the_file() {
+        let path = temp_path("burn-022");
+        std::fs::write(&path, include_bytes!("fixtures/burn-022-statistics.bpk")).unwrap();
+        let template = || RunningMeanStd::new(2, &Device::flex());
+        let extensionless = path.with_extension("");
+        let loaded = template().try_load_file(&extensionless).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        loaded.validate().unwrap();
+        assert_eq!(host(loaded.mean.val()), vec![1.0, -2.0]);
+        assert_eq!(host(loaded.variance.val()), vec![2.0, 4.0]);
+        assert_eq!(host(loaded.count.val()), vec![3.0]);
+
+        let missing = template().try_load_file(&extensionless).unwrap_err();
+        assert!(matches!(missing, RecordError::Io(_)));
+        std::fs::write(&extensionless, b"invalid").unwrap();
+        let invalid = template().try_load_file(&extensionless).unwrap_err();
+        assert!(matches!(invalid, RecordError::Io(_)));
+        std::fs::remove_file(&extensionless).unwrap();
     }
 
     fn scalar_moments(statistics: &RunningMeanStd) -> RewardMoments {
@@ -879,13 +927,15 @@ mod tests {
                 Err(NormalizeObservationGymConfigurationError::InvalidClip)
             ));
             assert!(matches!(
-                NormalizeRewardGym::new((), 0.99).unwrap().with_clip(limit),
+                NormalizeRewardGym::new((), 0.99, &Device::flex())
+                    .unwrap()
+                    .with_clip(limit),
                 Err(NormalizeRewardGymConfigurationError::InvalidClip)
             ));
         }
         for gamma in [-0.1, 1.1, f64::NAN] {
             assert!(matches!(
-                NormalizeRewardGym::new((), gamma),
+                NormalizeRewardGym::new((), gamma, &Device::flex()),
                 Err(NormalizeRewardGymConfigurationError::InvalidGamma)
             ));
         }
@@ -927,12 +977,23 @@ mod tests {
     }
 
     #[test]
+    fn reward_statistics_use_the_requested_device() {
+        let device = Device::cpu();
+        let statistics = NormalizeRewardGym::new((), 0.99, &device)
+            .unwrap()
+            .statistics();
+        assert_eq!(statistics.mean.val().device(), device);
+        assert_eq!(statistics.variance.val().device(), device);
+        assert_eq!(statistics.count.val().device(), device);
+    }
+
+    #[test]
     fn normalizes_and_clips_rewards() {
         let gym = TestGym::new([
             TestGym::step(1.0, 1.0, false, false, 1),
             TestGym::step(2.0, 1.0, false, false, 2),
         ]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99)
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex())
             .unwrap()
             .with_clip(10.0)
             .unwrap();
@@ -952,7 +1013,7 @@ mod tests {
             TestGym::step(2.0, 2.0, false, true, 2),
             TestGym::step(3.0, 3.0, false, false, 3),
         ]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99).unwrap();
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex()).unwrap();
 
         wrapper.step(action()).unwrap();
         wrapper.step(action()).unwrap();
@@ -977,7 +1038,7 @@ mod tests {
     #[test]
     fn reward_normalization_restores_running_statistics_and_inner_state() {
         assert_state_round_trip(
-            NormalizeRewardGym::new(StateTestGym::new(41), 0.9).unwrap(),
+            NormalizeRewardGym::new(StateTestGym::new(41), 0.9, &Device::flex()).unwrap(),
             state_action(),
             1,
             2,
@@ -1122,8 +1183,12 @@ mod tests {
                 None => wrapper,
             };
             let mut training = with_clip(
-                NormalizeRewardGym::new(script(&mut rewards.iter().copied().chain(probe_steps())), gamma)
-                    .unwrap(),
+                NormalizeRewardGym::new(
+                    script(&mut rewards.iter().copied().chain(probe_steps())),
+                    gamma,
+                    &Device::flex(),
+                )
+                .unwrap(),
             );
             if let Some(statistics) = installed {
                 training = training.with_statistics(statistics).unwrap();
@@ -1146,7 +1211,7 @@ mod tests {
 
             training.update_statistics = false;
             let mut evaluation = with_clip(
-                NormalizeRewardGym::new(script(&mut probe_steps()), gamma)
+                NormalizeRewardGym::new(script(&mut probe_steps()), gamma, &Device::flex())
                     .unwrap()
                     .with_statistics(loaded)
                     .unwrap()
@@ -1226,7 +1291,7 @@ mod tests {
     fn rejects_multi_component_reward_statistics() {
         let statistics = stats(&[0.0, 0.0], &[1.0, 1.0], 1.0).unwrap();
         assert!(matches!(
-            NormalizeRewardGym::new((), 0.99)
+            NormalizeRewardGym::new((), 0.99, &Device::flex())
                 .unwrap()
                 .with_statistics(statistics),
             Err(NormalizeRewardGymConfigurationError::InvalidStatisticsSize(
@@ -1238,7 +1303,7 @@ mod tests {
     #[test]
     fn validate_reports_statistics_broken_by_non_finite_rewards() {
         let gym = TestGym::new([TestGym::step(0.0, f32::NAN, false, false, 1)]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99).unwrap();
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex()).unwrap();
         wrapper.step(action()).unwrap();
         assert!(matches!(
             wrapper.statistics().validate(),
@@ -1260,7 +1325,7 @@ mod tests {
         observation.set_state(&state).unwrap();
         assert!(observation.update_statistics);
 
-        let mut reward = NormalizeRewardGym::new(StateTestGym::new(5), 0.9)
+        let mut reward = NormalizeRewardGym::new(StateTestGym::new(5), 0.9, &Device::flex())
             .unwrap()
             .with_update_statistics(false);
         reward.step(state_action()).unwrap();

@@ -835,7 +835,6 @@ mod tests {
     use burn::tensor::Float;
 
     /// Exercises `[batch_size, 2]` tensors, preserving their values, kind, and dtype.
-    #[allow(deprecated)]
     fn exercise_tensor_ops<K: Autodiff>(items: Vec<Tensor<1, K>>, dtype: DType) {
         let batch = <Tensor<2, K> as ObservationBatch>::stack(items).unwrap();
         assert_eq!(batch.dims(), [2, 2]);
@@ -880,8 +879,8 @@ mod tests {
             ObservationBatch::row(&empty, 0),
             Err(ObservationBatchError::IndexOutOfBounds { .. })
         ));
-        let moved = ObservationBatch::to_device(batch.clone(), &Device::ndarray());
-        assert_eq!(moved.device(), Device::ndarray());
+        let moved = ObservationBatch::to_device(batch.clone(), &Device::cpu());
+        assert_eq!(moved.device(), Device::cpu());
         assert_eq!(moved.dtype(), dtype);
         assert_eq!(moved.dims(), batch.dims());
         assert_eq!(
@@ -940,9 +939,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn boolean_selection_preserves_dtype_and_can_be_concatenated() {
-        for device in [Device::flex(), Device::ndarray()] {
+        for device in [Device::flex(), Device::cpu()] {
             let batch = Tensor::<2, Bool>::from_data([[true, false], [false, true]], &device);
             for rows in [vec![1i32], vec![]] {
                 let indices = Tensor::from_data(rows.as_slice(), (&device, DType::I32));
@@ -970,10 +968,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn boolean_transfer_uses_destination_storage_and_preserves_values() {
-        for source in [Device::flex(), Device::ndarray()] {
-            for destination in [Device::flex(), Device::ndarray()] {
+        for source in [Device::flex(), Device::cpu()] {
+            for destination in [Device::flex(), Device::cpu()] {
                 let source = source.clone().autodiff();
                 let batch = Tensor::<2, Bool>::from_data([[true, false], [false, true]], &source);
                 let transferred = ObservationBatch::to_device(batch, &destination);
@@ -991,9 +988,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn selection_accepts_original_integer_index_dtypes() {
-        for device in [Device::flex(), Device::ndarray()] {
+        for device in [Device::flex(), Device::cpu()] {
             for dtype in [DType::I32, DType::I64, DType::U8] {
                 let indices = Tensor::<1, Int>::from_data([1i32, 0], (&device, dtype));
                 let floats = Tensor::<2>::from_data([[1.0f32], [2.0]], &device);
@@ -1030,7 +1026,6 @@ mod tests {
     }
 
     /// Checks errors for combining `[2]` items or `[batch_size, 2]` batches.
-    #[allow(deprecated)]
     fn exercise_combination_errors<K: Autodiff>(dtype: DType, other_dtype: DType) {
         let device = Device::flex();
         assert!(matches!(
@@ -1072,14 +1067,14 @@ mod tests {
         assert!(matches!(
             <Tensor<2, K> as ObservationBatch>::stack(vec![
                 Tensor::empty([2], (&device, dtype)),
-                Tensor::empty([2], (&Device::ndarray(), dtype))
+                Tensor::empty([2], (&Device::cpu(), dtype))
             ]),
             Err(ObservationBatchError::DeviceMismatch)
         ));
         assert!(matches!(
             <Tensor<2, K> as ObservationBatch>::cat(vec![
                 Tensor::empty([1, 2], (&device, dtype)),
-                Tensor::empty([2, 2], (&Device::ndarray(), dtype))
+                Tensor::empty([2, 2], (&Device::cpu(), dtype))
             ]),
             Err(ObservationBatchError::DeviceMismatch)
         ));
@@ -1092,7 +1087,6 @@ mod tests {
     }
 
     /// Checks row and select bounds for `[2, 2]` batches without invoking backend indexing.
-    #[allow(deprecated)]
     fn exercise_index_errors<K: Autodiff>(batch: Tensor<2, K>) {
         for index in [2, usize::MAX] {
             assert!(matches!(
@@ -1113,7 +1107,7 @@ mod tests {
             matches!(ObservationBatch::select(batch.clone(), Tensor::from_data([u64::MAX], (&batch.device(), DType::U64))), Err(ObservationBatchError::IndexOutOfBounds { index, .. }) if index == i128::from(u64::MAX))
         );
         assert!(matches!(
-            ObservationBatch::select(batch, Tensor::from_data([0i32], &Device::ndarray())),
+            ObservationBatch::select(batch, Tensor::from_data([0i32], &Device::cpu())),
             Err(ObservationBatchError::DeviceMismatch)
         ));
     }
@@ -1181,7 +1175,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn replace_rows_preserves_dtype_gradients_and_validates_inputs() {
         let device = Device::flex().autodiff();
         let batch = Tensor::<2>::from_data([[1.0f64, 2.0], [3.0, 4.0]], (&device, DType::F64))
@@ -1263,10 +1256,7 @@ mod tests {
             Err(ObservationBatchError::DTypeMismatch { index: 0, .. })
         ));
         assert!(matches!(
-            ObservationBatch::replace_rows(
-                plain,
-                vec![(0, Tensor::zeros([2], &Device::ndarray()))]
-            ),
+            ObservationBatch::replace_rows(plain, vec![(0, Tensor::zeros([2], &Device::cpu()))]),
             Err(ObservationBatchError::DeviceMismatch)
         ));
 
@@ -1283,7 +1273,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn tuple2_mixed_u8_and_float_operations_preserve_values_and_dtypes() {
         type Pair = (Tensor<4, Int>, Tensor<2>);
         let device = Device::flex();
@@ -1376,10 +1365,10 @@ mod tests {
             vec![90.0, 100.0, 30.0, 40.0]
         );
 
-        let moved = batch.clone().to_device(&Device::ndarray());
-        assert_eq!(moved.device(), Device::ndarray());
-        assert_eq!(moved.0.device(), Device::ndarray());
-        assert_eq!(moved.1.device(), Device::ndarray());
+        let moved = batch.clone().to_device(&Device::cpu());
+        assert_eq!(moved.device(), Device::cpu());
+        assert_eq!(moved.0.device(), Device::cpu());
+        assert_eq!(moved.1.device(), Device::cpu());
         assert_eq!(moved.0.dtype(), DType::U8);
         assert_eq!(moved.1.dtype(), DType::F32);
 
@@ -1389,7 +1378,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn tuple3_and_tuple4_mixed_kinds_work() {
         type Triple = (Tensor<2, Int>, Tensor<2>, Tensor<2, Bool>);
         type Quad = (Tensor<2>, Tensor<2, Int>, Tensor<2, Bool>, Tensor<3>);
@@ -1416,10 +1404,10 @@ mod tests {
                 Shape::Leaf(vec![1]),
             ])
         );
-        let triple_moved = triple.clone().to_device(&Device::ndarray());
-        assert_eq!(triple_moved.2.device(), Device::ndarray());
+        let triple_moved = triple.clone().to_device(&Device::cpu());
+        assert_eq!(triple_moved.2.device(), Device::cpu());
         assert_eq!(
-            triple_moved.2.into_data().try_to_vec::<bool>().unwrap(),
+            triple_moved.2.try_into_vec_as::<bool>().unwrap(),
             vec![true, false]
         );
         let triple_replaced = triple
@@ -1527,12 +1515,11 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn tuple_operations_reject_mismatched_batch_sizes_devices_and_empty_inputs() {
         type Pair = (Tensor<2>, Tensor<2, Int>);
         type Nested = ((Tensor<2>, Tensor<2, Int>), Tensor<2, Bool>);
         let flex = Device::flex();
-        let ndarray = Device::ndarray();
+        let cpu = Device::cpu();
 
         assert!(matches!(
             Pair::stack(Vec::new()),
@@ -1547,7 +1534,7 @@ mod tests {
         assert!(matches!(
             Pair::stack(vec![(
                 Tensor::zeros([2], &flex),
-                Tensor::zeros([1], (&ndarray, DType::U8)),
+                Tensor::zeros([1], (&cpu, DType::U8)),
             )]),
             Err(ObservationBatchError::DeviceMismatch)
         ));
@@ -1596,7 +1583,7 @@ mod tests {
         // Cross-field device mismatch on existing batch
         let bad_device: Pair = (
             Tensor::zeros([2, 2], &flex),
-            Tensor::zeros([2, 1], (&ndarray, DType::U8)),
+            Tensor::zeros([2, 1], (&cpu, DType::U8)),
         );
         assert!(matches!(
             Pair::cat(vec![bad_device.clone()]),
@@ -1653,18 +1640,18 @@ mod tests {
 
         // is_on_device / item_is_on_device recursively check every field
         assert!(!bad_device.is_on_device(&flex));
-        assert!(!bad_device.is_on_device(&ndarray));
+        assert!(!bad_device.is_on_device(&cpu));
         assert!(!Pair::item_is_on_device(
             &(
                 Tensor::zeros([2], &flex),
-                Tensor::zeros([1], (&ndarray, DType::U8)),
+                Tensor::zeros([1], (&cpu, DType::U8)),
             ),
             &flex
         ));
         let nested_mixed_device: Nested = (
             (
                 Tensor::zeros([2, 2], &flex),
-                Tensor::zeros([2, 1], (&ndarray, DType::U8)),
+                Tensor::zeros([2, 1], (&cpu, DType::U8)),
             ),
             Tensor::from_data([[true], [false]], &flex),
         );

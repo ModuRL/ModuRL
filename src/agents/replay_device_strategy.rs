@@ -38,9 +38,8 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(deprecated)]
     fn replay_device_keeps_storage_separate_from_optimization() {
-        let storage = Device::ndarray();
+        let storage = Device::cpu();
         let optimization = Device::flex().autodiff();
         let config =
             ReplayStorageConfig::from_models([optimization.clone()], Some(storage.clone()))

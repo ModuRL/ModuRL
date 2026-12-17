@@ -646,7 +646,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn vectorized_rewards_follow_observation_device_when_action_device_differs() {
         use std::convert::Infallible;
 
@@ -657,10 +656,10 @@ mod tests {
             type ActionSpace = BoxSpace<2>;
             type ObservationSpace = BoxSpace<2>;
 
-            /// Accepts actions shaped `[1]` on Flex and returns observations shaped `[2]` on NdArray.
+            /// Accepts actions shaped `[1]` on Flex and returns observations shaped `[2]` on CubeCL CPU.
             fn step(&mut self, _: Tensor<1>) -> Result<StepInfo, Infallible> {
                 Ok(StepInfo {
-                    observation: Tensor::zeros([2], &Device::ndarray()),
+                    observation: Tensor::zeros([2], &Device::cpu()),
                     reward: 1.5,
                     terminated: false,
                     truncated: false,
@@ -673,12 +672,12 @@ mod tests {
             }
 
             fn observation_space(&self) -> BoxSpace<2> {
-                BoxSpace::new_unbounded([1, 2], &Device::ndarray())
+                BoxSpace::new_unbounded([1, 2], &Device::cpu())
             }
 
             fn reset(&mut self) -> Result<ResetInfo, Infallible> {
                 Ok(ResetInfo {
-                    observation: Tensor::zeros([2], &Device::ndarray()),
+                    observation: Tensor::zeros([2], &Device::cpu()),
                     info: (),
                 })
             }
@@ -686,7 +685,7 @@ mod tests {
 
         let mut env = VectorizedGymWrapper::new(vec![SplitDeviceEnv, SplitDeviceEnv]).unwrap();
         let step = env.step(Tensor::zeros([2, 1], &Device::flex())).unwrap();
-        assert_eq!(step.observations.device(), Device::ndarray());
-        assert_eq!(step.rewards.device(), Device::ndarray());
+        assert_eq!(step.observations.device(), Device::cpu());
+        assert_eq!(step.rewards.device(), Device::cpu());
     }
 }

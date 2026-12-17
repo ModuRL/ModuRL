@@ -47,7 +47,7 @@ let gym = TimeLimitGym::new(gym, 500).expect("nonzero episode limit");
 let gym = NormalizeObservationGym::new(gym)
     .with_clip(10.0)
     .expect("finite positive observation clip");
-let gym = NormalizeRewardGym::new(gym, 0.99)
+let gym = NormalizeRewardGym::new(gym, 0.99, &device)
     .expect("discount in 0..=1")
     .with_clip(10.0)
     .expect("finite positive reward clip");
@@ -66,7 +66,8 @@ limit used in training.
 
 Statistics are kept in `f64` on devices that support it, otherwise in F32. Loading keeps the saved dtype, so load `f64` statistics on a device that supports
 `f64`, even if the policy runs on another device. `try_load_file` checks parameter names and shapes but not values, so call
-`validate()` before saving, and after loading before you overwrite or delete the file (Burn reads loaded values lazily); it also rejects tensors on different devices or with different dtypes. Statistics and
+`validate()` before saving and after loading; it also rejects tensors on different devices or with different dtypes.
+Loaded statistics own their snapshot, so you can overwrite or delete the checkpoint after loading. Statistics and
 model checkpoints are both `.bpk` files but are not interchangeable: each fails to load
 into the other.
 
@@ -77,8 +78,8 @@ of that component, its difference from the mean is divided by `sqrt(1e-8)` = `1e
 scales by 10,000; set `with_clip` to bound it. `NormalizeRewardGym` keeps its statistics on the host in `f64`, so
 stepping a CPU environment never touches the GPU; `statistics()` builds a new
 `RunningMeanStd` from them, in `f64` where the device supports it (F32 otherwise, never
-half precision), on the device of the
-statistics passed to `with_statistics` (Burn's default device otherwise).
+half precision), on the device passed to `new` or, if installed via `with_statistics`,
+the device of the saved statistics.
 
 `NormalizeObservationGym::statistics()` returns an `Option` because the wrapper sizes
 its statistics from the first observation; `NormalizeRewardGym::statistics()` always

@@ -43,32 +43,31 @@ class BackendCommandTests(unittest.TestCase):
             [("ppo", 40960, 40960), ("dqn", 4096, 80004)],
         )
 
-    def test_libtorch_selects_its_feature_and_preserves_the_cuda_workload(self):
-        command = run.command_for("modurl", self.arguments("libtorch"))
-        self.assertEqual(command[command.index("--features") + 1], "libtorch")
-        self.assertEqual(command[command.index("--backend") + 1], "libtorch")
-        self.assertEqual(command[command.index("--device") + 1], "cuda")
-        self.assertEqual(command[command.index("--steps") + 1], "40960")
+    def test_removed_libtorch_backend_is_rejected(self):
+        arguments = ["run.py", "--rom", str(Path(__file__)), "--backend", "libtorch"]
+        with mock.patch.object(sys, "argv", arguments):
+            with self.assertRaises(SystemExit):
+                run.parse_args()
 
     def test_native_cuda_keeps_its_feature(self):
         command = run.command_for("modurl", self.arguments("native"))
         self.assertEqual(command[command.index("--features") + 1], "cuda")
+        self.assertEqual(command[command.index("--backend") + 1], "native")
+        self.assertEqual(command[command.index("--device") + 1], "cuda")
+        self.assertEqual(command[command.index("--steps") + 1], "40960")
 
     def test_trace_enables_instrumentation_and_records_synchronization_mode(self):
-        args = self.arguments("libtorch")
+        args = self.arguments("native")
         args.trace_dir = Path("target/traces")
         args.trace_sync = True
         command = run.command_for("modurl", args)
-        self.assertEqual(command[command.index("--features") + 1], "libtorch,tracing")
+        self.assertEqual(command[command.index("--features") + 1], "cuda,tracing")
         self.assertEqual(command[command.index("--trace-sync") + 1], "true")
         self.assertEqual(Path(command[command.index("--trace") + 1]).parent, args.trace_dir)
 
-    def test_python_commands_do_not_change_with_the_modurl_backend(self):
+    def test_python_commands_use_their_own_backend(self):
         for framework in ("sb3", "cleanrl"):
-            self.assertEqual(
-                run.command_for(framework, self.arguments("libtorch")),
-                run.command_for(framework, self.arguments("native")),
-            )
+            self.assertNotIn("--backend", run.command_for(framework, self.arguments("native")))
             self.assertNotIn("--warmup" + "-steps", run.command_for(framework, self.arguments("native")))
         self.assertNotIn("--warmup" + "-steps", run.command_for("modurl", self.arguments("native")))
 

@@ -315,12 +315,7 @@ impl<B: ObservationBatch> AlignedObservationReplay<B> {
             });
         }
         validate_replay_shape("truncation", truncated, [count, 1])?;
-        let truncated = truncated
-            .clone()
-            .try_into_data()
-            .map_err(TensorReadError::from)?
-            .try_to_vec::<bool>()
-            .map_err(TensorReadError::from)?;
+        let truncated = truncated.try_to_vec_as::<bool>()?;
         let device = self.observations.device();
         let states = states.to_device(&device).without_autodiff();
         let next_states = next_states.to_device(&device).without_autodiff();
@@ -601,9 +596,9 @@ mod tests {
             TensorData::new((20u8..32).collect(), [3, 2, 2]),
             (&device, DType::U8),
         );
-        replay
-            .insert(0, batch(1), terminals, &flags(&[true, false, true]))
-            .unwrap();
+        let truncated = flags(&[true, false, true]).to_device(&Device::cpu());
+        assert_eq!(truncated.dtype(), DType::Bool(burn::tensor::BoolStore::U8));
+        replay.insert(0, batch(1), terminals, &truncated).unwrap();
         replay
             .insert(3, batch(2), batch(3), &flags(&[false; 3]))
             .unwrap();

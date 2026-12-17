@@ -656,6 +656,7 @@ mod tests {
             .hidden_layer_sizes(vec![16])
             .hidden_initializer(Initializer::Constant { value: gain })
             .output_initializer(Initializer::Constant { value: gain })
+            .bias_initializer(Initializer::Constant { value: 0.25 })
             .build()
             .unwrap()
     }

@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "cuda")]
     let device = Device::cuda(0);
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let device = Device::metal(burn::tensor::DeviceKind::DefaultDevice);
+    let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
     let device = device.autodiff();
     let environment_device = Device::flex();
     let env = VectorizedGymWrapper::from(CartPoleV1::builder().seed(42).build()?);

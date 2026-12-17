@@ -42,7 +42,7 @@ fn main() {
     #[cfg(feature = "cuda")]
     let device = Device::cuda(0);
     #[cfg(all(feature = "metal", not(feature = "cuda")))]
-    let device = Device::metal(burn::tensor::DeviceKind::DefaultDevice);
+    let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
     let device = device.autodiff();
     println!("Environment: {ENVIRONMENT_NAME}");
     println!("Using device: {device:?}");
@@ -51,7 +51,7 @@ fn main() {
     let env = NormalizeObservationGym::new(RecordRawRewardGym::new(env))
         .with_clip(10.0)
         .unwrap();
-    let env = NormalizeRewardGym::new(env, 0.99)
+    let env = NormalizeRewardGym::new(env, 0.99, &device)
         .unwrap()
         .with_clip(10.0)
         .unwrap();

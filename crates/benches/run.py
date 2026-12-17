@@ -29,7 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--algorithm", choices=("ppo", "dqn", "all"), default="ppo")
     parser.add_argument("--rom", type=Path, required=True, help="Path to a locally supplied Breakout ROM.")
     parser.add_argument("--device", choices=("cpu", "cuda", "metal"), default="cuda")
-    parser.add_argument("--backend", choices=("native", "libtorch"), default="native",
+    parser.add_argument("--backend", choices=("native",), default="native",
                         help="Tensor backend for ModuRL; Python runners keep using PyTorch.")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--steps", type=int)
@@ -51,8 +51,6 @@ def parse_args() -> argparse.Namespace:
         help="Python executable containing the pinned benchmark packages.",
     )
     args = parser.parse_args()
-    if args.backend == "libtorch" and args.device == "metal":
-        parser.error("LibTorch benchmarks require --device cpu or cuda")
     if args.trace_dir is not None and args.algorithm != "ppo":
         parser.error("--trace-dir requires --algorithm ppo")
     if args.trace_sync and args.trace_dir is None:
@@ -118,9 +116,7 @@ def command_for(framework: str, args: argparse.Namespace) -> list[str]:
     if framework == "modurl":
         command = ["cargo", "run", "--locked", "--release", "-p", "modurl-benches"]
         features = []
-        if args.backend == "libtorch":
-            features.append("libtorch")
-        elif args.device != "cpu":
+        if args.device != "cpu":
             features.append(args.device)
         if args.trace_dir is not None:
             features.append("tracing")
@@ -314,9 +310,8 @@ def run_algorithm(args: argparse.Namespace) -> None:
     }
     output = args.output
     if output is None:
-        backend_suffix = "-libtorch" if args.backend == "libtorch" else ""
         output = BENCH_DIR / "results" / (
-            f"{args.algorithm}-breakout-{args.device}{backend_suffix}-{platform.system().lower()}-{generated_at:%Y%m%d}.json"
+            f"{args.algorithm}-breakout-{args.device}-{platform.system().lower()}-{generated_at:%Y%m%d}.json"
         )
     if not output.is_absolute():
         output = WORKSPACE / output

@@ -345,11 +345,10 @@ impl Gym for ObservationEnv {
     }
 }
 
-#[allow(deprecated)]
 pub(super) fn mismatched_observations() -> Vec<Tensor<1>> {
     vec![
         Tensor::zeros([3], &Device::flex()),
         Tensor::zeros([2], (&Device::flex(), DType::F64)),
-        Tensor::zeros([2], &Device::ndarray()),
+        Tensor::zeros([2], &Device::cpu()),
     ]
 }

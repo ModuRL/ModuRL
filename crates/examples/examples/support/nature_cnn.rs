@@ -186,7 +186,7 @@ mod tests {
         #[cfg(feature = "cuda")]
         let device = Device::cuda(0).autodiff();
         #[cfg(all(feature = "metal", not(feature = "cuda")))]
-        let device = Device::metal(burn::tensor::DeviceKind::DefaultDevice).autodiff();
+        let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice).autodiff();
         #[cfg(not(any(feature = "cuda", feature = "metal")))]
         let device = Device::flex().autodiff();
         let model = NatureCnn::new(&device, false).unwrap().train();

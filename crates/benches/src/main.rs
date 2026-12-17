@@ -112,22 +112,7 @@ impl Args {
 
 fn select_device(name: &str, backend: &str) -> Result<Device, String> {
     if backend == "libtorch" {
-        #[cfg(feature = "libtorch")]
-        {
-            return match name {
-                "cuda" => Ok(Device::new(burn::backend::DispatchDevice::LibTorch(
-                    tch::Device::Cuda(0).into(),
-                ))),
-                "cpu" => Ok(Device::new(burn::backend::DispatchDevice::LibTorch(
-                    tch::Device::Cpu.into(),
-                ))),
-                _ => Err("LibTorch benchmarks require --device cpu or cuda".to_owned()),
-            };
-        }
-        #[cfg(not(feature = "libtorch"))]
-        {
-            return Err("LibTorch requires --features libtorch".to_owned());
-        }
+        return Err("Burn 0.23 removed the LibTorch backend; use --backend native".to_owned());
     }
     if backend != "native" {
         return Err(format!("unsupported backend: {backend}"));
@@ -147,7 +132,7 @@ fn select_device(name: &str, backend: &str) -> Result<Device, String> {
         "metal" => {
             #[cfg(feature = "metal")]
             {
-                Ok(Device::metal(burn::tensor::DeviceKind::DefaultDevice))
+                Ok(Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice))
             }
             #[cfg(not(feature = "metal"))]
             {
@@ -371,14 +356,6 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
 fn main() -> Result<(), Box<dyn Error>> {
     let args =
         Args::parse(env::args().skip(1)).map_err(|error| format!("argument error: {error}"))?;
-    #[cfg(feature = "libtorch")]
-    if args.backend == "libtorch" {
-        tch::set_num_threads(i32::try_from(args.threads)?);
-        if args.device == "cuda" && (!tch::Cuda::is_available() || !tch::Cuda::cudnn_is_available())
-        {
-            return Err("LibTorch CUDA benchmarks require CUDA and cuDNN".into());
-        }
-    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(args.threads)
         .build_global()?;
@@ -392,11 +369,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => unreachable!(),
     };
     let output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
-        "backend": format!("burn 0.22.0 ({})", args.backend), "device": args.device, "threads": args.threads,
-        "autotuning": if args.backend == "libtorch" || args.device == "cpu" { "not applicable" } else if cfg!(feature = "cuda") { "enabled" } else { "disabled" },
+        "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
+        "autotuning": if args.device == "cpu" { "not applicable" } else if cfg!(feature = "cuda") { "enabled" } else { "disabled" },
         "trace": args.trace,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },
-        "fusion": if args.backend == "libtorch" { "unavailable: LibTorch" } else if args.device == "cpu" { "unavailable: CPU Flex" } else { "enabled" },
+        "fusion": if args.device == "cpu" { "unavailable: CPU Flex" } else { "enabled" },
         "environment_workers": if args.algorithm == "ppo" { 32 } else { 0 },
         "worker_kind": if args.algorithm == "ppo" { "threads" } else { "none" },
         "measured_steps": args.steps, "warmup_steps": args.warmup_steps, "elapsed_seconds": elapsed,
@@ -462,19 +439,12 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "libtorch")]
     #[test]
-    fn libtorch_preserves_cpu_byte_inputs_and_model_gradients() {
-        let device = select_device("cpu", "libtorch").unwrap().autodiff();
-        let model = AtariQNetwork::new(&device).unwrap();
-        let observations = Tensor::<4, Int>::zeros([2, 4, 84, 84], (&Device::flex(), DType::U8))
-            .to_device(&device);
-        assert_eq!(observations.dtype(), DType::U8);
-        let output = model.forward(observations).unwrap();
-        assert_eq!(output.dims(), [2, 4]);
-        assert_eq!(output.dtype(), DType::F32);
-        let gradients = burn::optim::GradientsParams::from_grads(output.mean().backward(), &model);
-        assert!(!gradients.is_empty());
+    fn libtorch_is_rejected_instead_of_falling_back_to_native() {
+        assert_eq!(
+            select_device("cpu", "libtorch").unwrap_err(),
+            "Burn 0.23 removed the LibTorch backend; use --backend native"
+        );
     }
 
     #[cfg(feature = "cuda")]
