@@ -532,14 +532,18 @@ pub struct NormalizeRewardGym<G> {
 }
 
 impl<G> NormalizeRewardGym<G> {
-    /// Rejects a non-finite `gamma` or one outside `0..=1`.
-    pub fn new(gym: G, gamma: f64) -> Result<Self, NormalizeRewardGymConfigurationError> {
+    /// Exports reward statistics on `device`. Rejects a non-finite `gamma` or one outside `0..=1`.
+    pub fn new(
+        gym: G,
+        gamma: f64,
+        device: &Device,
+    ) -> Result<Self, NormalizeRewardGymConfigurationError> {
         if !gamma.is_finite() || !(0.0..=1.0).contains(&gamma) {
             return Err(NormalizeRewardGymConfigurationError::InvalidGamma);
         }
         Ok(Self {
             gym,
-            device: Device::default(),
+            device: device.clone(),
             moments: RewardMoments {
                 mean: 0.0,
                 variance: 1.0,
@@ -580,7 +584,7 @@ impl<G> NormalizeRewardGym<G> {
     }
 
     /// The current running statistics of the discounted return, with one component, built from
-    /// the wrapper's host `f64` copy on the device of the installed statistics (Burn's default
+    /// the wrapper's host `f64` copy on the device of the installed statistics (the constructor's
     /// device otherwise), in `f64` where that device supports it.
     pub fn statistics(&self) -> RunningMeanStd {
         RunningMeanStd::from_moments(&self.device, self.moments)
@@ -923,13 +927,15 @@ mod tests {
                 Err(NormalizeObservationGymConfigurationError::InvalidClip)
             ));
             assert!(matches!(
-                NormalizeRewardGym::new((), 0.99).unwrap().with_clip(limit),
+                NormalizeRewardGym::new((), 0.99, &Device::flex())
+                    .unwrap()
+                    .with_clip(limit),
                 Err(NormalizeRewardGymConfigurationError::InvalidClip)
             ));
         }
         for gamma in [-0.1, 1.1, f64::NAN] {
             assert!(matches!(
-                NormalizeRewardGym::new((), gamma),
+                NormalizeRewardGym::new((), gamma, &Device::flex()),
                 Err(NormalizeRewardGymConfigurationError::InvalidGamma)
             ));
         }
@@ -971,12 +977,23 @@ mod tests {
     }
 
     #[test]
+    fn reward_statistics_use_the_requested_device() {
+        let device = Device::cpu();
+        let statistics = NormalizeRewardGym::new((), 0.99, &device)
+            .unwrap()
+            .statistics();
+        assert_eq!(statistics.mean.val().device(), device);
+        assert_eq!(statistics.variance.val().device(), device);
+        assert_eq!(statistics.count.val().device(), device);
+    }
+
+    #[test]
     fn normalizes_and_clips_rewards() {
         let gym = TestGym::new([
             TestGym::step(1.0, 1.0, false, false, 1),
             TestGym::step(2.0, 1.0, false, false, 2),
         ]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99)
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex())
             .unwrap()
             .with_clip(10.0)
             .unwrap();
@@ -996,7 +1013,7 @@ mod tests {
             TestGym::step(2.0, 2.0, false, true, 2),
             TestGym::step(3.0, 3.0, false, false, 3),
         ]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99).unwrap();
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex()).unwrap();
 
         wrapper.step(action()).unwrap();
         wrapper.step(action()).unwrap();
@@ -1021,7 +1038,7 @@ mod tests {
     #[test]
     fn reward_normalization_restores_running_statistics_and_inner_state() {
         assert_state_round_trip(
-            NormalizeRewardGym::new(StateTestGym::new(41), 0.9).unwrap(),
+            NormalizeRewardGym::new(StateTestGym::new(41), 0.9, &Device::flex()).unwrap(),
             state_action(),
             1,
             2,
@@ -1166,8 +1183,12 @@ mod tests {
                 None => wrapper,
             };
             let mut training = with_clip(
-                NormalizeRewardGym::new(script(&mut rewards.iter().copied().chain(probe_steps())), gamma)
-                    .unwrap(),
+                NormalizeRewardGym::new(
+                    script(&mut rewards.iter().copied().chain(probe_steps())),
+                    gamma,
+                    &Device::flex(),
+                )
+                .unwrap(),
             );
             if let Some(statistics) = installed {
                 training = training.with_statistics(statistics).unwrap();
@@ -1190,7 +1211,7 @@ mod tests {
 
             training.update_statistics = false;
             let mut evaluation = with_clip(
-                NormalizeRewardGym::new(script(&mut probe_steps()), gamma)
+                NormalizeRewardGym::new(script(&mut probe_steps()), gamma, &Device::flex())
                     .unwrap()
                     .with_statistics(loaded)
                     .unwrap()
@@ -1270,7 +1291,7 @@ mod tests {
     fn rejects_multi_component_reward_statistics() {
         let statistics = stats(&[0.0, 0.0], &[1.0, 1.0], 1.0).unwrap();
         assert!(matches!(
-            NormalizeRewardGym::new((), 0.99)
+            NormalizeRewardGym::new((), 0.99, &Device::flex())
                 .unwrap()
                 .with_statistics(statistics),
             Err(NormalizeRewardGymConfigurationError::InvalidStatisticsSize(
@@ -1282,7 +1303,7 @@ mod tests {
     #[test]
     fn validate_reports_statistics_broken_by_non_finite_rewards() {
         let gym = TestGym::new([TestGym::step(0.0, f32::NAN, false, false, 1)]);
-        let mut wrapper = NormalizeRewardGym::new(gym, 0.99).unwrap();
+        let mut wrapper = NormalizeRewardGym::new(gym, 0.99, &Device::flex()).unwrap();
         wrapper.step(action()).unwrap();
         assert!(matches!(
             wrapper.statistics().validate(),
@@ -1304,7 +1325,7 @@ mod tests {
         observation.set_state(&state).unwrap();
         assert!(observation.update_statistics);
 
-        let mut reward = NormalizeRewardGym::new(StateTestGym::new(5), 0.9)
+        let mut reward = NormalizeRewardGym::new(StateTestGym::new(5), 0.9, &Device::flex())
             .unwrap()
             .with_update_statistics(false);
         reward.step(state_action()).unwrap();

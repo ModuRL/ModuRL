@@ -51,7 +51,7 @@ fn main() {
     let env = NormalizeObservationGym::new(RecordRawRewardGym::new(env))
         .with_clip(10.0)
         .unwrap();
-    let env = NormalizeRewardGym::new(env, 0.99)
+    let env = NormalizeRewardGym::new(env, 0.99, &device)
         .unwrap()
         .with_clip(10.0)
         .unwrap();
