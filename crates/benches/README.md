@@ -75,11 +75,22 @@ CUDA requires an NVIDIA driver and a CUDA-enabled PyTorch installation.
 CUDA is the default benchmark target for all three frameworks.
 Metal requires macOS and PyTorch MPS support.
 Enable the matching Cargo feature (`cuda` or `metal`). The manager reports a skip for a backend that was not compiled in. Runtime accelerator errors fail the worker rather than falling back to CPU.
-Accelerator features enable model operation fusion in ModuRL.
-The CUDA feature also enables kernel autotuning. CubeCL uses balanced tuning effort by default.
-Python runners compile their CNN encoders with PyTorch Inductor when a CUDA-compatible Triton installation is available.
-They report fusion as unavailable when that compiler is missing, including standard Windows PyTorch installations.
-Compiler setup occurs during warmup; reports record each runner's fusion status.
+Both accelerator features enable Burn operation fusion and CubeCL kernel autotuning.
+The Metal arm uses WGPU pinned to Metal/MSL; there is no separate generic WGPU arm.
+CubeCL defaults to balanced tuning effort. CPU Flex does not use CubeCL fusion or autotuning.
+
+SB3 and CleanRL default to PyTorch Inductor for the policy, value, Q and RND networks
+used by each workload, including PPO loss computation. Forward and backward graphs
+are warmed up outside timing. PPO uses fixed-size training minibatches; variable-size
+CleanRL terminal-value inference stays eager. If compilation fails (for example, no
+C++ compiler or CUDA-compatible Triton), or a new graph is requested after warmup,
+the worker starts over eagerly and reports `eager (compile unavailable)` with the
+reason in JSON. Use `--python-compile off` to request eager explicitly.
+
+JSON records each sample's fusion, autotuning and TF32 settings. CUDA permits TF32
+convolution in both implementations; PyTorch CUDA matmul follows the local worker's
+CubeK matmul setting (allowed by default). These flags permit reduced precision where
+supported; they do not guarantee identical kernel choices.
 
 ### LibTorch comparison
 

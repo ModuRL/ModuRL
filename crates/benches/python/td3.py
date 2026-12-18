@@ -54,7 +54,7 @@ def check_parameters(config, *models):
         raise ValueError(f"model has {count} parameters, expected {config['trainable_parameters']}")
 
 
-def make_sb3_td3_runner(config, device, timer=None):
+def make_sb3_td3_runner(config, device, timer=None, compiler=None):
     env = environment(config)
     noise = NormalActionNoise(np.zeros(config["actions"]),
                               np.full(config["actions"], config["exploration_noise"]))
@@ -71,7 +71,10 @@ def make_sb3_td3_runner(config, device, timer=None):
     )
     check_parameters(config, model.actor, model.critic)
     first = True
-    model.benchmark_fusion = "eager"
+    if compiler:
+        for network in (model.actor, model.actor_target, model.critic, model.critic_target):
+            compiler.method(network)
+        compiler.method(model.critic, "q1_forward")
     instrument_sb3(timer, model)
 
     def run(steps):
@@ -99,15 +102,17 @@ class CleanRLTD3(nn.Module):
         self.benchmark_updates = 0
         self.benchmark_actor_updates = 0
         self.num_timesteps = 0
-        self.benchmark_fusion = "eager"
 
 
-def make_cleanrl_td3_runner(config, device, timer=None):
+def make_cleanrl_td3_runner(config, device, timer=None, compiler=None):
     env = environment(config)
     observation, _ = env.reset(seed=config["seed"])
     env.action_space.seed(config["seed"])
     model = CleanRLTD3(config).to(device)
     check_parameters(config, model.actor, model.critics)
+    if compiler:
+        for network in (model.actor, model.actor_target, *model.critics, *model.critic_targets):
+            compiler.method(network)
     actor_optimizer = torch.optim.Adam(model.actor.parameters(), lr=config["learning_rate"],
                                        eps=config["adam_epsilon"])
     critic_optimizer = torch.optim.Adam(model.critics.parameters(), lr=config["learning_rate"],
@@ -167,8 +172,8 @@ def make_cleanrl_td3_runner(config, device, timer=None):
     return run, env.close, "cleanrl/td3_continuous_action.py@e421c2e5 (adapted)", model
 
 
-def make_td3_runner(args, device):
+def make_td3_runner(args, device, compiler=None):
     timer = getattr(args, "phase_timer", None)
     if args.framework == "sb3":
-        return make_sb3_td3_runner(args.config, device, timer)
-    return make_cleanrl_td3_runner(args.config, device, timer)
+        return make_sb3_td3_runner(args.config, device, timer, compiler)
+    return make_cleanrl_td3_runner(args.config, device, timer, compiler)

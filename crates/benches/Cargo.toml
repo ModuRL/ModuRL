@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
 burn-cubecl = { version = "=0.23.0-pre.3", default-features = false, optional = true }
+cubek-std = { version = "=0.4.0-pre.3", default-features = false, optional = true }
 modurl = { path = "../..", features = ["multithreading"] }
 modurl_ale = { path = "../modurl_ale", optional = true }
 modurl_gym = { path = "../modurl_gym" }
@@ -26,7 +27,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 [features]
 default = ["atari"]
 atari = ["dep:modurl_ale"]
-cuda = ["burn/cuda", "burn/fusion", "dep:burn-cubecl", "burn-cubecl/autotune"]
-metal = ["burn/wgpu-msl", "burn/fusion", "dep:burn-cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:cubek-std"]
+metal = ["burn/wgpu-msl", "burn/fusion", "burn/autotune", "dep:burn-cubecl"]
 rendering = ["modurl_ale/rendering"]
 tracing = ["modurl/tracing", "dep:tracing", "dep:tracing-subscriber"]

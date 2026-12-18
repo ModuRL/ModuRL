@@ -26,6 +26,7 @@ from stable_baselines3.common.type_aliases import ReplayBufferSamples
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.dqn.policies import DQNPolicy, QNetwork
 
+from compilation import configure_tf32, run_with_compilation
 from td3 import make_td3_runner
 from phases import PhaseTimer, instrument, instrument_sb3
 
@@ -44,6 +45,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rom", type=Path)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--python-compile", choices=("on", "off"), default="on")
+    parser.add_argument("--cuda-matmul-tf32", choices=("on", "off"), default="on")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--phases", action="store_true")
     args = parser.parse_args()
@@ -213,21 +216,21 @@ class AlignedReplayBuffer(ReplayBuffer):
 class MatchedPPO(PPO):
     """Uses PPO2 value clipping and sample standard deviation in the SB3 update."""
 
+    def loss(self, batch, clip):
+        values, log_prob, entropy = self.policy.evaluate_actions(batch.observations, batch.actions.long().flatten())
+        values = values.flatten()
+        advantages = batch.advantages
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        ratio = (log_prob - batch.old_log_prob).exp()
+        policy_loss = -torch.minimum(advantages * ratio, advantages * ratio.clamp(1 - clip, 1 + clip)).mean()
+        clipped_values = batch.old_values + (values - batch.old_values).clamp(-clip, clip)
+        value_loss = torch.maximum((values - batch.returns).square(), (clipped_values - batch.returns).square()).mean()
+        return policy_loss + self.vf_coef * value_loss - self.ent_coef * entropy.mean()
+
     def train(self) -> None:
         self.policy.set_training_mode(True)
         self._update_learning_rate(self.policy.optimizer)
         clip = self.clip_range(self._current_progress_remaining)
-
-        def loss_for(batch):
-            values, log_prob, entropy = self.policy.evaluate_actions(batch.observations, batch.actions.long().flatten())
-            values = values.flatten()
-            advantages = batch.advantages
-            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-            ratio = (log_prob - batch.old_log_prob).exp()
-            policy_loss = -torch.minimum(advantages * ratio, advantages * ratio.clamp(1 - clip, 1 + clip)).mean()
-            clipped_values = batch.old_values + (values - batch.old_values).clamp(-clip, clip)
-            value_loss = torch.maximum((values - batch.returns).square(), (clipped_values - batch.returns).square()).mean()
-            return policy_loss + self.vf_coef * value_loss - self.ent_coef * entropy.mean()
 
         def update(loss):
             self.policy.optimizer.zero_grad()
@@ -236,11 +239,11 @@ class MatchedPPO(PPO):
             self.policy.optimizer.step()
 
         timer = getattr(self, "benchmark_phase_timer", None)
-        loss_for = instrument(timer, "learner_forward", loss_for)
+        loss_for = instrument(timer, "learner_forward", self.loss)
         update = instrument(timer, "learner_backward_optimizer", update)
         for _ in range(self.n_epochs):
             for batch in self.rollout_buffer.get(self.batch_size):
-                update(loss_for(batch))
+                update(loss_for(batch, clip))
                 self.benchmark_updates = getattr(self, "benchmark_updates", 0) + 1
             self._n_updates += 1
 
@@ -280,18 +283,7 @@ def assert_parameter_count(model: nn.Module, config: dict) -> None:
         raise ValueError(f"model has {count} parameters, expected {config['trainable_parameters']}")
 
 
-def enable_fusion(encoders: list[nn.Module], device: torch.device) -> str:
-    if device.type != "cuda":
-        return "unavailable: CUDA compiler required"
-    from torch.utils._triton import has_triton
-    if not has_triton():
-        return "unavailable: PyTorch Inductor requires Triton"
-    for encoder in encoders:
-        encoder.compile(backend="inductor")
-    return "torch.compile: inductor encoders"
-
-
-def make_sb3_runner(args, device):
+def make_sb3_runner(args, device, compiler=None):
     config = args.config
     common = dict(learning_rate=config["learning_rate"], gamma=config["gamma"], device=device, seed=SEED, verbose=0)
     policy = dict(net_arch=[], features_extractor_class=NatureCNN, normalize_images=False,
@@ -315,8 +307,14 @@ def make_sb3_runner(args, device):
         assert_parameter_count(model.policy, config)
         if model.rollout_buffer.observations.dtype != np.dtype(config["observation_dtype"]):
             raise ValueError("rollout observations do not match the workload dtype")
-        model.benchmark_fusion = ("eager" if args.run else
-                                  enable_fusion([model.policy.features_extractor], device))
+        if compiler:
+            compiler.method(model.policy)
+            compiler.method(model, "loss")
+            predict = model.policy.predict_values
+            compiled_value = compiler.function(predict)
+            model.policy.predict_values = lambda obs: (
+                compiled_value(obs) if len(obs) == config["environments"] else predict(obs)
+            )
     else:
         envs = DummyVecEnv([environment_factory(args.rom, 0, config)])
         model = MatchedDQN(ByteDQNPolicy, envs, buffer_size=config["replay_capacity"], batch_size=32,
@@ -324,7 +322,9 @@ def make_sb3_runner(args, device):
                            target_update_interval=1000, exploration_initial_eps=1.0, exploration_final_eps=0.01,
                            replay_buffer_class=AlignedReplayBuffer, policy_kwargs=policy, **common)
         assert_parameter_count(model.q_net, config)
-        model.benchmark_fusion = enable_fusion([model.q_net.features_extractor, model.q_net_target.features_extractor], device)
+        if compiler:
+            compiler.method(model.q_net)
+            compiler.method(model.q_net_target)
     instrument_sb3(getattr(args, "phase_timer", None), model, ppo=args.algorithm == "ppo")
     first_call = True
 
@@ -410,7 +410,7 @@ class CleanRLDQNModel(nn.Module):
         return self.head(self.encoder(observations))
 
 
-def make_cleanrl_ppo_runner(args, device):
+def make_cleanrl_ppo_runner(args, device, compiler=None):
     config = args.config
     environments = config["environments"]
     horizon = config["steps_per_environment"]
@@ -424,7 +424,6 @@ def make_cleanrl_ppo_runner(args, device):
         envs = gym.vector.SyncVectorEnv([cartpole_factory(config) for _ in range(environments)],
                                         autoreset_mode=autoreset)
         model = CleanRLClassicPPOModel(config).to(device)
-        model.benchmark_fusion = "eager"
         source = "ppo.py"
     else:
         envs = gym.vector.AsyncVectorEnv(
@@ -432,12 +431,14 @@ def make_cleanrl_ppo_runner(args, device):
             context=getattr(args, "worker_start", "spawn"), autoreset_mode=autoreset,
         )
         model = CleanRLPPOModel(envs.single_observation_space, config.get("actions", 4)).to(device)
-        model.benchmark_fusion = enable_fusion([model.encoder], device)
         source = "ppo_atari.py"
         if args.algorithm == "rnd":
             from rnd import Distillation
 
             rnd = Distillation(config, device)
+            if compiler:
+                compiler.method(rnd.target)
+                compiler.method(rnd.predictor)
             source = "ppo_rnd_envpool.py"
     assert_parameter_count(model, config)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], eps=config["adam_epsilon"])
@@ -455,10 +456,12 @@ def make_cleanrl_ppo_runner(args, device):
     next_observation = torch.as_tensor(reset, device=device)
     timer = getattr(args, "phase_timer", None)
     env_step = instrument(timer, "env_step", envs.step)
+    rollout_action = compiler.function(model.action_and_value) if compiler else model.action_and_value
+    rollout_value = compiler.function(model.value) if compiler else model.value
 
     @torch.no_grad()
     def prepare(next_observation):
-        next_value = model.value(next_observation)
+        next_value = rollout_value(next_observation)
         advantages = torch.zeros_like(rewards)
         gae = torch.zeros(environments, device=device)
         for step in reversed(range(horizon)):
@@ -469,20 +472,26 @@ def make_cleanrl_ppo_runner(args, device):
             next_value = values[step]
         return advantages, advantages + values
 
+    def loss_for(obs, chosen_actions, old_log_probs, advantage, returns, old_values):
+        _, log_prob, entropy, value = model.action_and_value(obs, chosen_actions)
+        ratio = (log_prob - old_log_probs).exp()
+        advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+        policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - clip, 1 + clip)).mean()
+        clipped = old_values + (value - old_values).clamp(-clip, clip)
+        value_loss = torch.maximum((value - returns).square(), (clipped - returns).square()).mean()
+        return policy_loss + config["value_coefficient"] * value_loss - config["entropy_coefficient"] * entropy.mean()
+
+    if compiler:
+        loss_for = compiler.function(loss_for)
+
     def learn(advantages, returns):
         flat_obs = observations.flatten(0, 1)
         flat_actions, flat_log_probs = actions.flatten(), log_probs.flatten()
         flat_advantages, flat_returns, flat_values = advantages.flatten(), returns.flatten(), values.flatten()
 
-        def loss_for(batch):
-            _, log_prob, entropy, value = model.action_and_value(flat_obs[batch], flat_actions[batch])
-            ratio = (log_prob - flat_log_probs[batch]).exp()
-            advantage = flat_advantages[batch]
-            advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-            policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - clip, 1 + clip)).mean()
-            clipped = flat_values[batch] + (value - flat_values[batch]).clamp(-clip, clip)
-            value_loss = torch.maximum((value - flat_returns[batch]).square(), (clipped - flat_returns[batch]).square()).mean()
-            return policy_loss + config["value_coefficient"] * value_loss - config["entropy_coefficient"] * entropy.mean()
+        def batch_loss(batch):
+            return loss_for(flat_obs[batch], flat_actions[batch], flat_log_probs[batch],
+                            flat_advantages[batch], flat_returns[batch], flat_values[batch])
 
         def update(loss):
             optimizer.zero_grad()
@@ -490,13 +499,13 @@ def make_cleanrl_ppo_runner(args, device):
             nn.utils.clip_grad_norm_(model.parameters(), config["max_gradient_norm"])
             optimizer.step()
 
-        loss_for = instrument(timer, "learner_forward", loss_for)
+        batch_loss = instrument(timer, "learner_forward", batch_loss)
         update = instrument(timer, "learner_backward_optimizer", update)
         indices = np.arange(rollout_size)
         for _ in range(config["ppo_epochs"]):
             np.random.shuffle(indices)
             for start in range(0, rollout_size, batch_size):
-                update(loss_for(indices[start:start + batch_size]))
+                update(batch_loss(indices[start:start + batch_size]))
                 model.benchmark_updates += 1
 
     def novelty(next_observation, step_reward, done, info):
@@ -519,7 +528,7 @@ def make_cleanrl_ppo_runner(args, device):
                 update_rnd()
             observations[step] = next_observation
             with torch.no_grad():
-                action, log_prob, _, value = model.action_and_value(next_observation)
+                action, log_prob, _, value = rollout_action(next_observation)
             actions[step], log_probs[step], values[step] = action, log_prob, value
             obs, reward, terminated, truncated, info = env_step(action.cpu().numpy())
             model.num_timesteps += environments
@@ -545,7 +554,7 @@ def make_cleanrl_ppo_runner(args, device):
     return run, envs.close, f"cleanrl/{source}@e421c2e5 (adapted)", model
 
 
-def make_cleanrl_dqn_runner(args, device):
+def make_cleanrl_dqn_runner(args, device, compiler=None):
     config = WORKLOADS["dqn"]
     env = environment_factory(args.rom, 0, config)()
     online = CleanRLDQNModel(env.observation_space).to(device)
@@ -554,7 +563,9 @@ def make_cleanrl_dqn_runner(args, device):
     assert_parameter_count(online, config)
     optimizer = torch.optim.Adam(online.parameters(), lr=1e-4, eps=1e-8)
     online.benchmark_updates = 0
-    online.benchmark_fusion = enable_fusion([online.encoder, target.encoder], device)
+    if compiler:
+        compiler.method(online)
+        compiler.method(target)
     replay = AlignedReplayBuffer(config["replay_capacity"], action_space=env.action_space, observation_space=env.observation_space, device=device)
     observation, _ = env.reset(seed=SEED)
     total_steps = 0
@@ -605,27 +616,19 @@ def synchronize(device):
         torch.mps.synchronize()
 
 
-def main() -> None:
-    args = parse_args()
-    torch.set_num_threads(args.threads)
-    torch.set_num_interop_threads(1)
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable")
-    if args.device == "metal" and not torch.backends.mps.is_available():
-        raise RuntimeError("Metal is unavailable")
-    device = torch.device("mps" if args.device == "metal" else args.device)
+def run_benchmark(args, device, compiler):
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
     args.phase_timer = PhaseTimer(lambda: synchronize(device)) if args.phases else None
     if args.algorithm == "td3":
-        run, close, version, model = make_td3_runner(args, device)
+        run, close, version, model = make_td3_runner(args, device, compiler)
     elif args.framework == "sb3":
-        run, close, version, model = make_sb3_runner(args, device)
+        run, close, version, model = make_sb3_runner(args, device, compiler)
     elif args.algorithm in ("ppo", "rnd"):
-        run, close, version, model = make_cleanrl_ppo_runner(args, device)
+        run, close, version, model = make_cleanrl_ppo_runner(args, device, compiler)
     else:
-        run, close, version, model = make_cleanrl_dqn_runner(args, device)
+        run, close, version, model = make_cleanrl_dqn_runner(args, device, compiler)
     try:
         run(args.warmup_steps)
         warmup_updates = model.benchmark_updates
@@ -633,6 +636,8 @@ def main() -> None:
         if (args.run or args.algorithm == "rnd") and model.num_timesteps != args.warmup_steps:
             raise ValueError("runner collected a different number of warmup transitions")
         synchronize(device)
+        if compiler is not None:
+            compiler.measuring = True
         if args.phase_timer is not None:
             args.phase_timer.active = True
         start = time.perf_counter()
@@ -658,8 +663,7 @@ def main() -> None:
     finally:
         close()
     workers = args.config["environments"] if args.algorithm in ("ppo", "rnd") and not args.run else 0
-    result = dict(run=args.run, algorithm=args.algorithm, framework=args.framework, framework_version=version,
-                  fusion=model.benchmark_fusion,
+    return dict(run=args.run, algorithm=args.algorithm, framework=args.framework, framework_version=version,
                   backend=f"torch {torch.__version__}", ale_version=ale_py.__version__, device=args.device,
                   threads=args.threads, environment_workers=workers,
                   worker_kind="processes" if workers else "none",
@@ -668,6 +672,22 @@ def main() -> None:
                   measured_steps=args.steps, warmup_steps=args.warmup_steps,
                   optimizer_steps=optimizer_steps, actor_updates=actor_updates if args.algorithm == "td3" else None,
                   elapsed_seconds=elapsed, steps_per_second=args.steps / elapsed, config=args.config)
+
+
+def main() -> None:
+    args = parse_args()
+    torch.set_num_threads(args.threads)
+    torch.set_num_interop_threads(1)
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA is unavailable")
+    if args.device == "metal" and not torch.backends.mps.is_available():
+        raise RuntimeError("Metal is unavailable")
+    device = torch.device("mps" if args.device == "metal" else args.device)
+    tf32 = configure_tf32(device, args.cuda_matmul_tf32 == "on")
+    result, optimization = run_with_compilation(args.python_compile, device,
+                                                lambda compiler: run_benchmark(args, device, compiler))
+    result.update(autotuning="not applicable", tf32=tf32)
+    result.update(optimization)
     print(f"BENCH_RESULT={json.dumps(result, sort_keys=True)}")
 
 

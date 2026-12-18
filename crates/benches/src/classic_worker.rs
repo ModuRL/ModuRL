@@ -413,22 +413,17 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
         ),
         _ => Err("unimplemented classic-control run".into()),
     })?;
-    let output = json!({
+    let mut output = json!({
         "run": run.name, "algorithm": run.algorithm, "framework": "modurl",
         "framework_version": "0.1.0 (workspace)", "backend": format!("burn 0.23.0-pre.3 ({})", target.backend()),
         "device": target, "threads": threads, "measured_steps": steps, "warmup_steps": run.warmup_steps,
-        "fusion": if target == Target::Cpu { "unavailable: CPU Flex" } else { "enabled" },
-        "autotuning": match target {
-            Target::Cpu => "not applicable",
-            Target::Cuda => "enabled",
-            Target::Metal => "disabled",
-        },
         "worker_kind": "none", "environment_workers": 0,
         "optimizer_steps": timing.updates, "actor_updates": timing.actor_updates,
         "elapsed_seconds": timing.seconds, "steps_per_second": steps as f64 / timing.seconds,
         "config": config,
         "phase_seconds": phase_seconds,
     });
+    crate::optimization::add_settings(&mut output, target);
     println!("{RESULT_PREFIX}{output}");
     Ok(())
 }

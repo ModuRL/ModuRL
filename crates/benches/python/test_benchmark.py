@@ -1,10 +1,12 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 import numpy as np
 import torch
 import gymnasium as gym
 from stable_baselines3.common.vec_env import DummyVecEnv
 import benchmark
+from compilation import Compilation, CompileUnavailable, configure_tf32, run_with_compilation
 from rnd import Distillation
 from phases import PhaseTimer
 
@@ -27,6 +29,59 @@ class BenchmarkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         torch.set_num_threads(1)
+
+    def test_compile_unavailability_reruns_eager_and_reports_the_reason(self):
+        modes = []
+
+        def run(compiler):
+            modes.append(compiler is not None)
+            if compiler:
+                compiler.measuring = True
+                compiler.backend(None, None)
+            return "eager timing"
+
+        with patch.object(Compilation, "check_toolchain"):
+            result, metadata = run_with_compilation("on", torch.device("cpu"), run)
+        self.assertEqual(modes, [True, False])
+        self.assertEqual(result, "eager timing")
+        self.assertEqual(metadata["fusion"], "eager (compile unavailable)")
+        self.assertIn("new graph during measurement", metadata["compile_error"])
+        self.assertEqual(metadata["compiled_graphs"], 0)
+
+        with patch.object(Compilation, "check_toolchain", side_effect=CompileUnavailable("missing compiler")):
+            modes.clear()
+            _, metadata = run_with_compilation("on", torch.device("cpu"), run)
+            self.assertEqual(modes, [False])
+            self.assertIn("missing compiler", metadata["compile_error"])
+            _, metadata = run_with_compilation("off", torch.device("cpu"), run)
+            self.assertEqual(metadata["fusion"], "eager")
+            self.assertNotIn("compile_error", metadata)
+
+    def test_fixed_shapes_do_not_request_new_graphs_during_training(self):
+        compiler = Compilation()
+        layer = torch.nn.Linear(4, 2)
+        inputs = torch.rand(8, 4)
+        with patch.object(torch._inductor, "compile", side_effect=lambda graph, _: graph.forward):
+            compiler.method(layer)
+            layer(inputs).square().mean().backward()
+            self.assertEqual(compiler.graphs, 1)
+            compiler.measuring = True
+            for _ in range(2):
+                layer(inputs).square().mean().backward()
+            self.assertEqual(compiler.graphs, 1)
+
+    def test_cuda_tf32_flags_match_requested_matmul_and_convolution(self):
+        matmul = torch.backends.cuda.matmul.allow_tf32
+        convolution = torch.backends.cudnn.allow_tf32
+        try:
+            self.assertEqual(configure_tf32(torch.device("cuda"), False),
+                             dict(matmul=False, convolution=True))
+            self.assertEqual(configure_tf32(torch.device("cuda"), True),
+                             dict(matmul=True, convolution=True))
+            self.assertIsNone(configure_tf32(torch.device("cpu"), True))
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = matmul
+            torch.backends.cudnn.allow_tf32 = convolution
 
     def test_replay_preserves_truncated_terminal_observations_after_reset(self):
         replay = benchmark.AlignedReplayBuffer(8, action_space=ByteGym.action_space, observation_space=ByteGym.observation_space, device="cpu")

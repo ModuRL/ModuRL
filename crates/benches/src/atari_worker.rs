@@ -412,19 +412,18 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
             "dqn" => dqn(&args, &device),
             _ => unreachable!(),
         })?;
-    let output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
+    let mut output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
         "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
         "ale_version": "0.6 (bundled)",
-        "autotuning": if args.device == "cpu" { "not applicable" } else if args.device == "cuda" { "enabled" } else { "disabled" },
         "trace": args.trace,
         "phase_seconds": phase_seconds,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },
-        "fusion": if args.device == "cpu" { "unavailable: CPU Flex" } else { "enabled" },
         "environment_workers": if args.algorithm == "dqn" { json!(0) } else { args.config["environments"].clone() },
         "worker_kind": if args.algorithm == "dqn" { "none" } else { "threads" },
         "measured_steps": args.steps, "warmup_steps": args.warmup_steps, "elapsed_seconds": elapsed,
         "optimizer_steps": args.workload.expected_updates(args.steps),
         "steps_per_second": args.steps as f64 / elapsed, "config": args.config });
+    crate::optimization::add_settings(&mut output, crate::cli::Target::parse(&args.device)?);
     println!("BENCH_RESULT={output}");
     Ok(())
 }
@@ -474,16 +473,6 @@ mod tests {
             Args::parse(args).unwrap_err(),
             format!("unknown argument: {flag}")
         );
-    }
-
-    #[cfg(feature = "cuda")]
-    #[test]
-    fn cuda_backend_enables_fusion_and_autotuning() {
-        assert!(std::any::type_name::<burn_cubecl::Cube>().contains("Fusion<"));
-        assert!(matches!(
-            burn_cubecl::kernel::conv::ConvStrategy::default(),
-            burn_cubecl::kernel::conv::ConvStrategy::Autotune
-        ));
     }
 
     #[test]

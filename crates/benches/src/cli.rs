@@ -22,6 +22,7 @@ Usage: modurl-benches [OPTIONS]
   --steps N                    Override measured transitions, not warmup
   --threads N                  Tensor compute threads [default: 1]
   --python PATH                Python executable for SB3 and CleanRL [default: python]
+  --python-compile on|off      Use PyTorch Inductor for SB3 and CleanRL [default: on]
   --compare LABEL=PATH         Compare with a prebuilt ModuRL benchmark binary; repeatable
   --trace-dir PATH             Capture a separate ModuRL PPO Atari trace per sample
   --trace-sync                 Synchronize traced spans (diagnostic, changes timing)
@@ -95,6 +96,7 @@ pub(crate) struct Options {
     pub(crate) steps: Option<usize>,
     pub(crate) threads: usize,
     pub(crate) python: PathBuf,
+    pub(crate) python_compile: bool,
     pub(crate) compare: Vec<(String, PathBuf)>,
     pub(crate) trace_dir: Option<PathBuf>,
     pub(crate) trace_sync: bool,
@@ -115,6 +117,7 @@ impl Options {
             steps: None,
             threads: 1,
             python: "python".into(),
+            python_compile: true,
             compare: Vec::new(),
             trace_dir: None,
             trace_sync: false,
@@ -166,6 +169,13 @@ impl Options {
                 "--steps" => options.steps = Some(positive(&flag, &value)?),
                 "--threads" => options.threads = positive(&flag, &value)?,
                 "--python" => options.python = value.into(),
+                "--python-compile" => {
+                    options.python_compile = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err("--python-compile expects on or off".into()),
+                    };
+                }
                 "--trace-dir" => options.trace_dir = Some(value.into()),
                 "--output" => options.output = Some(value.into()),
                 "--compare" => {
@@ -339,6 +349,13 @@ mod tests {
         assert_eq!(options.frameworks, Framework::ALL);
         assert!(options.rom.is_none());
         assert!(parse(["--run", "td3-pendulum", "--steps", "3"]).is_err());
+    }
+
+    #[test]
+    fn python_compilation_defaults_on_and_can_be_disabled() {
+        assert!(parse([]).unwrap().python_compile);
+        assert!(!parse(["--python-compile", "off"]).unwrap().python_compile);
+        assert!(parse(["--python-compile", "invalid"]).is_err());
     }
 
     #[test]

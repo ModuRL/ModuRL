@@ -4437,6 +4437,7 @@ dependencies = [
  "burn",
  "burn-cubecl",
  "chrono",
+ "cubek-std",
  "modurl",
  "modurl_ale",
  "modurl_gym",

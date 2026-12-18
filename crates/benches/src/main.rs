@@ -5,6 +5,7 @@ use std::{env, error::Error, process::ExitCode};
 mod atari_worker;
 mod classic_worker;
 mod cli;
+mod optimization;
 mod phases;
 #[cfg(all(feature = "atari", feature = "tracing"))]
 mod profile;
@@ -58,7 +59,10 @@ fn select_device(name: &str, backend: &str) -> std::result::Result<Device, Strin
         "cuda" => Ok(Device::cuda(0)),
         #[cfg(feature = "metal")]
         "metal" => Ok(Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice)),
-        "cuda" | "metal" => Err(format!("device {name} requires --features {name}")),
+        #[cfg(not(feature = "cuda"))]
+        "cuda" => Err(format!("device {name} requires --features {name}")),
+        #[cfg(not(feature = "metal"))]
+        "metal" => Err(format!("device {name} requires --features {name}")),
         _ => Err(format!("unsupported device: {name}")),
     }
 }

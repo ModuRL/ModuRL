@@ -337,6 +337,20 @@ impl Worker<'_> {
                 let mut command = Command::new(&options.python);
                 command.arg(Path::new(BENCH_DIR).join("python/benchmark.py"));
                 command.args(["--framework", framework.name()]);
+                command.args([
+                    "--python-compile",
+                    if options.python_compile { "on" } else { "off" },
+                ]);
+                if case.target == Target::Cuda {
+                    command.args([
+                        "--cuda-matmul-tf32",
+                        if crate::optimization::cuda_matmul_tf32() {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                    ]);
+                }
                 if !case.workload.atari {
                     command.args(["--run", case.workload.name]);
                 }
@@ -474,7 +488,13 @@ fn phase_report(sample: &Value) -> Result<Value> {
         "other".into(),
         json!({"seconds": other, "share": other / total}),
     );
-    Ok(json!({"elapsed_seconds": total, "phases": phases, "log": sample["log"]}))
+    Ok(json!({
+        "elapsed_seconds": total, "phases": phases, "log": sample["log"],
+        "fusion": sample["fusion"], "autotuning": sample["autotuning"],
+        "autotune_level": sample["autotune_level"], "tf32": sample["tf32"],
+        "python_compile": sample["python_compile"], "compiled_graphs": sample["compiled_graphs"],
+        "compile_error": sample["compile_error"],
+    }))
 }
 
 fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Value> {
@@ -599,9 +619,9 @@ fn write_report(
     batch: &str,
 ) -> Result<()> {
     println!(
-        "| Run | Envs | Backend / device | Runner | Samples | Time (s, mean ± SD) | Transitions/s (mean ± SD) | Median speedup vs ModuRL |"
+        "| Run | Envs | Backend / device | Runner | Samples | Time (s, mean ± SD) | Transitions/s (mean ± SD) | Median speedup vs ModuRL | Fusion |"
     );
-    println!("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |");
+    println!("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |");
     let mut results = Vec::new();
     for case in cases {
         let mut result = json!({
@@ -620,7 +640,7 @@ fn write_report(
         result["environments"] = environments.clone();
         if let Some(reason) = &case.skip_reason {
             println!(
-                "| {workload} | {environments} | {backend} / {device} | {runner} | 0 | skipped: {reason} | — | — |"
+                "| {workload} | {environments} | {backend} / {device} | {runner} | 0 | skipped: {reason} | — | — | — |"
             );
             result["skip_reason"] = json!(reason);
         } else {
@@ -637,8 +657,16 @@ fn write_report(
                 times.median / Stats::from_values(elapsed_times(reference)).median
             });
             let speedup_text = speedup.map_or_else(|| "—".into(), |value| format!("{value:.2}×"));
+            let mut fusion: Vec<_> = case
+                .samples
+                .iter()
+                .map(|sample| sample["fusion"].as_str().unwrap_or("not reported"))
+                .collect();
+            fusion.sort_unstable();
+            fusion.dedup();
+            let fusion = fusion.join(", ");
             println!(
-                "| {workload} | {environments} | {backend} / {device} | {runner} | {} | {} | {} | {speedup_text} |",
+                "| {workload} | {environments} | {backend} / {device} | {runner} | {} | {} | {} | {speedup_text} | {fusion} |",
                 case.samples.len(),
                 times.display(),
                 sps.display()
