@@ -7,6 +7,7 @@ import argparse
 import importlib.metadata
 import json
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -29,30 +30,44 @@ from td3 import make_td3_runner
 
 WORKLOADS = json.loads((Path(__file__).resolve().parents[1] / "workloads.json").read_text())
 SEED = 42
+RND_RUN = "rnd-montezuma-128"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--framework", choices=("sb3", "cleanrl"), required=True)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--algorithm", choices=("ppo", "dqn"))
+    selection.add_argument("--algorithm", choices=("ppo", "dqn", "rnd"))
     selection.add_argument("--run", choices=("ppo-cartpole", "td3-pendulum"))
     parser.add_argument("--device", choices=("cpu", "cuda", "metal"), default="cuda")
     parser.add_argument("--rom", type=Path)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--num-envs", type=int)
     args = parser.parse_args()
     args.algorithm = args.run.split("-", 1)[0] if args.run else args.algorithm or "ppo"
-    args.config = WORKLOADS[args.run or args.algorithm]
+    args.config = WORKLOADS[args.run or (RND_RUN if args.algorithm == "rnd" else args.algorithm)].copy()
+    if args.algorithm == "rnd" and args.framework == "sb3":
+        parser.error("SB3 has no matched PPO + RND implementation")
     if args.run:
         defaults = (args.config["default_steps"], args.config["warmup_steps"])
         interval = args.config["rollout_size"] if args.algorithm == "ppo" else args.config["policy_delay"]
     else:
-        defaults = {"ppo": (40960, 40960), "dqn": (4096, 80004)}[args.algorithm]
-        interval = 4096 if args.algorithm == "ppo" else 4
+        defaults = {"ppo": (40960, 40960), "dqn": (4096, 80004), "rnd": (16384, 16384)}[args.algorithm]
+        interval = args.config.get("rollout_size", 4)
         if args.rom is None or not args.rom.is_file():
-            parser.error(f"provide a local Breakout ROM with --rom (got {args.rom})")
+            parser.error(f"provide a local {args.config['environment']} ROM with --rom (got {args.rom})")
         args.rom = args.rom.resolve()
+    if args.num_envs is not None:
+        if args.run or args.algorithm not in ("ppo", "rnd") or args.num_envs < 1:
+            parser.error("--num-envs requires Atari PPO or RND and a positive environment count")
+        interval = args.config["steps_per_environment"] * args.num_envs
+        args.config.update(environments=args.num_envs, rollout_size=interval, mini_batch_size=interval // 4)
+        defaults = (interval, interval)
+        if args.algorithm == "rnd":
+            args.config.update(warmup_steps=interval, default_steps=interval)
+    args.worker_start = ("fork" if sys.platform == "linux"
+                         and (args.num_envs is not None or args.algorithm == "rnd") else "spawn")
     args.steps = defaults[0] if args.steps is None else args.steps
     args.warmup_steps = defaults[1]
     if args.threads < 1 or args.steps < 1 or args.steps % interval:
@@ -63,9 +78,9 @@ def parse_args() -> argparse.Namespace:
 class LocalRomAtariEnv(ale_py.env.AtariEnv):
     """Loads the supplied ROM without installing or copying it."""
 
-    def __init__(self, rom: Path, max_frames: int):
+    def __init__(self, rom: Path, max_frames: int, game="breakout"):
         self.rom = rom
-        super().__init__(game="breakout", frameskip=1, repeat_action_probability=0.0,
+        super().__init__(game=game, frameskip=1, repeat_action_probability=0.0,
                          full_action_space=False, max_num_frames_per_episode=max_frames)
 
     def load_game(self) -> None:
@@ -85,14 +100,13 @@ class FrameStack(gym.ObservationWrapper):
 
 def environment_factory(rom: Path, index: int, config: dict):
     def create() -> gym.Env:
-        if config["environments"] > 1:
-            torch.set_num_threads(1)
-        env = LocalRomAtariEnv(rom, config["max_episode_frames"])
+        game = "montezuma_revenge" if config["environment"] == "MontezumaRevenge" else "breakout"
+        env = LocalRomAtariEnv(rom, config["max_episode_frames"], game)
         env = AtariWrapper(env, noop_max=30, frame_skip=4, screen_size=84,
                            terminal_on_life_loss=True, clip_reward=True)
         env = FrameStack(env)
-        if env.action_space.n != 4:
-            raise ValueError("Breakout requires its four-action minimal action set")
+        if env.action_space.n != config.get("actions", 4):
+            raise ValueError(f"ROM has the wrong minimal action set for {config['environment']}")
         env.reset(seed=SEED + index)
         env.action_space.seed(SEED + index)
         return env
@@ -280,7 +294,7 @@ def make_sb3_runner(args, device):
             policy_class = "MlpPolicy"
         else:
             factories = [environment_factory(args.rom, index, config) for index in range(config["environments"])]
-            envs = SubprocVecEnv(factories, start_method="spawn")
+            envs = SubprocVecEnv(factories, start_method=getattr(args, "worker_start", "spawn"))
             policy_class = ByteActorCriticPolicy
         model = MatchedPPO(policy_class, envs, n_steps=config["steps_per_environment"],
                            batch_size=config["mini_batch_size"], n_epochs=config["ppo_epochs"],
@@ -352,13 +366,13 @@ class CleanRLClassicPPOModel(nn.Module):
 class CleanRLPPOModel(nn.Module):
     """Shared Atari encoder and heads from CleanRL's ppo_atari.py."""
 
-    def __init__(self, observation_space):
+    def __init__(self, observation_space, actions=4):
         super().__init__()
         self.encoder = NatureCNN(observation_space)
         for layer in self.encoder.modules():
             if isinstance(layer, (nn.Conv2d, nn.Linear)):
                 orthogonal(layer, 2**0.5)
-        self.actor = orthogonal(nn.Linear(512, 4), 0.01)
+        self.actor = orthogonal(nn.Linear(512, actions), 0.01)
         self.critic = orthogonal(nn.Linear(512, 1), 1.0)
 
     def action_and_value(self, observations, actions=None):
@@ -393,6 +407,7 @@ def make_cleanrl_ppo_runner(args, device):
     clip = config["clip_range"]
     gamma, gae_lambda = config["gamma"], config["gae_lambda"]
     autoreset = gym.vector.AutoresetMode.SAME_STEP
+    rnd = None
     if args.run:
         envs = gym.vector.SyncVectorEnv([cartpole_factory(config) for _ in range(environments)],
                                         autoreset_mode=autoreset)
@@ -402,11 +417,16 @@ def make_cleanrl_ppo_runner(args, device):
     else:
         envs = gym.vector.AsyncVectorEnv(
             [environment_factory(args.rom, index, config) for index in range(environments)],
-            context="spawn", autoreset_mode=autoreset,
+            context=getattr(args, "worker_start", "spawn"), autoreset_mode=autoreset,
         )
-        model = CleanRLPPOModel(envs.single_observation_space).to(device)
+        model = CleanRLPPOModel(envs.single_observation_space, config.get("actions", 4)).to(device)
         model.benchmark_fusion = enable_fusion([model.encoder], device)
         source = "ppo_atari.py"
+        if args.algorithm == "rnd":
+            from rnd import Distillation
+
+            rnd = Distillation(config, device)
+            source = "ppo_rnd_envpool.py"
     assert_parameter_count(model, config)
     optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], eps=config["adam_epsilon"])
     model.benchmark_updates = 0
@@ -426,20 +446,31 @@ def make_cleanrl_ppo_runner(args, device):
         nonlocal next_observation
         for _ in range(steps // rollout_size):
             for step in range(horizon):
+                if rnd is not None:
+                    rnd.update_if_ready()
                 observations[step] = next_observation
                 with torch.no_grad():
                     action, log_prob, _, value = model.action_and_value(next_observation)
                 actions[step], log_probs[step], values[step] = action, log_prob, value
                 obs, reward, terminated, truncated, info = envs.step(action.cpu().numpy())
                 model.num_timesteps += environments
+                next_observation = torch.as_tensor(obs, device=device)
+                step_reward = torch.as_tensor(reward, dtype=torch.float32, device=device)
+                if rnd is not None:
+                    transition_obs = next_observation
+                    done = np.flatnonzero(terminated | truncated)
+                    if len(done):
+                        transition_obs = transition_obs.clone()
+                        terminal = np.stack([info["final_obs"][index] for index in done])
+                        transition_obs[done] = torch.as_tensor(terminal, device=device)
+                    step_reward = rnd.reward(transition_obs, step_reward)
                 indices = np.flatnonzero(truncated & ~terminated)
                 if len(indices):
                     terminal = np.stack([info["final_obs"][index] for index in indices])
                     with torch.no_grad():
-                        reward[indices] += gamma * model.value(torch.as_tensor(terminal, device=device)).cpu().numpy()
-                rewards[step] = torch.as_tensor(reward, dtype=torch.float32, device=device)
+                        step_reward[indices] += gamma * model.value(torch.as_tensor(terminal, device=device))
+                rewards[step] = step_reward
                 episode_ends[step] = torch.as_tensor(terminated | truncated, device=device)
-                next_observation = torch.as_tensor(obs, device=device)
             with torch.no_grad():
                 next_value = model.value(next_observation)
                 advantages = torch.zeros_like(rewards)
@@ -544,7 +575,7 @@ def main() -> None:
         run, close, version, model = make_td3_runner(args, device)
     elif args.framework == "sb3":
         run, close, version, model = make_sb3_runner(args, device)
-    elif args.algorithm == "ppo":
+    elif args.algorithm in ("ppo", "rnd"):
         run, close, version, model = make_cleanrl_ppo_runner(args, device)
     else:
         run, close, version, model = make_cleanrl_dqn_runner(args, device)
@@ -552,7 +583,7 @@ def main() -> None:
         run(args.warmup_steps)
         warmup_updates = model.benchmark_updates
         warmup_actor_updates = getattr(model, "benchmark_actor_updates", 0)
-        if args.run and model.num_timesteps != args.warmup_steps:
+        if (args.run or args.algorithm == "rnd") and model.num_timesteps != args.warmup_steps:
             raise ValueError("runner collected a different number of warmup transitions")
         synchronize(device)
         start = time.perf_counter()
@@ -561,7 +592,7 @@ def main() -> None:
         elapsed = time.perf_counter() - start
         optimizer_steps = model.benchmark_updates - warmup_updates
         actor_updates = getattr(model, "benchmark_actor_updates", 0) - warmup_actor_updates
-        if args.algorithm == "ppo":
+        if args.algorithm in ("ppo", "rnd"):
             expected_updates = args.steps // args.config["mini_batch_size"] * args.config["ppo_epochs"]
         elif args.algorithm == "td3":
             expected_updates = args.steps
@@ -569,18 +600,19 @@ def main() -> None:
                 raise ValueError(f"unexpected actor update count: {actor_updates}")
         else:
             expected_updates = args.steps // args.config["update_frequency"]
-        if args.run and model.num_timesteps != args.warmup_steps + args.steps:
+        if (args.run or args.algorithm == "rnd") and model.num_timesteps != args.warmup_steps + args.steps:
             raise ValueError("runner collected a different number of measured transitions")
         if optimizer_steps != expected_updates:
             raise ValueError(f"runner performed {optimizer_steps} optimizer steps, expected {expected_updates}")
     finally:
         close()
-    workers = 32 if args.algorithm == "ppo" and not args.run else 0
+    workers = args.config["environments"] if args.algorithm in ("ppo", "rnd") and not args.run else 0
     result = dict(run=args.run, algorithm=args.algorithm, framework=args.framework, framework_version=version,
                   fusion=model.benchmark_fusion,
                   backend=f"torch {torch.__version__}", ale_version=ale_py.__version__, device=args.device,
                   threads=args.threads, environment_workers=workers,
                   worker_kind="processes" if workers else "none",
+                  worker_start=args.worker_start if workers else None,
                   measured_steps=args.steps, warmup_steps=args.warmup_steps,
                   optimizer_steps=optimizer_steps, actor_updates=actor_updates if args.algorithm == "td3" else None,
                   elapsed_seconds=elapsed, steps_per_second=args.steps / elapsed, config=args.config)

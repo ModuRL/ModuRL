@@ -15,6 +15,7 @@ use crate::{
 
 const BENCH_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Workload {
     pub(crate) name: &'static str,
     pub(crate) algorithm: &'static str,
@@ -24,6 +25,7 @@ pub(crate) struct Workload {
     default_steps: usize,
     step_multiple: usize,
     updates_per_multiple: usize,
+    num_envs: Option<usize>,
 }
 
 pub(crate) const WORKLOADS: &[Workload] = &[
@@ -36,6 +38,7 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         default_steps: 40_960,
         step_multiple: 4_096,
         updates_per_multiple: 16,
+        num_envs: None,
     },
     Workload {
         name: "dqn-breakout",
@@ -46,6 +49,18 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         default_steps: 4_096,
         step_multiple: 4,
         updates_per_multiple: 1,
+        num_envs: None,
+    },
+    Workload {
+        name: "rnd-montezuma-128",
+        algorithm: "rnd",
+        atari: true,
+        description: "Montezuma's Revenge: PPO with 128 environments and Random Network Distillation",
+        warmup_steps: 16_384,
+        default_steps: 16_384,
+        step_multiple: 128 * 128,
+        updates_per_multiple: 16,
+        num_envs: None,
     },
     Workload {
         name: "ppo-cartpole",
@@ -56,6 +71,7 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         default_steps: 2_048,
         step_multiple: 512,
         updates_per_multiple: 16,
+        num_envs: None,
     },
     Workload {
         name: "td3-pendulum",
@@ -66,10 +82,44 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         default_steps: 128,
         step_multiple: 2,
         updates_per_multiple: 2,
+        num_envs: None,
     },
 ];
 
 impl Workload {
+    pub(crate) fn sweepable(&self) -> bool {
+        matches!(self.name, "ppo-breakout" | "rnd-montezuma-128")
+    }
+
+    pub(crate) fn env_counts<'a>(
+        &self,
+        options: &'a Options,
+    ) -> impl Iterator<Item = Option<usize>> + 'a {
+        let counts = if self.sweepable() {
+            options.num_envs.as_slice()
+        } else {
+            &[]
+        };
+        counts
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(counts.is_empty().then_some(None))
+    }
+
+    pub(crate) fn with_num_envs(mut self, count: Option<usize>) -> Result<Self> {
+        if let Some(count) = count {
+            if !self.sweepable() {
+                return Err("--num-envs is only supported for Atari PPO and RND".into());
+            }
+            self.step_multiple = count.checked_mul(128).ok_or("--num-envs is too large")?;
+            self.warmup_steps = self.step_multiple;
+            self.default_steps = self.step_multiple;
+            self.num_envs = Some(count);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn measured_steps(&self, steps: Option<usize>) -> Result<usize> {
         let steps = steps.unwrap_or(self.default_steps);
         if steps == 0 || !steps.is_multiple_of(self.step_multiple) {
@@ -91,12 +141,22 @@ impl Workload {
 
     pub(crate) fn config(&self) -> Result<Value> {
         let specs: Value = serde_json::from_str(include_str!("../workloads.json"))?;
-        Ok(specs[if self.atari {
+        let mut config = specs[if self.atari && self.algorithm != "rnd" {
             self.algorithm
         } else {
             self.name
         }]
-        .clone())
+        .clone();
+        if let Some(count) = self.num_envs {
+            config["environments"] = json!(count);
+            config["rollout_size"] = json!(self.step_multiple);
+            config["mini_batch_size"] = json!(self.step_multiple / 4);
+            if self.algorithm == "rnd" {
+                config["warmup_steps"] = json!(self.warmup_steps);
+                config["default_steps"] = json!(self.default_steps);
+            }
+        }
+        Ok(config)
     }
 
     pub(crate) fn expected_updates(&self, steps: usize) -> usize {
@@ -111,6 +171,8 @@ pub(crate) struct Capabilities {
     tracing: bool,
     #[serde(default)]
     classic: bool,
+    #[serde(default)]
+    atari_batch_sweep: bool,
 }
 
 impl Capabilities {
@@ -127,6 +189,7 @@ impl Capabilities {
             atari: cfg!(feature = "atari"),
             tracing: cfg!(feature = "tracing"),
             classic: true,
+            atari_batch_sweep: cfg!(feature = "atari"),
         }
     }
 
@@ -138,6 +201,9 @@ impl Capabilities {
     ) -> Option<String> {
         if workload.atari && !self.atari {
             return Some("Atari requires a build with --features atari".into());
+        }
+        if (workload.num_envs.is_some() || workload.algorithm == "rnd") && !self.atari_batch_sweep {
+            return Some("build does not support Atari batch sweeps or RND".into());
         }
         if !workload.atari && !self.classic {
             return Some("build does not support classic-control runs".into());
@@ -222,17 +288,24 @@ impl Worker<'_> {
     }
 
     fn skip_reason(&self, case: &Case<'_>, options: &Options) -> Option<String> {
-        if case.workload.atari && options.rom.is_none() {
+        if case.workload.algorithm == "rnd" {
+            if matches!(self, Self::Python(Framework::Sb3)) {
+                return Some("SB3 has no matched PPO + RND implementation".into());
+            }
+            if !case.rom(options).is_some_and(Path::is_file) {
+                return Some("supply --montezuma-rom with a local Montezuma's Revenge ROM".into());
+            }
+        } else if case.workload.atari && options.rom.is_none() {
             return Some("supply --rom with a local Breakout ROM".into());
         }
         if let Self::Rust(build) = self {
             return build
                 .capabilities
-                .skip_reason(case.workload, case.target, options);
+                .skip_reason(&case.workload, case.target, options);
         }
         if options.frameworks.contains(&Framework::Modurl) {
             return Capabilities::local()
-                .skip_reason(case.workload, case.target, options)
+                .skip_reason(&case.workload, case.target, options)
                 .map(|reason| format!("ModuRL comparison unavailable: {reason}"));
         }
         None
@@ -271,7 +344,10 @@ impl Worker<'_> {
             command
                 .args(["--algorithm", case.workload.algorithm])
                 .arg("--rom")
-                .arg(options.rom.as_ref().expect("validated ROM path"));
+                .arg(case.rom(options).expect("validated ROM path"));
+            if let Some(count) = case.workload.num_envs {
+                command.arg("--num-envs").arg(count.to_string());
+            }
         }
         command
             .args(["--device", case.target.device()])
@@ -286,7 +362,7 @@ impl Worker<'_> {
 }
 
 struct Case<'a> {
-    workload: &'a Workload,
+    workload: Workload,
     target: Target,
     worker: Worker<'a>,
     steps: usize,
@@ -296,10 +372,19 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
+    fn rom<'a>(&self, options: &'a Options) -> Option<&'a Path> {
+        if self.workload.algorithm == "rnd" {
+            options.montezuma_rom.as_deref()
+        } else {
+            options.rom.as_deref()
+        }
+    }
+
     fn id(&self) -> String {
         format!(
-            "{}-{}-{}",
+            "{}-envs{}-{}-{}",
             self.workload.name,
+            self.config["environments"],
             self.target.device(),
             self.worker.name()
         )
@@ -465,9 +550,9 @@ fn write_report(
     batch: &str,
 ) -> Result<()> {
     println!(
-        "| Run | Backend / device | Runner | Samples | Time (s, mean ± SD) | Transitions/s (mean ± SD) | Median speedup vs ModuRL |"
+        "| Run | Envs | Backend / device | Runner | Samples | Time (s, mean ± SD) | Transitions/s (mean ± SD) | Median speedup vs ModuRL |"
     );
-    println!("| --- | --- | --- | ---: | ---: | ---: | ---: |");
+    println!("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |");
     let mut results = Vec::new();
     for case in cases {
         let mut result = json!({
@@ -482,9 +567,11 @@ fn write_report(
             Worker::Python(_) => "torch",
         };
         let workload = case.workload.name;
+        let environments = &case.config["environments"];
+        result["environments"] = environments.clone();
         if let Some(reason) = &case.skip_reason {
             println!(
-                "| {workload} | {backend} / {device} | {runner} | 0 | skipped: {reason} | — | — |"
+                "| {workload} | {environments} | {backend} / {device} | {runner} | 0 | skipped: {reason} | — | — |"
             );
             result["skip_reason"] = json!(reason);
         } else {
@@ -493,6 +580,7 @@ fn write_report(
             let reference = cases.iter().find(|other| {
                 other.workload.name == workload
                     && other.target == case.target
+                    && other.config["environments"] == *environments
                     && other.worker.name() == "modurl"
                     && !other.samples.is_empty()
             });
@@ -501,7 +589,7 @@ fn write_report(
             });
             let speedup_text = speedup.map_or_else(|| "—".into(), |value| format!("{value:.2}×"));
             println!(
-                "| {workload} | {backend} / {device} | {runner} | {} | {} | {} | {speedup_text} |",
+                "| {workload} | {environments} | {backend} / {device} | {runner} | {} | {} | {} | {speedup_text} |",
                 case.samples.len(),
                 times.display(),
                 sps.display()
@@ -518,6 +606,12 @@ fn write_report(
         .as_ref()
         .map(|rom| fs::read(rom).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
         .transpose()?;
+    let montezuma_rom_sha256 = options
+        .montezuma_rom
+        .as_ref()
+        .filter(|path| path.is_file())
+        .map(|rom| fs::read(rom).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
+        .transpose()?;
     let build_paths: Vec<_> = builds
         .iter()
         .map(|build| {
@@ -527,7 +621,7 @@ fn write_report(
         })
         .collect();
     let report = json!({
-        "schema_version": 4,
+        "schema_version": 5,
         "generated_at": now.to_rfc3339(),
         "git_revision": git(&["rev-parse", "HEAD"]),
         "dirty_worktree": git(&["status", "--porcelain"]).map(|status| !status.is_empty()),
@@ -537,6 +631,7 @@ fn write_report(
             "cpu": cpu_name(),
         },
         "threads": options.threads, "repeats": options.repeats, "rom_sha256": rom_sha256,
+        "montezuma_rom_sha256": montezuma_rom_sha256,
         "builds": build_paths, "results": results,
     });
     let output = options
@@ -585,32 +680,35 @@ pub(crate) fn run(options: Options) -> Result<()> {
     }
     let mut groups = Vec::new();
     for &workload in &options.workloads {
-        let steps = workload.measured_steps(options.steps)?;
-        let config = workload.config()?;
-        for &target in &options.targets {
-            let mut group = Vec::new();
-            let workers = builds.iter().map(Worker::Rust).chain(
-                options
-                    .frameworks
-                    .iter()
-                    .copied()
-                    .filter(|&framework| framework != Framework::Modurl)
-                    .map(Worker::Python),
-            );
-            for worker in workers {
-                let mut case = Case {
-                    workload,
-                    target,
-                    worker,
-                    steps,
-                    config: config.clone(),
-                    samples: Vec::new(),
-                    skip_reason: None,
-                };
-                case.skip_reason = case.worker.skip_reason(&case, &options);
-                group.push(case);
+        for count in workload.env_counts(&options) {
+            let workload = workload.with_num_envs(count)?;
+            let steps = workload.measured_steps(options.steps)?;
+            let config = workload.config()?;
+            for &target in &options.targets {
+                let mut group = Vec::new();
+                let workers = builds.iter().map(Worker::Rust).chain(
+                    options
+                        .frameworks
+                        .iter()
+                        .copied()
+                        .filter(|&framework| framework != Framework::Modurl)
+                        .map(Worker::Python),
+                );
+                for worker in workers {
+                    let mut case = Case {
+                        workload,
+                        target,
+                        worker,
+                        steps,
+                        config: config.clone(),
+                        samples: Vec::new(),
+                        skip_reason: None,
+                    };
+                    case.skip_reason = case.worker.skip_reason(&case, &options);
+                    group.push(case);
+                }
+                groups.push(group);
             }
-            groups.push(group);
         }
     }
     let now = Utc::now();

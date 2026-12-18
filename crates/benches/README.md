@@ -28,8 +28,19 @@ The defaults are CPU and five samples per case. `--repeats N` changes sample cou
 | `td3-pendulum` | Continuous normalized torque, CPU replay, two critics, target smoothing, delayed actor and Polyak updates | 544 / 128 | 2 |
 | `ppo-breakout` | Threaded/process vectorization and U8 frame stacks feeding a shared convolutional encoder, rather than the separate MLPs used by CartPole | 40,960 / 40,960 | 4,096 |
 | `dqn-breakout` | Single emulator, U8 replay with shared next stacks, discrete Bellman targets and hard target-network copies; opt in because of the memory budget | 80,004 / 4,096 | 4 |
+| `rnd-montezuma-128` | 128 emulators, frozen RND target and trainable predictor, discounted novelty normalization and on-policy PPO | 16,384 / 16,384 | 16,384 |
 
-The default sweep includes the first three; Breakout is skipped without `--rom`. The bundled ALE build requires CMake and a C/C++ toolchain. Without them, build with `--no-default-features` to run classic control and skip ModuRL's Atari comparison. The classic workloads do not use external simulators or assets.
+The default sweep includes the first three; Breakout is skipped without `--rom`. Montezuma's Revenge is opt-in and skips without `--montezuma-rom`. The bundled ALE build requires CMake and a C/C++ toolchain. Without them, build with `--no-default-features` to run classic control and skip ModuRL's Atari comparison. The classic workloads do not use external simulators or assets.
+
+### Atari batch sweep
+
+```console
+cargo run --locked --release -p modurl-benches --features cuda -- --backend cuda --run ppo-breakout --run rnd-montezuma-128 --num-envs 8,32,128 --repeats 2 --rom roms/breakout.bin --montezuma-rom roms/montezuma_revenge.bin --python crates/benches/.venv/bin/python
+```
+
+`--num-envs` changes both the inference batch and PPO minibatch size: each environment contributes 128 steps per rollout, and there are four minibatches per epoch. Each sweep case warms up and measures one rollout by default; `--steps` can extend the measured window if it is a multiple of every selected rollout size. Ratios use the ModuRL sample for the same run, device and environment count. DQN remains single-environment because scaling it would also change replay collection and the update schedule. The legacy Breakout defaults are unchanged without the sweep flag. Swept Python Atari cases and the default RND case use Linux fork workers that run only environments, not Torch operations; other platforms spawn workers, which may use more memory.
+
+The Montezuma CleanRL arm adapts [`ppo_rnd_envpool.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/ppo_rnd_envpool.py). The matched arms keep its 128 × 128 default rollout, RND convolutional towers and 512 features, intrinsic/extrinsic weights, predictor sampling proportion and discounts. Both use the suite's local-ROM Atari pipeline instead of EnvPool, pixel scaling instead of observation-statistics pretraining, a single critic over mixed rewards instead of two critics, and a separate predictor optimizer run every four vector steps. This compares ModuRL's RND wrapper with an adapted CleanRL loop, not the unmodified upstream script. SB3 is explicitly reported as unsupported for this workload.
 
 ### Timing and matching
 

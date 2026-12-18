@@ -15,10 +15,16 @@ use crate::support::{
 
 #[cfg(feature = "tracing")]
 use crate::profile;
+use crate::runner::{WORKLOADS, Workload};
 use crate::select_device;
 
+#[path = "support/rnd.rs"]
+mod rnd;
+
 const SEED: u64 = 42;
+#[cfg(test)]
 const PPO_ENV_COUNT: usize = 32;
+#[cfg(test)]
 const PPO_ROLLOUT_SIZE: usize = PPO_ENV_COUNT * 128;
 const DQN_REPLAY_CAPACITY: usize = 1_000_000;
 const DQN_TRAINING_START: usize = 80_000;
@@ -34,6 +40,8 @@ struct Args {
     steps: usize,
     warmup_steps: usize,
     threads: usize,
+    workload: Workload,
+    config: Value,
 }
 
 impl Args {
@@ -46,6 +54,7 @@ impl Args {
         let mut rom = None;
         let mut steps = None;
         let mut threads = 1;
+        let mut num_envs = None;
         let mut arguments = arguments.into_iter();
         while let Some(flag) = arguments.next() {
             let value = arguments
@@ -64,24 +73,36 @@ impl Args {
                 "--rom" => rom = Some(PathBuf::from(value)),
                 "--steps" => steps = Some(value.parse().map_err(|_| "invalid --steps")?),
                 "--threads" => threads = value.parse().map_err(|_| "invalid --threads")?,
+                "--num-envs" => {
+                    num_envs = Some(
+                        crate::cli::positive(&flag, &value).map_err(|error| error.to_string())?,
+                    )
+                }
                 _ => return Err(format!("unknown argument: {flag}")),
             }
         }
-        let (default_steps, default_warmup) = match algorithm.as_str() {
-            "ppo" => (40_960, PPO_ROLLOUT_SIZE * 10),
-            "dqn" => (4_096, DQN_TRAINING_START + 4),
-            _ => return Err(format!("unsupported algorithm: {algorithm}")),
-        };
+        let workload = WORKLOADS
+            .iter()
+            .find(|run| run.atari && run.algorithm == algorithm)
+            .ok_or_else(|| format!("unsupported algorithm: {algorithm}"))?
+            .with_num_envs(num_envs)
+            .map_err(|error| error.to_string())?;
+        let steps = workload
+            .measured_steps(steps)
+            .map_err(|error| error.to_string())?;
+        let config = workload.config().map_err(|error| error.to_string())?;
         let parsed = Self {
             algorithm,
             device,
             backend,
             trace,
             trace_sync,
-            rom: rom.ok_or("--rom requires a Breakout ROM path")?,
-            steps: steps.unwrap_or(default_steps),
-            warmup_steps: default_warmup,
+            rom: rom.ok_or("--rom requires a local Atari ROM path")?,
+            steps,
+            warmup_steps: workload.warmup_steps,
             threads,
+            workload,
+            config,
         };
         if parsed.threads == 0 || parsed.steps == 0 {
             return Err("--threads and --steps must be nonzero".to_owned());
@@ -94,14 +115,6 @@ impl Args {
         }
         if parsed.trace.is_some() && !cfg!(feature = "tracing") {
             return Err("--trace requires --features tracing".to_owned());
-        }
-        let interval = if parsed.algorithm == "ppo" {
-            PPO_ROLLOUT_SIZE
-        } else {
-            4
-        };
-        if !parsed.steps.is_multiple_of(interval) {
-            return Err(format!("--steps must be a multiple of {interval}"));
         }
         if !parsed.rom.is_file() {
             return Err(format!("ROM file does not exist: {}", parsed.rom.display()));
@@ -176,11 +189,20 @@ impl Forward<Tensor<4, Int>> for AtariQNetwork {
 impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
 
 fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
-    let action_space = Discrete::new(4)?;
-    let constructors = (0..PPO_ENV_COUNT)
+    let action_count = if args.algorithm == "rnd" { 18 } else { 4 };
+    let action_space = Discrete::new(action_count)?;
+    let constructors = (0..args.config["environments"].as_u64().unwrap() as usize)
         .map(|index| {
             let rom = args.rom.clone();
-            move || atari::make_atari_env(rom, (SEED + index as u64) as i32, 400_000, false)
+            move || {
+                let env = atari::make_atari_env(rom, (SEED + index as u64) as i32, 400_000, false);
+                assert_eq!(
+                    env.action_space().get_possible_values(),
+                    action_count,
+                    "wrong ROM for workload"
+                );
+                env
+            }
         })
         .collect();
     let envs = debug_result(MultithreadedVectorizedGymWrapper::new(
@@ -189,10 +211,45 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         action_space.clone(),
     ))?;
     let mut envs = DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone());
+    if args.algorithm == "rnd" {
+        let mut envs = RndMultiGymWrapper::builder()
+            .gym(envs)
+            .target_network(rnd::Network::new(device, false)?)
+            .predictor_network(rnd::Network::new(device, true)?)
+            .optimizer(
+                AdamWConfig::new()
+                    .with_epsilon(1e-5)
+                    .with_weight_decay(0.0)
+                    .init(),
+            )
+            .learning_rate(args.config["learning_rate"].as_f64().unwrap())
+            .extrinsic_coef(args.config["extrinsic_coefficient"].as_f64().unwrap())
+            .intrinsic_coef(args.config["intrinsic_coefficient"].as_f64().unwrap())
+            .gamma_intrinsic(args.config["intrinsic_gamma"].as_f64().unwrap())
+            .update_interval(args.config["rnd_update_interval"].as_u64().unwrap() as usize)
+            .update_proportion(args.config["rnd_update_proportion"].as_f64().unwrap())
+            .gradient_clip(0.5)
+            .build()?;
+        return train_ppo(args, device, action_count, &mut envs);
+    }
+    train_ppo(args, device, action_count, &mut envs)
+}
+
+fn train_ppo<I, G>(
+    args: &Args,
+    device: &Device,
+    action_count: usize,
+    envs: &mut G,
+) -> Result<f64, Box<dyn Error>>
+where
+    G: MultiGym<I, ActionSpace = Discrete, ObservationSpace = atari::FrameObservationSpace>,
+    G::Error: Debug,
+{
+    let config = &args.config;
     let cnn = NatureCnn::new(device, true)?;
     let actor = MLP::builder()
         .input_size(512)
-        .output_size(4)
+        .output_size(action_count)
         .hidden_layer_sizes(vec![])
         .output_initializer(Initializer::Orthogonal { gain: 0.01 })
         .options((device, DType::F32))
@@ -206,7 +263,7 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         .build()?;
     assert_eq!(
         cnn.num_params() + actor.num_params() + critic.num_params(),
-        1_686_693
+        config["trainable_parameters"].as_u64().unwrap() as usize
     );
     let optimizer = AdamWConfig::new()
         .with_epsilon(1e-5)
@@ -220,36 +277,36 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         ))
         .critic_head(critic)
         .optimizer(optimizer)
-        .learning_rate(2.5e-4)
+        .learning_rate(config["learning_rate"].as_f64().unwrap())
         .build()?;
     let mut agent = debug_result(
         PPOAgent::builder()
-            .action_space(action_space)
+            .action_space(envs.action_space())
             .observation_space(envs.observation_space())
             .network_info(networks)
-            .batch_size(PPO_ROLLOUT_SIZE)
-            .mini_batch_size(PPO_ROLLOUT_SIZE / 4)
+            .batch_size(config["rollout_size"].as_u64().unwrap() as usize)
+            .mini_batch_size(config["mini_batch_size"].as_u64().unwrap() as usize)
             .num_epochs(4)
-            .gamma(0.99)
+            .gamma(config["gamma"].as_f64().unwrap())
             .advantage_estimator(GAE::new(0.95).unwrap())
             .clip_range(ConstantSchedule::new(0.1))
             .clip_value_loss(true)
-            .vf_coef(0.25)
-            .ent_coef(0.01)
+            .vf_coef(config["value_coefficient"].as_f64().unwrap())
+            .ent_coef(config["entropy_coefficient"].as_f64().unwrap())
             .gradient_clip(0.5)
             .training_horizon(args.warmup_steps + args.steps)
             .build(),
     )?;
-    debug_result(agent.learn(&mut envs, args.warmup_steps))?;
+    debug_result(agent.learn(envs, args.warmup_steps))?;
     device.sync()?;
     #[cfg(feature = "tracing")]
     if let Some(path) = &args.trace {
         return profile::record(path, device, args.trace_sync, || {
-            debug_result(agent.learn(&mut envs, args.steps))
+            debug_result(agent.learn(envs, args.steps))
         });
     }
     let start = Instant::now();
-    debug_result(agent.learn(&mut envs, args.steps))?;
+    debug_result(agent.learn(envs, args.steps))?;
     device.sync()?;
     Ok(start.elapsed().as_secs_f64())
 }
@@ -328,9 +385,8 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
     let device = select_device(&args.device, &args.backend)?.autodiff();
     Device::flex().seed(SEED);
     device.seed(SEED);
-    let workloads: Value = serde_json::from_str(include_str!("../workloads.json"))?;
     let elapsed = match args.algorithm.as_str() {
-        "ppo" => ppo(&args, &device)?,
+        "ppo" | "rnd" => ppo(&args, &device)?,
         "dqn" => dqn(&args, &device)?,
         _ => unreachable!(),
     };
@@ -341,11 +397,11 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
         "trace": args.trace,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },
         "fusion": if args.device == "cpu" { "unavailable: CPU Flex" } else { "enabled" },
-        "environment_workers": if args.algorithm == "ppo" { 32 } else { 0 },
-        "worker_kind": if args.algorithm == "ppo" { "threads" } else { "none" },
+        "environment_workers": if args.algorithm == "dqn" { json!(0) } else { args.config["environments"].clone() },
+        "worker_kind": if args.algorithm == "dqn" { "none" } else { "threads" },
         "measured_steps": args.steps, "warmup_steps": args.warmup_steps, "elapsed_seconds": elapsed,
-        "optimizer_steps": if args.algorithm == "ppo" { args.steps / PPO_ROLLOUT_SIZE * 16 } else { args.steps / 4 },
-        "steps_per_second": args.steps as f64 / elapsed, "config": workloads[&args.algorithm] });
+        "optimizer_steps": args.workload.expected_updates(args.steps),
+        "steps_per_second": args.steps as f64 / elapsed, "config": args.config });
     println!("BENCH_RESULT={output}");
     Ok(())
 }

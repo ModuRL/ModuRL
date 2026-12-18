@@ -23,6 +23,22 @@
     "advantage_normalization": "per-mini-batch-sample-standard-deviation",
     "entropy_coefficient": 0.01, "value_coefficient": 0.5, "max_gradient_norm": 0.5, "seed": 42
   },
+  "rnd-montezuma-128": {
+    "environment": "MontezumaRevenge", "environments": 128, "vectorization": "parallel-workers",
+    "observation_shape": [4, 84, 84], "observation_dtype": "uint8", "compute_dtype": "float32",
+    "frame_skip": 4, "noop_max": 30, "sticky_action_probability": 0.0,
+    "episodic_life": true, "fire_reset": true, "reward_clipping": true, "max_episode_frames": 400000,
+    "architecture": "shared-nature-cnn", "actions": 18, "trainable_parameters": 1693875,
+    "steps_per_environment": 128, "rollout_size": 16384, "mini_batch_size": 4096, "ppo_epochs": 4,
+    "warmup_steps": 16384, "default_steps": 16384,
+    "learning_rate": 0.0001, "adam_epsilon": 0.00001, "gamma": 0.999, "gae_lambda": 0.95,
+    "clip_range": 0.1, "value_loss_clipping": "maximum-of-clipped-and-unclipped-mse",
+    "advantage_normalization": "per-mini-batch-sample-standard-deviation",
+    "entropy_coefficient": 0.001, "value_coefficient": 0.25, "max_gradient_norm": 0.5,
+    "rnd_feature_size": 512, "rnd_update_interval": 4, "rnd_update_proportion": 0.25,
+    "intrinsic_coefficient": 1.0, "extrinsic_coefficient": 2.0, "intrinsic_gamma": 0.99,
+    "seed": 42
+  },
   "td3-pendulum": {
     "environment": "Pendulum-v1", "environments": 1, "vectorization": "synchronous",
     "observation_shape": [3], "observation_dtype": "float32", "actions": 1, "max_episode_steps": 200,

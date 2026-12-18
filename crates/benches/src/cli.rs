@@ -16,6 +16,8 @@ Usage: modurl-benches [OPTIONS]
   --framework modurl|sb3|cleanrl
                                Repeat to select frameworks [default: all three]
   --rom PATH                   Local Breakout ROM
+  --montezuma-rom PATH          Local Montezuma's Revenge ROM
+  --num-envs N[,N...]           Atari PPO/RND batch sweep (one rollout per window by default)
   --repeats N                  Fresh process samples per case [default: 5]
   --steps N                    Override measured transitions, not warmup
   --threads N                  Tensor compute threads [default: 1]
@@ -86,6 +88,8 @@ pub(crate) struct Options {
     pub(crate) targets: Vec<Target>,
     pub(crate) frameworks: Vec<Framework>,
     pub(crate) rom: Option<PathBuf>,
+    pub(crate) montezuma_rom: Option<PathBuf>,
+    pub(crate) num_envs: Vec<usize>,
     pub(crate) repeats: usize,
     pub(crate) steps: Option<usize>,
     pub(crate) threads: usize,
@@ -103,6 +107,8 @@ impl Options {
             targets: Vec::new(),
             frameworks: Vec::new(),
             rom: None,
+            montezuma_rom: None,
+            num_envs: Vec::new(),
             repeats: 5,
             steps: None,
             threads: 1,
@@ -143,6 +149,12 @@ impl Options {
                     push_unique(&mut options.frameworks, framework);
                 }
                 "--rom" => options.rom = Some(value.into()),
+                "--montezuma-rom" => options.montezuma_rom = Some(value.into()),
+                "--num-envs" => {
+                    for count in value.split(',') {
+                        push_unique(&mut options.num_envs, positive(&flag, count)?);
+                    }
+                }
                 "--repeats" => options.repeats = positive(&flag, &value)?,
                 "--steps" => options.steps = Some(positive(&flag, &value)?),
                 "--threads" => options.threads = positive(&flag, &value)?,
@@ -229,8 +241,15 @@ impl Options {
         if options.trace_sync && options.trace_dir.is_none() {
             return Err("--trace-sync requires --trace-dir".into());
         }
+        if !options.num_envs.is_empty() && !options.workloads.iter().any(|run| run.sweepable()) {
+            return Err("--num-envs requires ppo-breakout or rnd-montezuma-128".into());
+        }
         for workload in &options.workloads {
-            workload.measured_steps(options.steps)?;
+            for count in workload.env_counts(&options) {
+                workload
+                    .with_num_envs(count)?
+                    .measured_steps(options.steps)?;
+            }
         }
         Ok(options)
     }
@@ -304,5 +323,40 @@ mod tests {
         assert_eq!(options.frameworks, Framework::ALL);
         assert!(options.rom.is_none());
         assert!(parse(["--run", "td3-pendulum", "--steps", "3"]).is_err());
+    }
+
+    #[test]
+    fn atari_sweep_scales_rollouts_and_preserves_fixed_runs() {
+        let options = parse([
+            "--algorithm",
+            "all",
+            "--rom",
+            ROM,
+            "--num-envs",
+            "8,32,128,32",
+        ])
+        .unwrap();
+        let ppo = options.workloads[0];
+        let dqn = options.workloads[1];
+        for (count, expected) in ppo.env_counts(&options).zip([8, 32, 128]) {
+            let run = ppo.with_num_envs(count).unwrap();
+            assert_eq!(run.warmup_steps, expected * 128);
+            assert_eq!(run.measured_steps(None).unwrap(), expected * 128);
+            assert_eq!(run.expected_updates(expected * 128), 16);
+            assert_eq!(run.config().unwrap()["environments"], expected);
+        }
+        assert_eq!(dqn.env_counts(&options).collect::<Vec<_>>(), [None]);
+        assert!(
+            parse([
+                "--run",
+                "ppo-breakout",
+                "--num-envs",
+                "8,128",
+                "--steps",
+                "1024"
+            ])
+            .is_err()
+        );
+        assert!(parse(["--run", "dqn-breakout", "--num-envs", "8"]).is_err());
     }
 }

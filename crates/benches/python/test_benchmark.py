@@ -5,6 +5,7 @@ import torch
 import gymnasium as gym
 from stable_baselines3.common.vec_env import DummyVecEnv
 import benchmark
+from rnd import Distillation
 
 
 class ByteGym(gym.Env):
@@ -136,6 +137,23 @@ class BenchmarkTests(unittest.TestCase):
                             self.assertEqual(model.benchmark_actor_updates, model.benchmark_updates // 2)
                     finally:
                         close()
+
+    def test_rnd_mixes_rewards_and_updates_only_the_predictor(self):
+        config = dict(benchmark.WORKLOADS[benchmark.RND_RUN], environments=2, rnd_update_proportion=1.0)
+        rnd = Distillation(config, torch.device("cpu"))
+        observations = torch.full((2, 4, 84, 84), 128, dtype=torch.uint8)
+        extrinsic = torch.tensor([0.0, 1.0])
+        before = [parameter.clone().detach() for parameter in rnd.predictor.parameters()]
+        for _ in range(config["rnd_update_interval"]):
+            rnd.update_if_ready()
+            reward = rnd.reward(observations, extrinsic)
+            self.assertTrue(torch.isfinite(reward).all())
+            torch.testing.assert_close(reward[1] - reward[0], torch.tensor(2.0))
+        self.assertEqual(rnd.updates, 0)
+        rnd.update_if_ready()
+        self.assertEqual(rnd.updates, 1)
+        self.assertTrue(any(not torch.equal(old, new) for old, new in zip(before, rnd.predictor.parameters())))
+        self.assertTrue(all(parameter.grad is None for parameter in rnd.target.parameters()))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_cpu_replay_transfers_bytes_to_cuda_models(self):
