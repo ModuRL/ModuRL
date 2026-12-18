@@ -14,6 +14,7 @@ burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std",
 burn-cubecl = { version = "=0.23.0-pre.3", default-features = false, optional = true }
 modurl = { path = "../..", features = ["multithreading"] }
 modurl_ale = { path = "../modurl_ale", optional = true }
+modurl_gym = { path = "../modurl_gym" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }

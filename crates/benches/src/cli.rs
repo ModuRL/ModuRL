@@ -8,8 +8,9 @@ End-to-end ModuRL training throughput
 Usage: modurl-benches [OPTIONS]
 
   --list                       List workloads and compiled backends
-  --algorithm ppo|dqn|all      Matched Breakout runs [default: ppo]
-  --device cpu|cuda|metal      Target device; repeat to compare [default: cuda]
+  --run NAME                   Select a workload; repeat to select several
+  --algorithm ppo|dqn|all      Legacy matched Breakout selection (requires --rom)
+  --device cpu|cuda|metal      Repeat to compare [default: cpu; cuda with --algorithm]
   --backend native|flex|cuda|metal
                                Select a Burn backend (native leaves --device unchanged)
   --framework modurl|sb3|cleanrl
@@ -81,7 +82,7 @@ impl Framework {
 }
 
 pub(crate) struct Options {
-    pub(crate) workload_indexes: Vec<usize>,
+    pub(crate) workloads: Vec<&'static runner::Workload>,
     pub(crate) targets: Vec<Target>,
     pub(crate) frameworks: Vec<Framework>,
     pub(crate) rom: Option<PathBuf>,
@@ -98,7 +99,7 @@ pub(crate) struct Options {
 impl Options {
     fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut options = Self {
-            workload_indexes: Vec::new(),
+            workloads: Vec::new(),
             targets: Vec::new(),
             frameworks: Vec::new(),
             rom: None,
@@ -113,6 +114,7 @@ impl Options {
         };
         let mut arguments = arguments.into_iter();
         let mut algorithm = None;
+        let mut runs = Vec::new();
         while let Some(flag) = arguments.next() {
             if flag == "--trace-sync" {
                 options.trace_sync = true;
@@ -124,6 +126,7 @@ impl Options {
             match flag.as_str() {
                 "--algorithm" if algorithm.is_none() => algorithm = Some(value),
                 "--algorithm" => return Err("--algorithm may only be specified once".into()),
+                "--run" => push_unique(&mut runs, value),
                 "--device" => push_unique(&mut options.targets, Target::parse(&value)?),
                 "--backend" if value == "native" => {}
                 "--backend" if value == "libtorch" => {
@@ -169,22 +172,45 @@ impl Options {
                 _ => return Err(format!("unknown argument: {flag} (see --help)").into()),
             }
         }
-        options.workload_indexes = match algorithm.as_deref().unwrap_or("ppo") {
-            "ppo" => vec![0],
-            "dqn" => vec![1],
-            "all" => vec![0, 1],
-            other => return Err(format!("unknown Atari algorithm: {other}").into()),
-        };
-        if options.rom.is_none() {
-            return Err("--algorithm requires --rom with a local Breakout ROM".into());
-        }
-        if let Some(path) = &options.rom {
-            if !path.is_file() {
-                return Err(format!("ROM file does not exist: {}", path.display()).into());
+        let legacy = algorithm.is_some();
+        if legacy {
+            if !runs.is_empty() {
+                return Err("--algorithm cannot be combined with --run".into());
             }
+            if options.rom.is_none() {
+                return Err("--algorithm requires --rom with a local Breakout ROM".into());
+            }
+            match algorithm.as_deref().expect("legacy algorithm") {
+                "ppo" => runs.push("ppo-breakout".into()),
+                "dqn" => runs.push("dqn-breakout".into()),
+                "all" => runs.extend(["ppo-breakout".into(), "dqn-breakout".into()]),
+                other => return Err(format!("unknown Atari algorithm: {other}").into()),
+            }
+        } else if runs.is_empty() {
+            runs.extend([
+                "ppo-cartpole".into(),
+                "td3-pendulum".into(),
+                "ppo-breakout".into(),
+            ]);
+        }
+        options.workloads = runs
+            .iter()
+            .map(|name| {
+                runner::WORKLOADS
+                    .iter()
+                    .find(|workload| workload.name == name)
+                    .ok_or_else(|| format!("unknown run: {name} (see --list)").into())
+            })
+            .collect::<Result<_>>()?;
+        if let Some(path) = &options.rom
+            && !path.is_file()
+        {
+            return Err(format!("ROM file does not exist: {}", path.display()).into());
         }
         if options.targets.is_empty() {
-            options.targets.push(Target::Cuda);
+            options
+                .targets
+                .push(if legacy { Target::Cuda } else { Target::Cpu });
         }
         if options.frameworks.is_empty() {
             options.frameworks = Framework::ALL.to_vec();
@@ -192,8 +218,10 @@ impl Options {
         if !options.compare.is_empty() && !options.frameworks.contains(&Framework::Modurl) {
             return Err("--compare requires the ModuRL framework".into());
         }
-        if options.trace_dir.is_some() && options.workload_indexes != [0] {
-            return Err("--trace-dir requires --algorithm ppo".into());
+        if options.trace_dir.is_some()
+            && !matches!(options.workloads.as_slice(), [run] if run.name == "ppo-breakout")
+        {
+            return Err("--trace-dir requires selecting only ppo-breakout".into());
         }
         if options.trace_dir.is_some() && !options.frameworks.contains(&Framework::Modurl) {
             return Err("--trace-dir requires the ModuRL framework".into());
@@ -201,14 +229,14 @@ impl Options {
         if options.trace_sync && options.trace_dir.is_none() {
             return Err("--trace-sync requires --trace-dir".into());
         }
-        for &index in &options.workload_indexes {
-            runner::WORKLOADS[index].measured_steps(options.steps)?;
+        for workload in &options.workloads {
+            workload.measured_steps(options.steps)?;
         }
         Ok(options)
     }
 }
 
-fn positive(flag: &str, value: &str) -> Result<usize> {
+pub(crate) fn positive(flag: &str, value: &str) -> Result<usize> {
     match value.parse() {
         Ok(value) if value > 0 => Ok(value),
         _ => Err(format!("{flag} must be at least 1").into()),
@@ -245,10 +273,9 @@ mod tests {
     fn legacy_all_uses_each_algorithms_fixed_steps_and_warmup() {
         let options = parse(["--algorithm", "all", "--rom", ROM]).unwrap();
         let workloads: Vec<_> = options
-            .workload_indexes
+            .workloads
             .iter()
-            .map(|&index| {
-                let run = &runner::WORKLOADS[index];
+            .map(|run| {
                 (
                     run.algorithm,
                     run.measured_steps(options.steps).unwrap(),
@@ -266,5 +293,16 @@ mod tests {
             assert!(parse(["--rom", ROM, "--steps", steps]).is_err());
         }
         assert!(parse(["--rom", ROM, "--backend", "libtorch"]).is_err());
+    }
+
+    #[test]
+    fn suite_defaults_to_all_frameworks_and_cpu_with_optional_atari() {
+        let options = parse([]).unwrap();
+        let names: Vec<_> = options.workloads.iter().map(|run| run.name).collect();
+        assert_eq!(names, ["ppo-cartpole", "td3-pendulum", "ppo-breakout"]);
+        assert_eq!(options.targets, [Target::Cpu]);
+        assert_eq!(options.frameworks, Framework::ALL);
+        assert!(options.rom.is_none());
+        assert!(parse(["--run", "td3-pendulum", "--steps", "3"]).is_err());
     }
 }

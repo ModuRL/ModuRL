@@ -1,29 +1,53 @@
-# Atari benchmarks
+# End-to-end RL benchmarks
 
-This suite measures end-to-end Breakout PPO and DQN throughput in ModuRL, Stable-Baselines3 (SB3), and adapted CleanRL runners.
-Each runner uses the settings in [workloads.json](workloads.json). The orchestrator checks reported settings and collection counts.
+The Rust runner compares ModuRL, Stable-Baselines3 (SB3), and adapted CleanRL loops on the same training workloads. Like [Burn's backend comparison suite](https://github.com/tracel-ai/burn-bench/tree/main/crates/backend-comparison), it selects named workloads and backends independently, then reports all selected cases in the same table. Here the unit of work is an environment transition in a full training run, not an isolated tensor operation.
 
-## Run
-
-Supply a local Breakout ROM. The runners load that same file without copying or installing it.
+## Quick start
 
 ```console
-cargo run --release -p modurl-benches --features cuda -- --algorithm ppo --device cuda --rom roms/breakout.bin
-cargo run --release -p modurl-benches --features cuda -- --algorithm dqn --device cuda --rom roms/breakout.bin
-cargo run --release -p modurl-benches --features cuda -- --algorithm all --device cuda --rom roms/breakout.bin
+sh crates/benches/setup-python.sh
+cargo run --locked --release -p modurl-benches -- --list
+cargo run --locked --release -p modurl-benches -- --python crates/benches/.venv/bin/python
 ```
 
-Install Python dependencies in a virtual environment:
+On Windows, run `crates\benches\setup-python.bat` and pass `--python crates\benches\.venv\Scripts\python.exe`. Both setup scripts look for Python 3.13 through 3.10 and install [pinned Python worker dependencies](requirements.txt). On Linux and Windows, the scripts default to CPU PyTorch; set `PYTORCH_INDEX_URL` to a compatible PyTorch CUDA wheel index before first setup for CUDA. If an existing environment already has the pinned CPU wheel, use a separate CUDA environment and point `--python` at it. No Python installation is needed for `--framework modurl`.
+
+Use repeatable `--run` and `--device` flags to select cases. CPU uses Burn Flex (the pure Rust CPU backend for this Burn version), CUDA uses Burn CUDA, and Metal uses Burn WGPU/MSL. The latter two require Cargo features `cuda` and `metal` respectively. For example:
 
 ```console
-python -m venv crates/benches/.venv
-crates/benches/.venv/Scripts/python -m pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu128
-crates/benches/.venv/Scripts/python -m pip install -r crates/benches/requirements.txt
+cargo run --locked --release -p modurl-benches --features cuda -- --run ppo-cartpole --backend cuda --python crates/benches/.venv/bin/python
 ```
 
-On Linux or macOS, use `crates/benches/.venv/bin/python`.
-Activate the environment or pass its executable with `--python <path>`. Only the SB3 and CleanRL workers need Python.
-Native compilation requires CMake and a C/C++ toolchain.
+The defaults are CPU and five samples per case. `--repeats N` changes sample count; `--steps N` changes only the measured window and must be a multiple of every selected run's step interval. `--threads N` changes tensor compute threads (default one), not environment count. Use repeated `--framework` flags to select a subset when diagnosing a runner. To compare a prebuilt copy of the suite, pass `--compare baseline=/path/to/modurl-benches`; the manager interleaves it with the current build and Python workers. Build each candidate in release mode before starting the sweep.
+
+### Workloads
+
+| Run | Why it is distinct | Warmup / measured transitions | `--steps` multiple |
+| --- | --- | ---: | ---: |
+| `ppo-cartpole` | Four synchronous classic-control environments, separate two-layer actor/value MLPs, categorical actions and on-policy GAE | 512 / 2,048 | 512 |
+| `td3-pendulum` | Continuous normalized torque, CPU replay, two critics, target smoothing, delayed actor and Polyak updates | 544 / 128 | 2 |
+| `ppo-breakout` | Threaded/process vectorization and U8 frame stacks feeding a shared convolutional encoder, rather than the separate MLPs used by CartPole | 40,960 / 40,960 | 4,096 |
+| `dqn-breakout` | Single emulator, U8 replay with shared next stacks, discrete Bellman targets and hard target-network copies; opt in because of the memory budget | 80,004 / 4,096 | 4 |
+
+The default sweep includes the first three; Breakout is skipped without `--rom`. The bundled ALE build requires CMake and a C/C++ toolchain. Without them, build with `--no-default-features` to run classic control and skip ModuRL's Atari comparison. The classic workloads do not use external simulators or assets.
+
+### Timing and matching
+
+Each sample runs in a fresh process, one sample at a time. Runner order and workload/device order rotate between repeats. Timing excludes process and interpreter startup, imports, environment/model construction, and warmup (including first training updates and any compilation done there). The timed interval includes decisions, environment stepping/resets, storage, and learning. Devices synchronize at both boundaries. No reward, convergence, or sample-efficiency comparison is implied.
+
+The scenarios share [workloads.json](workloads.json). The manager checks the reported configuration, measured/warmup transitions and update counts; TD3 also checks delayed actor updates. Counts are update rounds (one TD3 round optimizes both critics). The table shows arithmetic means and sample standard deviations for elapsed seconds and transitions/s; with one sample SD is unavailable. Speedup is runner median time divided by ModuRL median time for the same workload and target. JSON preserves the individual samples and additional statistics.
+
+The CartPole model and loop adapt [CleanRL's `ppo.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/ppo.py): four environments, 128 steps each, four minibatches and four epochs. We use a constant learning rate, terminal-value bootstrapping, and the same clipped value objective across all three implementations.
+Pendulum adapts [CleanRL's `td3_continuous_action.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/td3_continuous_action.py). It keeps the two 256-wide layers, batch size 256 and policy delay two, but shortens replay fill and training. All arms learn in normalized `[-1, 1]` action coordinates (the environment sees torque in `[-2, 2]`), sample without replacement and bootstrap through time limits. The first critic update uses the last random collection action. The Python TD3 and PPO MLPs run eagerly.
+Frameworks keep their own environment implementation, RNG, tensor kernels, and optimizer plumbing, so seeded trajectories and model weights need not match.
+
+## Breakout comparison
+
+The legacy `--algorithm ppo|dqn|all` selector still runs the matched Atari workloads and defaults to CUDA. Supply a local Breakout ROM; each emulator loads the same file without copying or installing it.
+
+```console
+cargo run --release -p modurl-benches --features cuda -- --algorithm ppo --device cuda --rom roms/breakout.bin --python crates/benches/.venv/bin/python
+```
 
 Use `--framework modurl`, `--framework sb3`, or `--framework cleanrl` to select runners. Repeat the flag to select several.
 The default runs all three frameworks, with five fresh-process samples each and a rotating order between repeats.
@@ -103,7 +127,7 @@ DQN uses vanilla one-step targets, MSE without gradient clipping, gamma 0.99, an
 Its epsilon decreases from 1.0 to 0.01 over 1M absolute transitions, including warmup.
 Learning rates remain constant during both benchmarks.
 
-## Timing and framework adaptations
+## Atari timing and framework adaptations
 
 Timing includes inference, stepping and resets, worker communication, storage, targets, losses, gradients, optimizer steps, and target updates.
 It excludes process startup, compilation, construction, and warmup. Devices synchronize at the timing boundaries.
@@ -140,7 +164,7 @@ Use `--output <path>` to select a report path.
 ```console
 cargo test --locked -p modurl-benches
 cargo clippy --locked -p modurl-benches --all-targets --no-deps -- -D warnings
-crates/benches/.venv/Scripts/python -m unittest discover -s crates/benches/python
+crates/benches/.venv/bin/python -m unittest discover -s crates/benches/python
 ```
 
 Unit tests use small synthetic byte observations and require no ROM.

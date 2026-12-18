@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched Atari PPO and DQN timing for SB3 and adapted CleanRL runners."""
+"""Matched training timings for SB3 and adapted CleanRL runners."""
 
 from __future__ import annotations
 
@@ -25,6 +25,8 @@ from stable_baselines3.common.type_aliases import ReplayBufferSamples
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.dqn.policies import DQNPolicy, QNetwork
 
+from td3 import make_td3_runner
+
 WORKLOADS = json.loads((Path(__file__).resolve().parents[1] / "workloads.json").read_text())
 SEED = 42
 
@@ -32,21 +34,29 @@ SEED = 42
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--framework", choices=("sb3", "cleanrl"), required=True)
-    parser.add_argument("--algorithm", choices=("ppo", "dqn"), default="ppo")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--algorithm", choices=("ppo", "dqn"))
+    selection.add_argument("--run", choices=("ppo-cartpole", "td3-pendulum"))
     parser.add_argument("--device", choices=("cpu", "cuda", "metal"), default="cuda")
-    parser.add_argument("--rom", type=Path, required=True)
+    parser.add_argument("--rom", type=Path)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--threads", type=int, default=1)
     args = parser.parse_args()
-    defaults = {"ppo": (40960, 40960), "dqn": (4096, 80004)}[args.algorithm]
+    args.algorithm = args.run.split("-", 1)[0] if args.run else args.algorithm or "ppo"
+    args.config = WORKLOADS[args.run or args.algorithm]
+    if args.run:
+        defaults = (args.config["default_steps"], args.config["warmup_steps"])
+        interval = args.config["rollout_size"] if args.algorithm == "ppo" else args.config["policy_delay"]
+    else:
+        defaults = {"ppo": (40960, 40960), "dqn": (4096, 80004)}[args.algorithm]
+        interval = 4096 if args.algorithm == "ppo" else 4
+        if args.rom is None or not args.rom.is_file():
+            parser.error(f"provide a local Breakout ROM with --rom (got {args.rom})")
+        args.rom = args.rom.resolve()
     args.steps = defaults[0] if args.steps is None else args.steps
     args.warmup_steps = defaults[1]
-    interval = 4096 if args.algorithm == "ppo" else 4
     if args.threads < 1 or args.steps < 1 or args.steps % interval:
         parser.error(f"--threads must be positive; --steps must be a positive multiple of {interval}")
-    if not args.rom.is_file():
-        parser.error(f"ROM file does not exist: {args.rom}")
-    args.rom = args.rom.resolve()
     return args
 
 
@@ -75,7 +85,8 @@ class FrameStack(gym.ObservationWrapper):
 
 def environment_factory(rom: Path, index: int, config: dict):
     def create() -> gym.Env:
-        torch.set_num_threads(1)
+        if config["environments"] > 1:
+            torch.set_num_threads(1)
         env = LocalRomAtariEnv(rom, config["max_episode_frames"])
         env = AtariWrapper(env, noop_max=30, frame_skip=4, screen_size=84,
                            terminal_on_life_loss=True, clip_reward=True)
@@ -256,22 +267,33 @@ def enable_fusion(encoders: list[nn.Module], device: torch.device) -> str:
 
 
 def make_sb3_runner(args, device):
-    config = WORKLOADS[args.algorithm]
-    factories = [environment_factory(args.rom, index, config) for index in range(config["environments"])]
+    config = args.config
     common = dict(learning_rate=config["learning_rate"], gamma=config["gamma"], device=device, seed=SEED, verbose=0)
     policy = dict(net_arch=[], features_extractor_class=NatureCNN, normalize_images=False,
                   optimizer_kwargs={"eps": config["adam_epsilon"], "weight_decay": 0.0})
     if args.algorithm == "ppo":
-        envs = SubprocVecEnv(factories, start_method="spawn")
-        model = MatchedPPO(ByteActorCriticPolicy, envs, n_steps=128, batch_size=1024, n_epochs=4,
-                           gae_lambda=0.95, clip_range=0.1, vf_coef=0.25, ent_coef=0.01,
-                           max_grad_norm=0.5, policy_kwargs=policy, **common)
+        if args.run:
+            envs = DummyVecEnv([cartpole_factory(config) for _ in range(config["environments"])])
+            arch = [config["hidden_width"]] * 2
+            policy = dict(net_arch=dict(pi=arch, vf=arch), activation_fn=nn.Tanh,
+                          optimizer_kwargs=policy["optimizer_kwargs"])
+            policy_class = "MlpPolicy"
+        else:
+            factories = [environment_factory(args.rom, index, config) for index in range(config["environments"])]
+            envs = SubprocVecEnv(factories, start_method="spawn")
+            policy_class = ByteActorCriticPolicy
+        model = MatchedPPO(policy_class, envs, n_steps=config["steps_per_environment"],
+                           batch_size=config["mini_batch_size"], n_epochs=config["ppo_epochs"],
+                           gae_lambda=config["gae_lambda"], clip_range=config["clip_range"],
+                           vf_coef=config["value_coefficient"], ent_coef=config["entropy_coefficient"],
+                           max_grad_norm=config["max_gradient_norm"], policy_kwargs=policy, **common)
         assert_parameter_count(model.policy, config)
-        if model.rollout_buffer.observations.dtype != np.uint8:
-            raise ValueError("rollout observations must remain U8")
-        model.benchmark_fusion = enable_fusion([model.policy.features_extractor], device)
+        if model.rollout_buffer.observations.dtype != np.dtype(config["observation_dtype"]):
+            raise ValueError("rollout observations do not match the workload dtype")
+        model.benchmark_fusion = ("eager" if args.run else
+                                  enable_fusion([model.policy.features_extractor], device))
     else:
-        envs = DummyVecEnv(factories)
+        envs = DummyVecEnv([environment_factory(args.rom, 0, config)])
         model = MatchedDQN(ByteDQNPolicy, envs, buffer_size=config["replay_capacity"], batch_size=32,
                            learning_starts=config["training_start"], train_freq=(4, "step"), gradient_steps=1,
                            target_update_interval=1000, exploration_initial_eps=1.0, exploration_final_eps=0.01,
@@ -292,6 +314,39 @@ def orthogonal(layer, gain):
     nn.init.orthogonal_(layer.weight, gain)
     nn.init.zeros_(layer.bias)
     return layer
+
+
+def cartpole_factory(config):
+    def create():
+        return gym.make(config["environment"], max_episode_steps=config["max_episode_steps"])
+
+    return create
+
+
+class CleanRLClassicPPOModel(nn.Module):
+    """Separate tanh MLPs from CleanRL's ppo.py."""
+
+    def __init__(self, config):
+        super().__init__()
+        width = config["hidden_width"]
+
+        def network(outputs, gain):
+            return nn.Sequential(
+                orthogonal(nn.Linear(config["observation_shape"][0], width), 2**0.5), nn.Tanh(),
+                orthogonal(nn.Linear(width, width), 2**0.5), nn.Tanh(),
+                orthogonal(nn.Linear(width, outputs), gain),
+            )
+
+        self.actor = network(config["actions"], 0.01)
+        self.critic = network(1, 1.0)
+
+    def action_and_value(self, observations, actions=None):
+        distribution = Categorical(logits=self.actor(observations))
+        actions = distribution.sample() if actions is None else actions
+        return actions, distribution.log_prob(actions), distribution.entropy(), self.value(observations)
+
+    def value(self, observations):
+        return self.critic(observations).flatten()
 
 
 class CleanRLPPOModel(nn.Module):
@@ -330,76 +385,95 @@ class CleanRLDQNModel(nn.Module):
 
 
 def make_cleanrl_ppo_runner(args, device):
-    config = WORKLOADS["ppo"]
-    envs = gym.vector.AsyncVectorEnv(
-        [environment_factory(args.rom, index, config) for index in range(32)],
-        context="spawn", autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
-    )
-    model = CleanRLPPOModel(envs.single_observation_space).to(device)
+    config = args.config
+    environments = config["environments"]
+    horizon = config["steps_per_environment"]
+    rollout_size = config["rollout_size"]
+    batch_size = config["mini_batch_size"]
+    clip = config["clip_range"]
+    gamma, gae_lambda = config["gamma"], config["gae_lambda"]
+    autoreset = gym.vector.AutoresetMode.SAME_STEP
+    if args.run:
+        envs = gym.vector.SyncVectorEnv([cartpole_factory(config) for _ in range(environments)],
+                                        autoreset_mode=autoreset)
+        model = CleanRLClassicPPOModel(config).to(device)
+        model.benchmark_fusion = "eager"
+        source = "ppo.py"
+    else:
+        envs = gym.vector.AsyncVectorEnv(
+            [environment_factory(args.rom, index, config) for index in range(environments)],
+            context="spawn", autoreset_mode=autoreset,
+        )
+        model = CleanRLPPOModel(envs.single_observation_space).to(device)
+        model.benchmark_fusion = enable_fusion([model.encoder], device)
+        source = "ppo_atari.py"
     assert_parameter_count(model, config)
-    optimizer = torch.optim.Adam(model.parameters(), lr=2.5e-4, eps=1e-5)
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["learning_rate"], eps=config["adam_epsilon"])
     model.benchmark_updates = 0
-    model.benchmark_fusion = enable_fusion([model.encoder], device)
-    observations = torch.zeros((128, 32, 4, 84, 84), dtype=torch.uint8, device=device)
-    actions = torch.zeros((128, 32), dtype=torch.long, device=device)
-    log_probs = torch.zeros((128, 32), device=device)
-    rewards = torch.zeros((128, 32), device=device)
-    episode_ends = torch.zeros((128, 32), dtype=torch.bool, device=device)
-    values = torch.zeros((128, 32), device=device)
-    reset, _ = envs.reset(seed=[SEED + index for index in range(32)])
+    model.num_timesteps = 0
+    shape = (horizon, environments)
+    dtype = torch.from_numpy(np.empty(0, dtype=config["observation_dtype"])).dtype
+    observations = torch.zeros(shape + tuple(config["observation_shape"]), dtype=dtype, device=device)
+    actions = torch.zeros(shape, dtype=torch.long, device=device)
+    log_probs = torch.zeros(shape, device=device)
+    rewards = torch.zeros(shape, device=device)
+    episode_ends = torch.zeros(shape, dtype=torch.bool, device=device)
+    values = torch.zeros(shape, device=device)
+    reset, _ = envs.reset(seed=[SEED + index for index in range(environments)])
     next_observation = torch.as_tensor(reset, device=device)
 
     def run(steps):
         nonlocal next_observation
-        for _ in range(steps // 4096):
-            for step in range(128):
+        for _ in range(steps // rollout_size):
+            for step in range(horizon):
                 observations[step] = next_observation
                 with torch.no_grad():
                     action, log_prob, _, value = model.action_and_value(next_observation)
                 actions[step], log_probs[step], values[step] = action, log_prob, value
                 obs, reward, terminated, truncated, info = envs.step(action.cpu().numpy())
+                model.num_timesteps += environments
                 indices = np.flatnonzero(truncated & ~terminated)
                 if len(indices):
                     terminal = np.stack([info["final_obs"][index] for index in indices])
                     with torch.no_grad():
-                        reward[indices] += 0.99 * model.value(torch.as_tensor(terminal, device=device)).cpu().numpy()
+                        reward[indices] += gamma * model.value(torch.as_tensor(terminal, device=device)).cpu().numpy()
                 rewards[step] = torch.as_tensor(reward, dtype=torch.float32, device=device)
                 episode_ends[step] = torch.as_tensor(terminated | truncated, device=device)
                 next_observation = torch.as_tensor(obs, device=device)
             with torch.no_grad():
                 next_value = model.value(next_observation)
                 advantages = torch.zeros_like(rewards)
-                gae = torch.zeros(32, device=device)
-                for step in reversed(range(128)):
+                gae = torch.zeros(environments, device=device)
+                for step in reversed(range(horizon)):
                     mask = (~episode_ends[step]).float()
-                    delta = rewards[step] + 0.99 * next_value * mask - values[step]
-                    gae = delta + 0.99 * 0.95 * mask * gae
+                    delta = rewards[step] + gamma * next_value * mask - values[step]
+                    gae = delta + gamma * gae_lambda * mask * gae
                     advantages[step] = gae
                     next_value = values[step]
                 returns = advantages + values
-            flat_obs = observations.reshape(-1, 4, 84, 84)
+            flat_obs = observations.flatten(0, 1)
             flat_actions, flat_log_probs = actions.flatten(), log_probs.flatten()
             flat_advantages, flat_returns, flat_values = advantages.flatten(), returns.flatten(), values.flatten()
-            indices = np.arange(4096)
-            for _ in range(4):
+            indices = np.arange(rollout_size)
+            for _ in range(config["ppo_epochs"]):
                 np.random.shuffle(indices)
-                for start in range(0, 4096, 1024):
-                    batch = indices[start:start + 1024]
+                for start in range(0, rollout_size, batch_size):
+                    batch = indices[start:start + batch_size]
                     _, log_prob, entropy, value = model.action_and_value(flat_obs[batch], flat_actions[batch])
                     ratio = (log_prob - flat_log_probs[batch]).exp()
                     advantage = flat_advantages[batch]
                     advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-                    policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(0.9, 1.1)).mean()
-                    clipped = flat_values[batch] + (value - flat_values[batch]).clamp(-0.1, 0.1)
+                    policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - clip, 1 + clip)).mean()
+                    clipped = flat_values[batch] + (value - flat_values[batch]).clamp(-clip, clip)
                     value_loss = torch.maximum((value - flat_returns[batch]).square(), (clipped - flat_returns[batch]).square()).mean()
-                    loss = policy_loss + 0.25 * value_loss - 0.01 * entropy.mean()
+                    loss = policy_loss + config["value_coefficient"] * value_loss - config["entropy_coefficient"] * entropy.mean()
                     optimizer.zero_grad()
                     loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                    nn.utils.clip_grad_norm_(model.parameters(), config["max_gradient_norm"])
                     optimizer.step()
                     model.benchmark_updates += 1
 
-    return run, envs.close, "cleanrl/ppo_atari.py@e421c2e5 (adapted)", model
+    return run, envs.close, f"cleanrl/{source}@e421c2e5 (adapted)", model
 
 
 def make_cleanrl_dqn_runner(args, device):
@@ -466,7 +540,9 @@ def main() -> None:
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    if args.framework == "sb3":
+    if args.algorithm == "td3":
+        run, close, version, model = make_td3_runner(args, device)
+    elif args.framework == "sb3":
         run, close, version, model = make_sb3_runner(args, device)
     elif args.algorithm == "ppo":
         run, close, version, model = make_cleanrl_ppo_runner(args, device)
@@ -475,25 +551,39 @@ def main() -> None:
     try:
         run(args.warmup_steps)
         warmup_updates = model.benchmark_updates
+        warmup_actor_updates = getattr(model, "benchmark_actor_updates", 0)
+        if args.run and model.num_timesteps != args.warmup_steps:
+            raise ValueError("runner collected a different number of warmup transitions")
         synchronize(device)
         start = time.perf_counter()
         run(args.steps)
         synchronize(device)
         elapsed = time.perf_counter() - start
         optimizer_steps = model.benchmark_updates - warmup_updates
-        expected_updates = args.steps // 4096 * 16 if args.algorithm == "ppo" else args.steps // 4
+        actor_updates = getattr(model, "benchmark_actor_updates", 0) - warmup_actor_updates
+        if args.algorithm == "ppo":
+            expected_updates = args.steps // args.config["mini_batch_size"] * args.config["ppo_epochs"]
+        elif args.algorithm == "td3":
+            expected_updates = args.steps
+            if actor_updates != args.steps // args.config["policy_delay"]:
+                raise ValueError(f"unexpected actor update count: {actor_updates}")
+        else:
+            expected_updates = args.steps // args.config["update_frequency"]
+        if args.run and model.num_timesteps != args.warmup_steps + args.steps:
+            raise ValueError("runner collected a different number of measured transitions")
         if optimizer_steps != expected_updates:
             raise ValueError(f"runner performed {optimizer_steps} optimizer steps, expected {expected_updates}")
     finally:
         close()
-    result = dict(algorithm=args.algorithm, framework=args.framework, framework_version=version,
+    workers = 32 if args.algorithm == "ppo" and not args.run else 0
+    result = dict(run=args.run, algorithm=args.algorithm, framework=args.framework, framework_version=version,
                   fusion=model.benchmark_fusion,
                   backend=f"torch {torch.__version__}", ale_version=ale_py.__version__, device=args.device,
-                  threads=args.threads, environment_workers=32 if args.algorithm == "ppo" else 0,
-                  worker_kind="processes" if args.algorithm == "ppo" else "none",
+                  threads=args.threads, environment_workers=workers,
+                  worker_kind="processes" if workers else "none",
                   measured_steps=args.steps, warmup_steps=args.warmup_steps,
-                  optimizer_steps=optimizer_steps,
-                  elapsed_seconds=elapsed, steps_per_second=args.steps / elapsed, config=WORKLOADS[args.algorithm])
+                  optimizer_steps=optimizer_steps, actor_updates=actor_updates if args.algorithm == "td3" else None,
+                  elapsed_seconds=elapsed, steps_per_second=args.steps / elapsed, config=args.config)
     print(f"BENCH_RESULT={json.dumps(result, sort_keys=True)}")
 
 

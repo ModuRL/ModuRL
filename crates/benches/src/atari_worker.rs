@@ -336,6 +336,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
     };
     let output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
         "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
+        "ale_version": "0.6 (bundled)",
         "autotuning": if args.device == "cpu" { "not applicable" } else if args.device == "cuda" { "enabled" } else { "disabled" },
         "trace": args.trace,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },

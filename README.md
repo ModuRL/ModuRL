@@ -45,9 +45,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The example uses the CPU by default. [Additional examples](crates/examples/examples) cover other algorithms and environments.
 
-## Atari training benchmarks
+## Training benchmarks
 
-The current benchmark suite measures end-to-end Breakout PPO and DQN throughput in ModuRL, Stable-Baselines3, and adapted CleanRL runners. It uses matched Atari preprocessing and training workloads with U8 observations.
+The [Rust benchmark suite](crates/benches/README.md) compares end-to-end training throughput in ModuRL, Stable-Baselines3, and adapted CleanRL runners. Select a backend and workload: PPO on CartPole, TD3 on Pendulum, or PPO/DQN on Breakout using matched Atari preprocessing and U8 observations.
 
 The latest PPO comparison processed 40,960 Breakout transitions:
 
@@ -121,7 +121,7 @@ Agents train against these contracts instead of concrete environment, network, o
 | [`modurl_ale`](crates/modurl_ale) | Arcade Learning Environment integration and Atari wrappers | No; builds bundled C++ | [GPL-2.0-only](crates/modurl_ale/LICENSE); [third-party notices](crates/modurl_ale/THIRD_PARTY_LICENSES.md) |
 | [`modurl_logger`](crates/modurl_logger) | Terminal graphs and TensorBoard event logging | Yes | MIT |
 | [`examples`](crates/examples/Cargo.toml) | Runnable training programs; not published as a crate | Mixed; depends on the example | MIT |
-| [`modurl-benches`](crates/benches/Cargo.toml) | Atari PPO and DQN cross-framework throughput benchmarks; not published as a crate | Mixed; includes Python runners | MIT |
+| [`modurl-benches`](crates/benches/Cargo.toml) | End-to-end cross-framework training benchmarks; not published as a crate | Rust manager and ModuRL workloads; Python for SB3 and CleanRL | MIT |
 
 The core `modurl` crate has no default Cargo features. Enable its
 `multithreading` feature for multithreaded vectorized and stacked environments.

@@ -4439,6 +4439,7 @@ dependencies = [
  "chrono",
  "modurl",
  "modurl_ale",
+ "modurl_gym",
  "rayon",
  "serde",
  "serde_json",

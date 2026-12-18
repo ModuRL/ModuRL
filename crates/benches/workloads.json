@@ -12,6 +12,27 @@
     "entropy_coefficient": 0.01, "value_coefficient": 0.25, "max_gradient_norm": 0.5,
     "seed": 42
   },
+  "ppo-cartpole": {
+    "environment": "CartPole-v1", "environments": 4, "vectorization": "synchronous",
+    "observation_shape": [4], "observation_dtype": "float32", "actions": 2, "max_episode_steps": 500,
+    "architecture": "separate-mlp", "hidden_width": 64, "trainable_parameters": 9155,
+    "steps_per_environment": 128, "rollout_size": 512, "mini_batch_size": 128, "ppo_epochs": 4,
+    "warmup_steps": 512, "default_steps": 2048,
+    "learning_rate": 0.00025, "adam_epsilon": 0.00001, "gamma": 0.99, "gae_lambda": 0.95,
+    "clip_range": 0.2, "value_loss_clipping": "maximum-of-clipped-and-unclipped-mse",
+    "advantage_normalization": "per-mini-batch-sample-standard-deviation",
+    "entropy_coefficient": 0.01, "value_coefficient": 0.5, "max_gradient_norm": 0.5, "seed": 42
+  },
+  "td3-pendulum": {
+    "environment": "Pendulum-v1", "environments": 1, "vectorization": "synchronous",
+    "observation_shape": [3], "observation_dtype": "float32", "actions": 1, "max_episode_steps": 200,
+    "architecture": "tanh-actor-and-twin-critics", "hidden_width": 256, "trainable_parameters": 201731,
+    "replay_capacity": 4096, "replay_sampling": "without-replacement", "replay_storage": "cpu",
+    "batch_size": 256, "random_steps": 513, "policy_delay": 2, "warmup_steps": 544, "default_steps": 128,
+    "learning_rate": 0.0003, "adam_epsilon": 0.00000001, "gamma": 0.99, "tau": 0.005,
+    "normalized_action_limit": 1.0, "torque_scale": 2.0,
+    "exploration_noise": 0.1, "target_policy_noise": 0.2, "target_noise_clip": 0.5, "seed": 42
+  },
   "dqn": {
     "environment": "Breakout", "environments": 1, "vectorization": "synchronous",
     "observation_shape": [4, 84, 84], "observation_dtype": "uint8", "compute_dtype": "float32",

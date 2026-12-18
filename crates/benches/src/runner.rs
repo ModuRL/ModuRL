@@ -18,6 +18,7 @@ const BENCH_DIR: &str = env!("CARGO_MANIFEST_DIR");
 pub(crate) struct Workload {
     pub(crate) name: &'static str,
     pub(crate) algorithm: &'static str,
+    pub(crate) atari: bool,
     description: &'static str,
     pub(crate) warmup_steps: usize,
     default_steps: usize,
@@ -29,6 +30,7 @@ pub(crate) const WORKLOADS: &[Workload] = &[
     Workload {
         name: "ppo-breakout",
         algorithm: "ppo",
+        atari: true,
         description: "Breakout: threaded environments, U8 frame stacks and a shared Nature CNN",
         warmup_steps: 40_960,
         default_steps: 40_960,
@@ -38,11 +40,32 @@ pub(crate) const WORKLOADS: &[Workload] = &[
     Workload {
         name: "dqn-breakout",
         algorithm: "dqn",
+        atari: true,
         description: "Breakout: byte replay on CPU, Nature CNN and hard target updates",
         warmup_steps: 80_004,
         default_steps: 4_096,
         step_multiple: 4,
         updates_per_multiple: 1,
+    },
+    Workload {
+        name: "ppo-cartpole",
+        algorithm: "ppo",
+        atari: false,
+        description: "CartPole-v1: synchronous vector rollouts, GAE and separate actor/value MLPs",
+        warmup_steps: 512,
+        default_steps: 2_048,
+        step_multiple: 512,
+        updates_per_multiple: 16,
+    },
+    Workload {
+        name: "td3-pendulum",
+        algorithm: "td3",
+        atari: false,
+        description: "Pendulum-v1: continuous actions, replay, twin critics and delayed target updates",
+        warmup_steps: 544,
+        default_steps: 128,
+        step_multiple: 2,
+        updates_per_multiple: 2,
     },
 ];
 
@@ -66,9 +89,18 @@ impl Workload {
         Ok(steps)
     }
 
-    fn config(&self) -> Result<Value> {
+    pub(crate) fn config(&self) -> Result<Value> {
         let specs: Value = serde_json::from_str(include_str!("../workloads.json"))?;
-        Ok(specs[self.algorithm].clone())
+        Ok(specs[if self.atari {
+            self.algorithm
+        } else {
+            self.name
+        }]
+        .clone())
+    }
+
+    pub(crate) fn expected_updates(&self, steps: usize) -> usize {
+        steps / self.step_multiple * self.updates_per_multiple
     }
 }
 
@@ -77,6 +109,8 @@ pub(crate) struct Capabilities {
     devices: Vec<String>,
     atari: bool,
     tracing: bool,
+    #[serde(default)]
+    classic: bool,
 }
 
 impl Capabilities {
@@ -92,14 +126,48 @@ impl Capabilities {
             devices,
             atari: cfg!(feature = "atari"),
             tracing: cfg!(feature = "tracing"),
+            classic: true,
         }
+    }
+
+    fn skip_reason(
+        &self,
+        workload: &Workload,
+        target: Target,
+        options: &Options,
+    ) -> Option<String> {
+        if workload.atari && !self.atari {
+            return Some("Atari requires a build with --features atari".into());
+        }
+        if !workload.atari && !self.classic {
+            return Some("build does not support classic-control runs".into());
+        }
+        let device = target.device();
+        if !self.devices.iter().any(|value| value == device) {
+            return Some(format!(
+                "{device} requires a build with --features {device}"
+            ));
+        }
+        if options.trace_dir.is_some() && !self.tracing {
+            return Some("tracing requires a build with --features tracing".into());
+        }
+        None
     }
 }
 
 pub(crate) fn list() {
     println!("Run             Workload");
     for workload in WORKLOADS {
-        println!("{:<15} {}", workload.name, workload.description);
+        println!(
+            "{:<15} {}{}",
+            workload.name,
+            workload.description,
+            if workload.atari {
+                " (requires --rom)"
+            } else {
+                ""
+            }
+        );
     }
     println!(
         "Compiled devices: {}",
@@ -154,31 +222,25 @@ impl Worker<'_> {
     }
 
     fn skip_reason(&self, case: &Case<'_>, options: &Options) -> Option<String> {
+        if case.workload.atari && options.rom.is_none() {
+            return Some("supply --rom with a local Breakout ROM".into());
+        }
         if let Self::Rust(build) = self {
-            if !build.capabilities.atari {
-                return Some("Atari requires a build with --features atari".into());
-            }
-            let device = case.target.device();
-            if !build
+            return build
                 .capabilities
-                .devices
-                .iter()
-                .any(|value| value == device)
-            {
-                return Some(format!(
-                    "{device} requires a build with --features {device}"
-                ));
-            }
-            if options.trace_dir.is_some() && !build.capabilities.tracing {
-                return Some("tracing requires a build with --features tracing".into());
-            }
+                .skip_reason(case.workload, case.target, options);
+        }
+        if options.frameworks.contains(&Framework::Modurl) {
+            return Capabilities::local()
+                .skip_reason(case.workload, case.target, options)
+                .map(|reason| format!("ModuRL comparison unavailable: {reason}"));
         }
         None
     }
 
     fn command(&self, case: &Case<'_>, options: &Options, trace: Option<&Path>) -> Command {
         let mut command = match self {
-            Self::Rust(build) => {
+            Self::Rust(build) if case.workload.atari => {
                 let mut command = Command::new(&build.path);
                 command.args(["__worker-atari", "--backend", "native"]);
                 if let Some(trace) = trace {
@@ -190,26 +252,33 @@ impl Worker<'_> {
                 }
                 command
             }
+            Self::Rust(build) => {
+                let mut command = Command::new(&build.path);
+                command.args(["__worker-classic", "--run", case.workload.name]);
+                command
+            }
             Self::Python(framework) => {
                 let mut command = Command::new(&options.python);
                 command.arg(Path::new(BENCH_DIR).join("python/benchmark.py"));
                 command.args(["--framework", framework.name()]);
+                if !case.workload.atari {
+                    command.args(["--run", case.workload.name]);
+                }
                 command
             }
         };
+        if case.workload.atari {
+            command
+                .args(["--algorithm", case.workload.algorithm])
+                .arg("--rom")
+                .arg(options.rom.as_ref().expect("validated ROM path"));
+        }
         command
-            .args([
-                "--algorithm",
-                case.workload.algorithm,
-                "--device",
-                case.target.device(),
-            ])
+            .args(["--device", case.target.device()])
             .arg("--steps")
             .arg(case.steps.to_string())
             .arg("--threads")
             .arg(options.threads.to_string())
-            .arg("--rom")
-            .arg(options.rom.as_ref().expect("validated ROM path"))
             .env("PYTHONHASHSEED", "42")
             .env("RAYON_NUM_THREADS", options.threads.to_string());
         command
@@ -296,7 +365,7 @@ fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Valu
         ("warmup_steps", json!(case.workload.warmup_steps)),
         (
             "optimizer_steps",
-            json!(case.steps / case.workload.step_multiple * case.workload.updates_per_multiple),
+            json!(case.workload.expected_updates(case.steps)),
         ),
     ] {
         if result[key] != expected {
@@ -307,6 +376,12 @@ fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Valu
     }
     if result["config"] != case.config {
         return Err("worker reported a different workload configuration".into());
+    }
+    if !case.workload.atari && result["run"] != case.workload.name {
+        return Err("worker reported a different run name".into());
+    }
+    if case.workload.algorithm == "td3" && result["actor_updates"] != json!(case.steps / 2) {
+        return Err("worker reported a different number of delayed actor updates".into());
     }
     let elapsed = result["elapsed_seconds"]
         .as_f64()
@@ -508,12 +583,12 @@ pub(crate) fn run(options: Options) -> Result<()> {
             builds.push(Build::compare(label.clone(), path)?);
         }
     }
-    let mut cases = Vec::new();
-    for &index in &options.workload_indexes {
-        let workload = &WORKLOADS[index];
+    let mut groups = Vec::new();
+    for &workload in &options.workloads {
         let steps = workload.measured_steps(options.steps)?;
         let config = workload.config()?;
         for &target in &options.targets {
+            let mut group = Vec::new();
             let workers = builds.iter().map(Worker::Rust).chain(
                 options
                     .frameworks
@@ -533,8 +608,9 @@ pub(crate) fn run(options: Options) -> Result<()> {
                     skip_reason: None,
                 };
                 case.skip_reason = case.worker.skip_reason(&case, &options);
-                cases.push(case);
+                group.push(case);
             }
+            groups.push(group);
         }
     }
     let now = Utc::now();
@@ -544,17 +620,25 @@ pub(crate) fn run(options: Options) -> Result<()> {
         std::process::id()
     );
     let directory = Path::new("target/benchmark-logs").join(&batch);
-    if cases.iter().any(|case| case.skip_reason.is_none()) {
+    if groups
+        .iter()
+        .flatten()
+        .any(|case| case.skip_reason.is_none())
+    {
         fs::create_dir_all(&directory)?;
     }
     for repeat in 1..=options.repeats {
-        for index in repeat_order(cases.len(), repeat) {
-            let case = &mut cases[index];
-            if case.skip_reason.is_none() {
-                case.sample(&options, repeat, options.repeats, &directory, &batch)?;
+        for index in repeat_order(groups.len(), repeat) {
+            let group = &mut groups[index];
+            for index in repeat_order(group.len(), repeat) {
+                let case = &mut group[index];
+                if case.skip_reason.is_none() {
+                    case.sample(&options, repeat, options.repeats, &directory, &batch)?;
+                }
             }
         }
     }
+    let cases: Vec<_> = groups.into_iter().flatten().collect();
     write_report(&cases, &options, &builds, now, &batch)
 }
 

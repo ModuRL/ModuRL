@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 import numpy as np
 import torch
 import gymnasium as gym
@@ -106,6 +107,35 @@ class BenchmarkTests(unittest.TestCase):
                                 if not name.startswith("actor")))
             with self.assertRaises(ValueError):
                 model.encoder(observation.float())
+
+    def test_classic_rollouts_and_replay_resume_after_warmup(self):
+        device = torch.device("cpu")
+        for name in ("ppo-cartpole", "td3-pendulum"):
+            config = benchmark.WORKLOADS[name]
+            algorithm = name.split("-", 1)[0]
+            for framework in ("sb3", "cleanrl"):
+                with self.subTest(run=name, framework=framework):
+                    args = SimpleNamespace(config=config, run=name, algorithm=algorithm, framework=framework)
+                    if algorithm == "td3":
+                        factory = benchmark.make_td3_runner
+                        measured_steps, updates = 2, 2
+                    else:
+                        factory = (benchmark.make_sb3_runner if framework == "sb3" else
+                                   benchmark.make_cleanrl_ppo_runner)
+                        measured_steps, updates = config["rollout_size"], 16
+                    run, close, _, model = factory(args, device)
+                    try:
+                        run(config["warmup_steps"])
+                        self.assertEqual(model.num_timesteps, config["warmup_steps"])
+                        before = model.benchmark_updates
+                        self.assertGreater(before, 0)
+                        run(measured_steps)
+                        self.assertEqual(model.num_timesteps, config["warmup_steps"] + measured_steps)
+                        self.assertEqual(model.benchmark_updates - before, updates)
+                        if algorithm == "td3":
+                            self.assertEqual(model.benchmark_actor_updates, model.benchmark_updates // 2)
+                    finally:
+                        close()
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_cpu_replay_transfers_bytes_to_cuda_models(self):

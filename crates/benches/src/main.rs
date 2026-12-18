@@ -1,9 +1,9 @@
-#[cfg(feature = "atari")]
 use burn::tensor::Device;
 use std::{env, error::Error, process::ExitCode};
 
 #[cfg(feature = "atari")]
 mod atari_worker;
+mod classic_worker;
 mod cli;
 #[cfg(all(feature = "atari", feature = "tracing"))]
 mod profile;
@@ -39,11 +39,11 @@ fn entry() -> Result<()> {
             let result = Err("Atari requires --features atari".into());
             result
         }
+        Some("__worker-classic") => classic_worker::run(arguments.skip(1)),
         _ => cli::run(arguments),
     }
 }
 
-#[cfg(feature = "atari")]
 fn select_device(name: &str, backend: &str) -> std::result::Result<Device, String> {
     if backend == "libtorch" {
         return Err("Burn 0.23 removed the LibTorch backend; use --backend native".to_owned());
