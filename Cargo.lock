@@ -4436,10 +4436,13 @@ version = "0.0.0"
 dependencies = [
  "burn",
  "burn-cubecl",
+ "chrono",
  "modurl",
  "modurl_ale",
  "rayon",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tracing",
  "tracing-subscriber",
 ]

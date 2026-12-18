@@ -1,0 +1,270 @@
+use std::path::PathBuf;
+
+use crate::{Result, runner};
+
+const HELP: &str = "\
+End-to-end ModuRL training throughput
+
+Usage: modurl-benches [OPTIONS]
+
+  --list                       List workloads and compiled backends
+  --algorithm ppo|dqn|all      Matched Breakout runs [default: ppo]
+  --device cpu|cuda|metal      Target device; repeat to compare [default: cuda]
+  --backend native|flex|cuda|metal
+                               Select a Burn backend (native leaves --device unchanged)
+  --framework modurl|sb3|cleanrl
+                               Repeat to select frameworks [default: all three]
+  --rom PATH                   Local Breakout ROM
+  --repeats N                  Fresh process samples per case [default: 5]
+  --steps N                    Override measured transitions, not warmup
+  --threads N                  Tensor compute threads [default: 1]
+  --python PATH                Python executable for SB3 and CleanRL [default: python]
+  --compare LABEL=PATH         Compare with a prebuilt ModuRL benchmark binary; repeatable
+  --trace-dir PATH             Capture a separate ModuRL PPO Atari trace per sample
+  --trace-sync                 Synchronize traced spans (diagnostic, changes timing)
+  --output PATH                Write the JSON report here
+  -h, --help                   Show this help
+";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Target {
+    Cpu,
+    Cuda,
+    Metal,
+}
+
+impl Target {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "cpu" | "flex" => Ok(Self::Cpu),
+            "cuda" => Ok(Self::Cuda),
+            "metal" => Ok(Self::Metal),
+            _ => Err(format!("unknown device/backend: {value}").into()),
+        }
+    }
+
+    pub(crate) fn device(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+        }
+    }
+
+    pub(crate) fn backend(self) -> &'static str {
+        match self {
+            Self::Cpu => "flex",
+            Self::Cuda => "cuda",
+            Self::Metal => "wgpu-msl",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Framework {
+    Modurl,
+    Sb3,
+    Cleanrl,
+}
+
+impl Framework {
+    const ALL: [Self; 3] = [Self::Modurl, Self::Sb3, Self::Cleanrl];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Modurl => "modurl",
+            Self::Sb3 => "sb3",
+            Self::Cleanrl => "cleanrl",
+        }
+    }
+}
+
+pub(crate) struct Options {
+    pub(crate) workload_indexes: Vec<usize>,
+    pub(crate) targets: Vec<Target>,
+    pub(crate) frameworks: Vec<Framework>,
+    pub(crate) rom: Option<PathBuf>,
+    pub(crate) repeats: usize,
+    pub(crate) steps: Option<usize>,
+    pub(crate) threads: usize,
+    pub(crate) python: PathBuf,
+    pub(crate) compare: Vec<(String, PathBuf)>,
+    pub(crate) trace_dir: Option<PathBuf>,
+    pub(crate) trace_sync: bool,
+    pub(crate) output: Option<PathBuf>,
+}
+
+impl Options {
+    fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut options = Self {
+            workload_indexes: Vec::new(),
+            targets: Vec::new(),
+            frameworks: Vec::new(),
+            rom: None,
+            repeats: 5,
+            steps: None,
+            threads: 1,
+            python: "python".into(),
+            compare: Vec::new(),
+            trace_dir: None,
+            trace_sync: false,
+            output: None,
+        };
+        let mut arguments = arguments.into_iter();
+        let mut algorithm = None;
+        while let Some(flag) = arguments.next() {
+            if flag == "--trace-sync" {
+                options.trace_sync = true;
+                continue;
+            }
+            let value = arguments
+                .next()
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            match flag.as_str() {
+                "--algorithm" if algorithm.is_none() => algorithm = Some(value),
+                "--algorithm" => return Err("--algorithm may only be specified once".into()),
+                "--device" => push_unique(&mut options.targets, Target::parse(&value)?),
+                "--backend" if value == "native" => {}
+                "--backend" if value == "libtorch" => {
+                    return Err(
+                        "Burn 0.23 removed the LibTorch backend; use --backend native".into(),
+                    );
+                }
+                "--backend" => push_unique(&mut options.targets, Target::parse(&value)?),
+                "--framework" => {
+                    let framework = Framework::ALL
+                        .into_iter()
+                        .find(|framework| framework.name() == value)
+                        .ok_or_else(|| format!("unknown framework: {value}"))?;
+                    push_unique(&mut options.frameworks, framework);
+                }
+                "--rom" => options.rom = Some(value.into()),
+                "--repeats" => options.repeats = positive(&flag, &value)?,
+                "--steps" => options.steps = Some(positive(&flag, &value)?),
+                "--threads" => options.threads = positive(&flag, &value)?,
+                "--python" => options.python = value.into(),
+                "--trace-dir" => options.trace_dir = Some(value.into()),
+                "--output" => options.output = Some(value.into()),
+                "--compare" => {
+                    let (label, path) = value
+                        .split_once('=')
+                        .ok_or("--compare requires LABEL=PATH")?;
+                    if label.is_empty()
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                        || Framework::ALL
+                            .iter()
+                            .any(|framework| framework.name() == label)
+                        || options.compare.iter().any(|(name, _)| name == label)
+                        || path.is_empty()
+                    {
+                        return Err(
+                            format!("invalid or duplicate comparison label/path: {value}").into(),
+                        );
+                    }
+                    options.compare.push((label.to_owned(), path.into()));
+                }
+                _ => return Err(format!("unknown argument: {flag} (see --help)").into()),
+            }
+        }
+        options.workload_indexes = match algorithm.as_deref().unwrap_or("ppo") {
+            "ppo" => vec![0],
+            "dqn" => vec![1],
+            "all" => vec![0, 1],
+            other => return Err(format!("unknown Atari algorithm: {other}").into()),
+        };
+        if options.rom.is_none() {
+            return Err("--algorithm requires --rom with a local Breakout ROM".into());
+        }
+        if let Some(path) = &options.rom {
+            if !path.is_file() {
+                return Err(format!("ROM file does not exist: {}", path.display()).into());
+            }
+        }
+        if options.targets.is_empty() {
+            options.targets.push(Target::Cuda);
+        }
+        if options.frameworks.is_empty() {
+            options.frameworks = Framework::ALL.to_vec();
+        }
+        if !options.compare.is_empty() && !options.frameworks.contains(&Framework::Modurl) {
+            return Err("--compare requires the ModuRL framework".into());
+        }
+        if options.trace_dir.is_some() && options.workload_indexes != [0] {
+            return Err("--trace-dir requires --algorithm ppo".into());
+        }
+        if options.trace_dir.is_some() && !options.frameworks.contains(&Framework::Modurl) {
+            return Err("--trace-dir requires the ModuRL framework".into());
+        }
+        if options.trace_sync && options.trace_dir.is_none() {
+            return Err("--trace-sync requires --trace-dir".into());
+        }
+        for &index in &options.workload_indexes {
+            runner::WORKLOADS[index].measured_steps(options.steps)?;
+        }
+        Ok(options)
+    }
+}
+
+fn positive(flag: &str, value: &str) -> Result<usize> {
+    match value.parse() {
+        Ok(value) if value > 0 => Ok(value),
+        _ => Err(format!("{flag} must be at least 1").into()),
+    }
+}
+
+fn push_unique<T: Eq>(values: &mut Vec<T>, value: T) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
+}
+
+pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
+    let arguments: Vec<_> = arguments.into_iter().collect();
+    match arguments.as_slice() {
+        [flag] if flag == "--help" || flag == "-h" => print!("{HELP}"),
+        [flag] if flag == "--list" => runner::list(),
+        _ => return runner::run(Options::parse(arguments)?),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse<const N: usize>(arguments: [&str; N]) -> Result<Options> {
+        Options::parse(arguments.into_iter().map(str::to_owned))
+    }
+
+    const ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    #[test]
+    fn legacy_all_uses_each_algorithms_fixed_steps_and_warmup() {
+        let options = parse(["--algorithm", "all", "--rom", ROM]).unwrap();
+        let workloads: Vec<_> = options
+            .workload_indexes
+            .iter()
+            .map(|&index| {
+                let run = &runner::WORKLOADS[index];
+                (
+                    run.algorithm,
+                    run.measured_steps(options.steps).unwrap(),
+                    run.warmup_steps,
+                )
+            })
+            .collect();
+        assert_eq!(workloads, [("ppo", 40_960, 40_960), ("dqn", 4_096, 80_004)]);
+        assert!(parse(["--rom", ROM, "--warmup-steps", "16384"]).is_err());
+    }
+
+    #[test]
+    fn validates_selected_steps_and_removed_backend() {
+        for steps in ["0", "-1", "4097"] {
+            assert!(parse(["--rom", ROM, "--steps", steps]).is_err());
+        }
+        assert!(parse(["--rom", ROM, "--backend", "libtorch"]).is_err());
+    }
+}

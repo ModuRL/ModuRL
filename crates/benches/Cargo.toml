@@ -13,14 +13,18 @@ path = "src/main.rs"
 burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
 burn-cubecl = { version = "=0.23.0-pre.3", default-features = false, optional = true }
 modurl = { path = "../..", features = ["multithreading"] }
-modurl_ale = { path = "../modurl_ale" }
+modurl_ale = { path = "../modurl_ale", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rayon = "1.12.0"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tracing = { version = "0.1.37", optional = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "std"], optional = true }
 
 [features]
-default = []
+default = ["atari"]
+atari = ["dep:modurl_ale"]
 cuda = ["burn/cuda", "burn/fusion", "dep:burn-cubecl", "burn-cubecl/autotune"]
 metal = ["burn/wgpu-msl", "burn/fusion", "dep:burn-cubecl"]
 rendering = ["modurl_ale/rendering"]

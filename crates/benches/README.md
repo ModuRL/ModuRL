@@ -8,9 +8,9 @@ Each runner uses the settings in [workloads.json](workloads.json). The orchestra
 Supply a local Breakout ROM. The runners load that same file without copying or installing it.
 
 ```console
-python crates/benches/run.py --algorithm ppo --device cuda --rom roms/breakout.bin
-python crates/benches/run.py --algorithm dqn --device cuda --rom roms/breakout.bin
-python crates/benches/run.py --algorithm all --device cuda --rom roms/breakout.bin
+cargo run --release -p modurl-benches --features cuda -- --algorithm ppo --device cuda --rom roms/breakout.bin
+cargo run --release -p modurl-benches --features cuda -- --algorithm dqn --device cuda --rom roms/breakout.bin
+cargo run --release -p modurl-benches --features cuda -- --algorithm all --device cuda --rom roms/breakout.bin
 ```
 
 Install Python dependencies in a virtual environment:
@@ -22,12 +22,12 @@ crates/benches/.venv/Scripts/python -m pip install -r crates/benches/requirement
 ```
 
 On Linux or macOS, use `crates/benches/.venv/bin/python`.
-Use `--python <path>` to select another Python environment.
+Activate the environment or pass its executable with `--python <path>`. Only the SB3 and CleanRL workers need Python.
 Native compilation requires CMake and a C/C++ toolchain.
 
 Use `--framework modurl`, `--framework sb3`, or `--framework cleanrl` to select runners. Repeat the flag to select several.
-The default runs all three frameworks, with five fresh-process samples each and shuffled framework order.
-`--algorithm all` runs PPO, then DQN, sequentially and writes a separate report for each.
+The default runs all three frameworks, with five fresh-process samples each and a rotating order between repeats.
+`--algorithm all` runs both workloads sequentially and includes both in the report.
 DQN's 1,000,000-transition replay keeps U8 `[4, 84, 84]` frame stacks in CPU memory, about 26 GiB per runner process before other overhead. Make sure that much RAM is free before running `--algorithm dqn` or `--algorithm all`.
 `--steps` sets measured transitions, `--repeats` sets samples, and `--threads` sets tensor compute threads.
 PPO still uses 32 environment workers when `--threads 1` is selected.
@@ -39,7 +39,7 @@ Use `--steps 4096` to measure one rollout after warmup.
 CUDA requires an NVIDIA driver and a CUDA-enabled PyTorch installation.
 CUDA is the default benchmark target for all three frameworks.
 Metal requires macOS and PyTorch MPS support.
-The orchestrator enables the matching Cargo feature. Missing accelerators produce errors rather than a CPU fallback.
+Enable the matching Cargo feature (`cuda` or `metal`). The manager reports a skip for a backend that was not compiled in. Runtime accelerator errors fail the worker rather than falling back to CPU.
 Accelerator features enable model operation fusion in ModuRL.
 The CUDA feature also enables kernel autotuning. CubeCL uses balanced tuning effort by default.
 Python runners compile their CNN encoders with PyTorch Inductor when a CUDA-compatible Triton installation is available.
@@ -56,10 +56,10 @@ older LibTorch comparisons. SB3 and CleanRL still use their installed PyTorch ve
 Use `--trace-dir` to record ModuRL's measured PPO interval after warmup:
 
 ```console
-python crates/benches/run.py --algorithm ppo --device cuda --framework modurl --rom roms/breakout.bin --repeats 1 --trace-dir target/ppo-traces --output target/ppo-traced.json
+cargo run --release -p modurl-benches --features cuda,tracing -- --algorithm ppo --device cuda --framework modurl --rom roms/breakout.bin --repeats 1 --trace-dir target/ppo-traces --output target/ppo-traced.json
 ```
 
-The orchestrator enables the `tracing` Cargo feature and creates a separate trace file for each sample.
+The `tracing` Cargo feature enables profiling. The manager creates a separate trace file per sample.
 Open the JSON trace in Perfetto to inspect nested spans. Each file also contains a `summary` array.
 `inclusive_seconds` includes child spans. `self_seconds` excludes their durations. Do not sum nested inclusive times.
 The runner prints the largest self times in its captured log under `target/benchmark-logs`.
@@ -132,9 +132,9 @@ The suite measures throughput, not final reward or sample efficiency.
 
 ## Results and checks
 
-The orchestrator writes every timing sample, versions, worker details, configuration, ROM SHA-256, and system metadata to JSON.
-Complete runner output is saved under `target/benchmark-logs`; failed runs also print their output in the terminal.
-Default filenames include `breakout`, algorithm, device, platform, and date, keeping historical reports separate.
+The Rust manager writes every timing sample, versions, worker details, configuration, ROM SHA-256, and system metadata to JSON.
+Complete runner output is saved under `target/benchmark-logs`; failed runs point to the affected log.
+Timestamped filenames under `target/benchmark-results` keep reports separate.
 Use `--output <path>` to select a report path.
 
 ```console

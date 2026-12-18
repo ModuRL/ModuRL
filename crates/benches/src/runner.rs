@@ -1,0 +1,581 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::{
+    RESULT_PREFIX, Result,
+    cli::{Framework, Options, Target},
+};
+
+const BENCH_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+pub(crate) struct Workload {
+    pub(crate) name: &'static str,
+    pub(crate) algorithm: &'static str,
+    description: &'static str,
+    pub(crate) warmup_steps: usize,
+    default_steps: usize,
+    step_multiple: usize,
+    updates_per_multiple: usize,
+}
+
+pub(crate) const WORKLOADS: &[Workload] = &[
+    Workload {
+        name: "ppo-breakout",
+        algorithm: "ppo",
+        description: "Breakout: threaded environments, U8 frame stacks and a shared Nature CNN",
+        warmup_steps: 40_960,
+        default_steps: 40_960,
+        step_multiple: 4_096,
+        updates_per_multiple: 16,
+    },
+    Workload {
+        name: "dqn-breakout",
+        algorithm: "dqn",
+        description: "Breakout: byte replay on CPU, Nature CNN and hard target updates",
+        warmup_steps: 80_004,
+        default_steps: 4_096,
+        step_multiple: 4,
+        updates_per_multiple: 1,
+    },
+];
+
+impl Workload {
+    pub(crate) fn measured_steps(&self, steps: Option<usize>) -> Result<usize> {
+        let steps = steps.unwrap_or(self.default_steps);
+        if steps == 0 || !steps.is_multiple_of(self.step_multiple) {
+            return Err(format!(
+                "{}: --steps must be a positive multiple of {}",
+                self.name, self.step_multiple
+            )
+            .into());
+        }
+        if steps.checked_add(self.warmup_steps).is_none()
+            || (steps / self.step_multiple)
+                .checked_mul(self.updates_per_multiple)
+                .is_none()
+        {
+            return Err(format!("{}: --steps is too large", self.name).into());
+        }
+        Ok(steps)
+    }
+
+    fn config(&self) -> Result<Value> {
+        let specs: Value = serde_json::from_str(include_str!("../workloads.json"))?;
+        Ok(specs[self.algorithm].clone())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Capabilities {
+    devices: Vec<String>,
+    atari: bool,
+    tracing: bool,
+}
+
+impl Capabilities {
+    pub(crate) fn local() -> Self {
+        let mut devices = vec!["cpu".into()];
+        if cfg!(feature = "cuda") {
+            devices.push("cuda".into());
+        }
+        if cfg!(feature = "metal") {
+            devices.push("metal".into());
+        }
+        Self {
+            devices,
+            atari: cfg!(feature = "atari"),
+            tracing: cfg!(feature = "tracing"),
+        }
+    }
+}
+
+pub(crate) fn list() {
+    println!("Run             Workload");
+    for workload in WORKLOADS {
+        println!("{:<15} {}", workload.name, workload.description);
+    }
+    println!(
+        "Compiled devices: {}",
+        Capabilities::local().devices.join(", ")
+    );
+    if !cfg!(feature = "atari") {
+        println!("ModuRL Atari runs require --features atari.");
+    }
+}
+
+struct Build {
+    label: String,
+    path: PathBuf,
+    capabilities: Capabilities,
+}
+
+impl Build {
+    fn compare(label: String, path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("comparison binary {}: {error}", path.display()))?;
+        let result = Command::new(&path).arg("__worker-capabilities").output()?;
+        if !result.status.success() {
+            return Err(format!(
+                "comparison binary {} failed its capability probe: {}",
+                path.display(),
+                String::from_utf8_lossy(&result.stderr)
+            )
+            .into());
+        }
+        let capabilities = serde_json::from_slice(&result.stdout)
+            .map_err(|error| format!("invalid capabilities from {}: {error}", path.display()))?;
+        Ok(Self {
+            label,
+            path,
+            capabilities,
+        })
+    }
+}
+
+enum Worker<'a> {
+    Rust(&'a Build),
+    Python(Framework),
+}
+
+impl Worker<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Self::Rust(build) => &build.label,
+            Self::Python(framework) => framework.name(),
+        }
+    }
+
+    fn skip_reason(&self, case: &Case<'_>, options: &Options) -> Option<String> {
+        if let Self::Rust(build) = self {
+            if !build.capabilities.atari {
+                return Some("Atari requires a build with --features atari".into());
+            }
+            let device = case.target.device();
+            if !build
+                .capabilities
+                .devices
+                .iter()
+                .any(|value| value == device)
+            {
+                return Some(format!(
+                    "{device} requires a build with --features {device}"
+                ));
+            }
+            if options.trace_dir.is_some() && !build.capabilities.tracing {
+                return Some("tracing requires a build with --features tracing".into());
+            }
+        }
+        None
+    }
+
+    fn command(&self, case: &Case<'_>, options: &Options, trace: Option<&Path>) -> Command {
+        let mut command = match self {
+            Self::Rust(build) => {
+                let mut command = Command::new(&build.path);
+                command.args(["__worker-atari", "--backend", "native"]);
+                if let Some(trace) = trace {
+                    command.arg("--trace").arg(trace);
+                    command.args([
+                        "--trace-sync",
+                        if options.trace_sync { "true" } else { "false" },
+                    ]);
+                }
+                command
+            }
+            Self::Python(framework) => {
+                let mut command = Command::new(&options.python);
+                command.arg(Path::new(BENCH_DIR).join("python/benchmark.py"));
+                command.args(["--framework", framework.name()]);
+                command
+            }
+        };
+        command
+            .args([
+                "--algorithm",
+                case.workload.algorithm,
+                "--device",
+                case.target.device(),
+            ])
+            .arg("--steps")
+            .arg(case.steps.to_string())
+            .arg("--threads")
+            .arg(options.threads.to_string())
+            .arg("--rom")
+            .arg(options.rom.as_ref().expect("validated ROM path"))
+            .env("PYTHONHASHSEED", "42")
+            .env("RAYON_NUM_THREADS", options.threads.to_string());
+        command
+    }
+}
+
+struct Case<'a> {
+    workload: &'a Workload,
+    target: Target,
+    worker: Worker<'a>,
+    steps: usize,
+    config: Value,
+    samples: Vec<Value>,
+    skip_reason: Option<String>,
+}
+
+impl Case<'_> {
+    fn id(&self) -> String {
+        format!(
+            "{}-{}-{}",
+            self.workload.name,
+            self.target.device(),
+            self.worker.name()
+        )
+    }
+
+    fn sample(
+        &mut self,
+        options: &Options,
+        repeat: usize,
+        total: usize,
+        directory: &Path,
+        batch: &str,
+    ) -> Result<()> {
+        let id = self.id();
+        eprintln!("[{repeat}/{total}] {id}");
+        let log = directory.join(format!("{id}-{repeat}.log"));
+        let trace = match (&self.worker, &options.trace_dir) {
+            (Worker::Rust(_), Some(dir)) => {
+                Some(dir.join(batch).join(format!("{id}-{repeat}.json")))
+            }
+            _ => None,
+        };
+        let file = fs::File::create(&log)?;
+        let status = self
+            .worker
+            .command(self, options, trace.as_deref())
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .status()
+            .map_err(|error| format!("could not start {id}: {error}; log: {}", log.display()))?;
+        if !status.success() {
+            return Err(format!("{id} failed ({status}); see {}", log.display()).into());
+        }
+        let output = fs::read_to_string(&log)?;
+        let mut result = validate_sample(&output, self, options.threads)
+            .map_err(|error| format!("{id}: {error}; see {}", log.display()))?;
+        result["repeat"] = json!(repeat);
+        result["log"] = json!(log);
+        self.samples.push(result);
+        Ok(())
+    }
+}
+
+fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Value> {
+    let mut lines = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(RESULT_PREFIX));
+    let result: Value =
+        serde_json::from_str(lines.next().ok_or("worker emitted no benchmark result")?)?;
+    if lines.next().is_some() {
+        return Err("worker emitted multiple benchmark results".into());
+    }
+    let framework = match case.worker {
+        Worker::Rust(_) => Framework::Modurl,
+        Worker::Python(framework) => framework,
+    };
+    for (key, expected) in [
+        ("algorithm", json!(case.workload.algorithm)),
+        ("device", json!(case.target)),
+        ("framework", json!(framework.name())),
+        ("threads", json!(threads)),
+        ("measured_steps", json!(case.steps)),
+        ("warmup_steps", json!(case.workload.warmup_steps)),
+        (
+            "optimizer_steps",
+            json!(case.steps / case.workload.step_multiple * case.workload.updates_per_multiple),
+        ),
+    ] {
+        if result[key] != expected {
+            return Err(
+                format!("expected {key}={expected}, worker reported {}", result[key]).into(),
+            );
+        }
+    }
+    if result["config"] != case.config {
+        return Err("worker reported a different workload configuration".into());
+    }
+    let elapsed = result["elapsed_seconds"]
+        .as_f64()
+        .filter(|seconds| *seconds > 0.0)
+        .ok_or("worker reported an invalid elapsed time")?;
+    if !(case.steps as f64 / elapsed).is_finite() {
+        return Err("worker reported an invalid throughput".into());
+    }
+    Ok(result)
+}
+
+#[derive(Serialize)]
+struct Stats {
+    mean: f64,
+    stddev: Option<f64>,
+    median: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Stats {
+    fn from_values(values: impl IntoIterator<Item = f64>) -> Self {
+        let mut values: Vec<_> = values.into_iter().collect();
+        values.sort_by(f64::total_cmp);
+        let count = values.len();
+        let mean = values.iter().sum::<f64>() / count as f64;
+        let median = f64::midpoint(values[(count - 1) / 2], values[count / 2]);
+        let stddev = (count > 1).then(|| {
+            (values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / (count - 1) as f64)
+                .sqrt()
+        });
+        Self {
+            mean,
+            stddev,
+            median,
+            min: values[0],
+            max: values[count - 1],
+        }
+    }
+
+    fn display(&self) -> String {
+        match self.stddev {
+            Some(stddev) => format!("{:.3} ± {:.3}", self.mean, stddev),
+            None => format!("{:.3} (n/a)", self.mean),
+        }
+    }
+}
+
+fn repeat_order(count: usize, repeat: usize) -> impl Iterator<Item = usize> {
+    (0..count).map(move |index| (index + repeat - 1) % count)
+}
+
+fn workspace() -> &'static Path {
+    Path::new(BENCH_DIR)
+        .ancestors()
+        .nth(2)
+        .expect("workspace directory")
+}
+
+fn git(arguments: &[&str]) -> Option<String> {
+    let result = Command::new("git")
+        .current_dir(workspace())
+        .args(arguments)
+        .output()
+        .ok()?;
+    result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
+}
+
+fn write_report(
+    cases: &[Case<'_>],
+    options: &Options,
+    builds: &[Build],
+    now: chrono::DateTime<Utc>,
+    batch: &str,
+) -> Result<()> {
+    println!(
+        "| Run | Backend / device | Runner | Samples | Time (s, mean ± SD) | Transitions/s (mean ± SD) | Median speedup vs ModuRL |"
+    );
+    println!("| --- | --- | --- | ---: | ---: | ---: | ---: |");
+    let mut results = Vec::new();
+    for case in cases {
+        let mut result = json!({
+            "run": case.workload.name, "backend": case.target.backend(), "device": case.target,
+            "runner": case.worker.name(), "warmup_steps": case.workload.warmup_steps,
+            "measured_steps": case.steps, "config": case.config, "samples": case.samples,
+        });
+        let runner = case.worker.name();
+        let device = case.target.device();
+        let backend = match case.worker {
+            Worker::Rust(_) => case.target.backend(),
+            Worker::Python(_) => "torch",
+        };
+        let workload = case.workload.name;
+        if let Some(reason) = &case.skip_reason {
+            println!(
+                "| {workload} | {backend} / {device} | {runner} | 0 | skipped: {reason} | — | — |"
+            );
+            result["skip_reason"] = json!(reason);
+        } else {
+            let times = Stats::from_values(elapsed_times(case));
+            let sps = Stats::from_values(elapsed_times(case).map(|time| case.steps as f64 / time));
+            let reference = cases.iter().find(|other| {
+                other.workload.name == workload
+                    && other.target == case.target
+                    && other.worker.name() == "modurl"
+                    && !other.samples.is_empty()
+            });
+            let speedup = reference.map(|reference| {
+                times.median / Stats::from_values(elapsed_times(reference)).median
+            });
+            let speedup_text = speedup.map_or_else(|| "—".into(), |value| format!("{value:.2}×"));
+            println!(
+                "| {workload} | {backend} / {device} | {runner} | {} | {} | {} | {speedup_text} |",
+                case.samples.len(),
+                times.display(),
+                sps.display()
+            );
+            result["summary"] = json!({
+                "seconds": times, "transitions_per_second": sps, "modurl_speedup": speedup,
+            });
+        }
+        result["backend"] = json!(backend);
+        results.push(result);
+    }
+    let rom_sha256 = options
+        .rom
+        .as_ref()
+        .map(|rom| fs::read(rom).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
+        .transpose()?;
+    let build_paths: Vec<_> = builds
+        .iter()
+        .map(|build| {
+            json!({
+                "label": build.label, "path": build.path, "capabilities": build.capabilities,
+            })
+        })
+        .collect();
+    let report = json!({
+        "schema_version": 4,
+        "generated_at": now.to_rfc3339(),
+        "git_revision": git(&["rev-parse", "HEAD"]),
+        "dirty_worktree": git(&["status", "--porcelain"]).map(|status| !status.is_empty()),
+        "system": {
+            "os": env::consts::OS, "arch": env::consts::ARCH,
+            "logical_cpus": std::thread::available_parallelism().ok().map(usize::from),
+            "cpu": cpu_name(),
+        },
+        "threads": options.threads, "repeats": options.repeats, "rom_sha256": rom_sha256,
+        "builds": build_paths, "results": results,
+    });
+    let output = options
+        .output
+        .clone()
+        .unwrap_or_else(|| Path::new("target/benchmark-results").join(format!("{batch}.json")));
+    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&output, serde_json::to_string_pretty(&report)? + "\n")?;
+    println!("\nRaw results: {}", output.display());
+    Ok(())
+}
+
+fn elapsed_times<'a>(case: &'a Case<'_>) -> impl Iterator<Item = f64> + 'a {
+    case.samples.iter().map(|sample| {
+        sample["elapsed_seconds"]
+            .as_f64()
+            .expect("validated elapsed time")
+    })
+}
+
+fn cpu_name() -> Option<String> {
+    if cfg!(target_os = "linux") {
+        let info = fs::read_to_string("/proc/cpuinfo").ok()?;
+        return info
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == "model name")
+            .map(|(_, value)| value.trim().to_owned());
+    }
+    env::var("PROCESSOR_IDENTIFIER").ok()
+}
+
+pub(crate) fn run(options: Options) -> Result<()> {
+    let mut builds = Vec::new();
+    if options.frameworks.contains(&Framework::Modurl) {
+        builds.push(Build {
+            label: "modurl".into(),
+            path: env::current_exe()?,
+            capabilities: Capabilities::local(),
+        });
+        for (label, path) in &options.compare {
+            builds.push(Build::compare(label.clone(), path)?);
+        }
+    }
+    let mut cases = Vec::new();
+    for &index in &options.workload_indexes {
+        let workload = &WORKLOADS[index];
+        let steps = workload.measured_steps(options.steps)?;
+        let config = workload.config()?;
+        for &target in &options.targets {
+            let workers = builds.iter().map(Worker::Rust).chain(
+                options
+                    .frameworks
+                    .iter()
+                    .copied()
+                    .filter(|&framework| framework != Framework::Modurl)
+                    .map(Worker::Python),
+            );
+            for worker in workers {
+                let mut case = Case {
+                    workload,
+                    target,
+                    worker,
+                    steps,
+                    config: config.clone(),
+                    samples: Vec::new(),
+                    skip_reason: None,
+                };
+                case.skip_reason = case.worker.skip_reason(&case, &options);
+                cases.push(case);
+            }
+        }
+    }
+    let now = Utc::now();
+    let batch = format!(
+        "{}-{}",
+        now.format("%Y%m%dT%H%M%S%.9fZ"),
+        std::process::id()
+    );
+    let directory = Path::new("target/benchmark-logs").join(&batch);
+    if cases.iter().any(|case| case.skip_reason.is_none()) {
+        fs::create_dir_all(&directory)?;
+    }
+    for repeat in 1..=options.repeats {
+        for index in repeat_order(cases.len(), repeat) {
+            let case = &mut cases[index];
+            if case.skip_reason.is_none() {
+                case.sample(&options, repeat, options.repeats, &directory, &batch)?;
+            }
+        }
+    }
+    write_report(&cases, &options, &builds, now, &batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_cases_across_repeats() {
+        assert_eq!(repeat_order(3, 1).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(repeat_order(3, 2).collect::<Vec<_>>(), [1, 2, 0]);
+        assert_eq!(repeat_order(3, 3).collect::<Vec<_>>(), [2, 0, 1]);
+    }
+
+    #[test]
+    fn sample_standard_deviation_and_median() {
+        let stats = Stats::from_values([5.0, 1.0, 3.0]);
+        assert_eq!(stats.mean, 3.0);
+        assert_eq!(stats.median, 3.0);
+        assert_eq!(stats.stddev, Some(2.0));
+        assert_eq!(Stats::from_values([2.0, 4.0]).median, 3.0);
+        assert_eq!(Stats::from_values([1.0]).stddev, None);
+    }
+}
