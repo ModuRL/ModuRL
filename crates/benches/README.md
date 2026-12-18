@@ -88,6 +88,16 @@ older LibTorch comparisons. SB3 and CleanRL still use their installed PyTorch ve
 
 ### PPO performance tracing
 
+Use `--phases` for a synchronized diagnostic pass across the selected frameworks. Build with `--features tracing` when including ModuRL:
+
+```console
+cargo run --locked --release -p modurl-benches --features tracing -- --run ppo-cartpole --run td3-pendulum --repeats 1 --phases --python crates/benches/.venv/bin/python
+```
+
+The manager runs one additional fresh-process profile per case **after** the headline throughput samples. Phase shares use that profile's elapsed time, not the unfenced benchmark time. The phase rows are exclusive; `other` is unclassified time, including overhead from synchronization and the profiler itself. The JSON report stores the profile separately from ordinary samples. `--trace-dir` and `--phases` cannot be combined.
+
+PPO reports `env_step`, `rollout` (policy inference plus collection bookkeeping), `advantage`, `learner_forward`, `learner_backward_optimizer`, and remaining learner work in `learner_other`. Montezuma also reports `rnd` (intrinsic reward plus predictor update). DQN and TD3 report `env_step` and `learner`; the existing ModuRL spans do not separate replay sampling, backward or the optimizer inside that update. Phase boundaries follow each framework's public calls and available tracing spans; for example, Rust's environment phase also contains its device-transfer wrapper. Diagnostic shares are not suitable for comparing headline throughput.
+
 Use `--trace-dir` to record ModuRL's measured PPO interval after warmup:
 
 ```console

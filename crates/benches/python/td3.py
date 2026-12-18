@@ -7,11 +7,13 @@ import itertools
 import gymnasium as gym
 import numpy as np
 import torch
+from torch import nn
 from stable_baselines3 import TD3
 from stable_baselines3.common.buffers import ReplayBuffer
 from stable_baselines3.common.noise import NormalActionNoise
 from stable_baselines3.common.utils import polyak_update
-from torch import nn
+
+from phases import instrument, instrument_sb3
 
 
 class DistinctReplayBuffer(ReplayBuffer):
@@ -52,7 +54,7 @@ def check_parameters(config, *models):
         raise ValueError(f"model has {count} parameters, expected {config['trainable_parameters']}")
 
 
-def make_sb3_td3_runner(config, device):
+def make_sb3_td3_runner(config, device, timer=None):
     env = environment(config)
     noise = NormalActionNoise(np.zeros(config["actions"]),
                               np.full(config["actions"], config["exploration_noise"]))
@@ -70,6 +72,7 @@ def make_sb3_td3_runner(config, device):
     check_parameters(config, model.actor, model.critic)
     first = True
     model.benchmark_fusion = "eager"
+    instrument_sb3(timer, model)
 
     def run(steps):
         nonlocal first
@@ -99,7 +102,7 @@ class CleanRLTD3(nn.Module):
         self.benchmark_fusion = "eager"
 
 
-def make_cleanrl_td3_runner(config, device):
+def make_cleanrl_td3_runner(config, device, timer=None):
     env = environment(config)
     observation, _ = env.reset(seed=config["seed"])
     env.action_space.seed(config["seed"])
@@ -111,6 +114,37 @@ def make_cleanrl_td3_runner(config, device):
                                         eps=config["adam_epsilon"])
     replay = DistinctReplayBuffer(config["replay_capacity"], env.observation_space, env.action_space, device)
     limit = config["normalized_action_limit"]
+    env_step = instrument(timer, "env_step", env.step)
+    env_reset = instrument(timer, "env_step", env.reset)
+
+    def learn():
+        batch = replay.sample(config["batch_size"])
+        with torch.no_grad():
+            noise_clip = config["target_noise_clip"]
+            noise = (torch.randn_like(batch.actions) * config["target_policy_noise"]).clamp(-noise_clip, noise_clip)
+            next_actions = (model.actor_target(batch.next_observations) + noise).clamp(-limit, limit)
+            next_inputs = torch.cat((batch.next_observations, next_actions), dim=1)
+            next_q = torch.minimum(*(critic(next_inputs) for critic in model.critic_targets))
+            target = batch.rewards + (1 - batch.dones) * config["gamma"] * next_q
+        inputs = torch.cat((batch.observations, batch.actions), dim=1)
+        critic_loss = sum(nn.functional.mse_loss(critic(inputs), target) for critic in model.critics)
+        critic_optimizer.zero_grad()
+        critic_loss.backward()
+        critic_optimizer.step()
+        model.benchmark_updates += 1
+
+        if model.benchmark_updates % config["policy_delay"] == 0:
+            actor_inputs = torch.cat((batch.observations, model.actor(batch.observations)), dim=1)
+            actor_loss = -model.critics[0](actor_inputs).mean()
+            actor_optimizer.zero_grad()
+            actor_loss.backward()
+            actor_optimizer.step()
+            polyak_update(itertools.chain(model.actor.parameters(), model.critics.parameters()),
+                          itertools.chain(model.actor_target.parameters(), model.critic_targets.parameters()),
+                          config["tau"])
+            model.benchmark_actor_updates += 1
+
+    learn = instrument(timer, "learner", learn)
 
     def run(steps):
         nonlocal observation
@@ -123,43 +157,18 @@ def make_cleanrl_td3_runner(config, device):
                     action = model.actor(torch.as_tensor(observation[None], device=device))
                     noise = torch.randn_like(action) * config["exploration_noise"]
                     action = (action + noise).clamp(-limit, limit).cpu().numpy()[0]
-            next_observation, reward, terminated, truncated, _ = env.step(action)
+            next_observation, reward, terminated, truncated, _ = env_step(action)
             replay.add(observation[None], next_observation[None], action[None], np.asarray([reward]),
                        np.asarray([terminated or truncated]), [{"TimeLimit.truncated": truncated and not terminated}])
-            observation = env.reset()[0] if terminated or truncated else next_observation
-            if model.num_timesteps < config["random_steps"]:
-                continue
-
-            batch = replay.sample(config["batch_size"])
-            with torch.no_grad():
-                noise_clip = config["target_noise_clip"]
-                noise = (torch.randn_like(batch.actions) * config["target_policy_noise"]).clamp(-noise_clip, noise_clip)
-                next_actions = (model.actor_target(batch.next_observations) + noise).clamp(-limit, limit)
-                next_inputs = torch.cat((batch.next_observations, next_actions), dim=1)
-                next_q = torch.minimum(*(critic(next_inputs) for critic in model.critic_targets))
-                target = batch.rewards + (1 - batch.dones) * config["gamma"] * next_q
-            inputs = torch.cat((batch.observations, batch.actions), dim=1)
-            critic_loss = sum(nn.functional.mse_loss(critic(inputs), target) for critic in model.critics)
-            critic_optimizer.zero_grad()
-            critic_loss.backward()
-            critic_optimizer.step()
-            model.benchmark_updates += 1
-
-            if model.benchmark_updates % config["policy_delay"] == 0:
-                actor_inputs = torch.cat((batch.observations, model.actor(batch.observations)), dim=1)
-                actor_loss = -model.critics[0](actor_inputs).mean()
-                actor_optimizer.zero_grad()
-                actor_loss.backward()
-                actor_optimizer.step()
-                polyak_update(itertools.chain(model.actor.parameters(), model.critics.parameters()),
-                              itertools.chain(model.actor_target.parameters(), model.critic_targets.parameters()),
-                              config["tau"])
-                model.benchmark_actor_updates += 1
+            observation = env_reset()[0] if terminated or truncated else next_observation
+            if model.num_timesteps >= config["random_steps"]:
+                learn()
 
     return run, env.close, "cleanrl/td3_continuous_action.py@e421c2e5 (adapted)", model
 
 
 def make_td3_runner(args, device):
+    timer = getattr(args, "phase_timer", None)
     if args.framework == "sb3":
-        return make_sb3_td3_runner(args.config, device)
-    return make_cleanrl_td3_runner(args.config, device)
+        return make_sb3_td3_runner(args.config, device, timer)
+    return make_cleanrl_td3_runner(args.config, device, timer)

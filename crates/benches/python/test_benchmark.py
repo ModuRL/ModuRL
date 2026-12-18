@@ -6,6 +6,7 @@ import gymnasium as gym
 from stable_baselines3.common.vec_env import DummyVecEnv
 import benchmark
 from rnd import Distillation
+from phases import PhaseTimer
 
 
 class ByteGym(gym.Env):
@@ -135,6 +136,33 @@ class BenchmarkTests(unittest.TestCase):
                         self.assertEqual(model.benchmark_updates - before, updates)
                         if algorithm == "td3":
                             self.assertEqual(model.benchmark_actor_updates, model.benchmark_updates // 2)
+                    finally:
+                            close()
+
+    def test_classic_phase_profiles_exclude_warmup(self):
+        device = torch.device("cpu")
+        for name, algorithm, steps in (("ppo-cartpole", "ppo", 512), ("td3-pendulum", "td3", 2)):
+            for framework in ("sb3", "cleanrl"):
+                with self.subTest(run=name, framework=framework):
+                    timer = PhaseTimer(lambda: None)
+                    config = benchmark.WORKLOADS[name]
+                    args = SimpleNamespace(config=config, run=name, algorithm=algorithm,
+                                           framework=framework, phase_timer=timer)
+                    factory = (benchmark.make_td3_runner if algorithm == "td3" else
+                               benchmark.make_sb3_runner if framework == "sb3" else
+                               benchmark.make_cleanrl_ppo_runner)
+                    run, close, _, _ = factory(args, device)
+                    try:
+                        run(config["warmup_steps"])
+                        self.assertFalse(timer.seconds)
+                        timer.active = True
+                        run(steps)
+                        self.assertGreater(timer.seconds["env_step"], 0)
+                        if algorithm == "ppo":
+                            for phase in ("rollout", "advantage", "learner_forward", "learner_backward_optimizer"):
+                                self.assertGreater(timer.seconds[phase], 0)
+                        else:
+                            self.assertGreater(timer.seconds["learner"], 0)
                     finally:
                         close()
 

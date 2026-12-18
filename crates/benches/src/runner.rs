@@ -173,6 +173,8 @@ pub(crate) struct Capabilities {
     classic: bool,
     #[serde(default)]
     atari_batch_sweep: bool,
+    #[serde(default)]
+    phases: bool,
 }
 
 impl Capabilities {
@@ -190,6 +192,7 @@ impl Capabilities {
             tracing: cfg!(feature = "tracing"),
             classic: true,
             atari_batch_sweep: cfg!(feature = "atari"),
+            phases: cfg!(feature = "tracing"),
         }
     }
 
@@ -368,6 +371,7 @@ struct Case<'a> {
     steps: usize,
     config: Value,
     samples: Vec<Value>,
+    profile: Option<Value>,
     skip_reason: Option<String>,
 }
 
@@ -395,12 +399,19 @@ impl Case<'_> {
         options: &Options,
         repeat: usize,
         total: usize,
+        profile: bool,
         directory: &Path,
         batch: &str,
     ) -> Result<()> {
         let id = self.id();
-        eprintln!("[{repeat}/{total}] {id}");
-        let log = directory.join(format!("{id}-{repeat}.log"));
+        let label = if profile {
+            eprintln!("[phases] {id}");
+            "phases".to_string()
+        } else {
+            eprintln!("[{repeat}/{total}] {id}");
+            repeat.to_string()
+        };
+        let log = directory.join(format!("{id}-{label}.log"));
         let trace = match (&self.worker, &options.trace_dir) {
             (Worker::Rust(_), Some(dir)) => {
                 Some(dir.join(batch).join(format!("{id}-{repeat}.json")))
@@ -408,9 +419,11 @@ impl Case<'_> {
             _ => None,
         };
         let file = fs::File::create(&log)?;
-        let status = self
-            .worker
-            .command(self, options, trace.as_deref())
+        let mut command = self.worker.command(self, options, trace.as_deref());
+        if profile {
+            command.arg("--phases");
+        }
+        let status = command
             .stdout(file.try_clone()?)
             .stderr(file)
             .status()
@@ -421,11 +434,47 @@ impl Case<'_> {
         let output = fs::read_to_string(&log)?;
         let mut result = validate_sample(&output, self, options.threads)
             .map_err(|error| format!("{id}: {error}; see {}", log.display()))?;
-        result["repeat"] = json!(repeat);
         result["log"] = json!(log);
-        self.samples.push(result);
+        if profile {
+            self.profile = Some(phase_report(&result)?);
+        } else {
+            result["repeat"] = json!(repeat);
+            self.samples.push(result);
+        }
         Ok(())
     }
+}
+
+fn phase_report(sample: &Value) -> Result<Value> {
+    let total = sample["elapsed_seconds"]
+        .as_f64()
+        .ok_or("missing profiled elapsed time")?;
+    let measured = sample["phase_seconds"]
+        .as_object()
+        .filter(|phases| !phases.is_empty())
+        .ok_or("missing profiled phase times")?;
+    let mut phases = serde_json::Map::new();
+    let mut subtotal = 0.0;
+    for (phase, seconds) in measured {
+        let seconds = seconds
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or("invalid profiled phase time")?;
+        subtotal += seconds;
+        phases.insert(
+            phase.clone(),
+            json!({"seconds": seconds, "share": seconds / total}),
+        );
+    }
+    if subtotal > total {
+        return Err("phase time exceeded the profiled interval".into());
+    }
+    let other = total - subtotal;
+    phases.insert(
+        "other".into(),
+        json!({"seconds": other, "share": other / total}),
+    );
+    Ok(json!({"elapsed_seconds": total, "phases": phases, "log": sample["log"]}))
 }
 
 fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Value> {
@@ -599,7 +648,39 @@ fn write_report(
             });
         }
         result["backend"] = json!(backend);
+        if options.phases {
+            result["profile"] = case.profile.clone().unwrap_or_else(|| json!({
+                "skip_reason": case.skip_reason.as_deref().unwrap_or("build does not support phase profiling")
+            }));
+        }
         results.push(result);
+    }
+    if options.phases {
+        println!("\nSynchronized diagnostic pass (not included in headline timings)");
+        println!("| Run | Envs | Backend / device | Runner | Phase | Seconds | Share |");
+        println!("| --- | ---: | --- | --- | --- | ---: | ---: |");
+        for (case, result) in cases.iter().zip(&results) {
+            let run = case.workload.name;
+            let envs = &result["environments"];
+            let backend = result["backend"].as_str().unwrap();
+            let device = case.target.device();
+            let runner = case.worker.name();
+            let profile = &result["profile"];
+            if let Some(phases) = profile["phases"].as_object() {
+                for (phase, stats) in phases {
+                    let seconds = stats["seconds"].as_f64().unwrap();
+                    let percent = stats["share"].as_f64().unwrap() * 100.0;
+                    println!(
+                        "| {run} | {envs} | {backend} / {device} | {runner} | {phase} | {seconds:.6} | {percent:.1}% |"
+                    );
+                }
+            } else {
+                let reason = profile["skip_reason"].as_str().unwrap();
+                println!(
+                    "| {run} | {envs} | {backend} / {device} | {runner} | skipped: {reason} | — | — |"
+                );
+            }
+        }
     }
     let rom_sha256 = options
         .rom
@@ -702,6 +783,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
                         steps,
                         config: config.clone(),
                         samples: Vec::new(),
+                        profile: None,
                         skip_reason: None,
                     };
                     case.skip_reason = case.worker.skip_reason(&case, &options);
@@ -731,18 +813,45 @@ pub(crate) fn run(options: Options) -> Result<()> {
             for index in repeat_order(group.len(), repeat) {
                 let case = &mut group[index];
                 if case.skip_reason.is_none() {
-                    case.sample(&options, repeat, options.repeats, &directory, &batch)?;
+                    case.sample(&options, repeat, options.repeats, false, &directory, &batch)?;
                 }
             }
         }
     }
-    let cases: Vec<_> = groups.into_iter().flatten().collect();
+    let mut cases: Vec<_> = groups.into_iter().flatten().collect();
+    if options.phases {
+        for case in &mut cases {
+            if case.skip_reason.is_none()
+                && !matches!(case.worker, Worker::Rust(build) if !build.capabilities.phases)
+            {
+                case.sample(&options, 0, 0, true, &directory, &batch)?;
+            }
+        }
+    }
     write_report(&cases, &options, &builds, now, &batch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_report_uses_profiled_wall_time_and_accounts_for_unclassified_work() {
+        let report = phase_report(&json!({
+            "elapsed_seconds": 4.0,
+            "phase_seconds": {"env_step": 1.0, "learner": 2.0},
+            "log": "profile.log",
+        }))
+        .unwrap();
+        assert_eq!(report["phases"]["learner"]["share"], 0.5);
+        assert_eq!(
+            report["phases"]["other"],
+            json!({"seconds": 1.0, "share": 0.25})
+        );
+        assert!(
+            phase_report(&json!({"elapsed_seconds": 1, "phase_seconds": {"learner": 2}})).is_err()
+        );
+    }
 
     #[test]
     fn rotate_cases_across_repeats() {

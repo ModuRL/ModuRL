@@ -25,6 +25,7 @@ Usage: modurl-benches [OPTIONS]
   --compare LABEL=PATH         Compare with a prebuilt ModuRL benchmark binary; repeatable
   --trace-dir PATH             Capture a separate ModuRL PPO Atari trace per sample
   --trace-sync                 Synchronize traced spans (diagnostic, changes timing)
+  --phases                     Run a separate synchronized phase profile per case
   --output PATH                Write the JSON report here
   -h, --help                   Show this help
 ";
@@ -97,6 +98,7 @@ pub(crate) struct Options {
     pub(crate) compare: Vec<(String, PathBuf)>,
     pub(crate) trace_dir: Option<PathBuf>,
     pub(crate) trace_sync: bool,
+    pub(crate) phases: bool,
     pub(crate) output: Option<PathBuf>,
 }
 
@@ -116,12 +118,17 @@ impl Options {
             compare: Vec::new(),
             trace_dir: None,
             trace_sync: false,
+            phases: false,
             output: None,
         };
         let mut arguments = arguments.into_iter();
         let mut algorithm = None;
         let mut runs = Vec::new();
         while let Some(flag) = arguments.next() {
+            if flag == "--phases" {
+                options.phases = true;
+                continue;
+            }
             if flag == "--trace-sync" {
                 options.trace_sync = true;
                 continue;
@@ -240,6 +247,15 @@ impl Options {
         }
         if options.trace_sync && options.trace_dir.is_none() {
             return Err("--trace-sync requires --trace-dir".into());
+        }
+        if options.phases && options.trace_dir.is_some() {
+            return Err("--phases cannot be combined with --trace-dir".into());
+        }
+        if options.phases
+            && options.frameworks.contains(&Framework::Modurl)
+            && !cfg!(feature = "tracing")
+        {
+            return Err("--phases with ModuRL requires --features tracing".into());
         }
         if !options.num_envs.is_empty() && !options.workloads.iter().any(|run| run.sweepable()) {
             return Err("--num-envs requires ppo-breakout or rnd-montezuma-128".into());

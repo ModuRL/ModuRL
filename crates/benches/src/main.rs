@@ -5,6 +5,7 @@ use std::{env, error::Error, process::ExitCode};
 mod atari_worker;
 mod classic_worker;
 mod cli;
+mod phases;
 #[cfg(all(feature = "atari", feature = "tracing"))]
 mod profile;
 mod runner;

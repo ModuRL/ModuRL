@@ -16,6 +16,7 @@ use std::time::Instant;
 use crate::{
     RESULT_PREFIX, Result,
     cli::{Target, positive},
+    phases,
     runner::{WORKLOADS, Workload},
     select_device,
 };
@@ -81,15 +82,25 @@ struct Timing {
     actor_updates: Option<usize>,
 }
 
-fn ppo(config: &PpoConfig, run: &Workload, steps: usize, device: &Device) -> Result<Timing> {
+fn ppo(
+    config: &PpoConfig,
+    run: &Workload,
+    steps: usize,
+    device: &Device,
+    profile: bool,
+) -> Result<Timing> {
     let cfg = &config.common;
     let environments = (0..config.environments)
         .map(|index| CartPoleV1::builder().seed(cfg.seed + index as u64).build())
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut env = DeviceMultiGymWrapper::new(
-        VectorizedGymWrapper::new(environments)?,
-        Device::flex(),
-        device.clone(),
+    let mut env = phases::Environment(
+        DeviceMultiGymWrapper::new(
+            VectorizedGymWrapper::new(environments)?,
+            Device::flex(),
+            device.clone(),
+        ),
+        phases::ENV_STEP,
+        profile,
     );
     let network = |outputs, gain| {
         MLP::builder()
@@ -146,6 +157,7 @@ fn ppo(config: &PpoConfig, run: &Workload, steps: usize, device: &Device) -> Res
         return Err("PPO did not collect the intended warmup transitions".into());
     }
     device.sync()?;
+    phases::start();
     let start = Instant::now();
     agent.learn(&mut env, steps).map_err(debug_error)?;
     device.sync()?;
@@ -233,12 +245,21 @@ impl TD3Logger for Td3Timing<'_> {
 
     fn log_collection(&mut self, entry: &DeterministicActorCriticCollectionLogEntry) {
         if entry.collection_timestep == self.warmup {
-            self.start = Some(self.device.sync().map(|()| Instant::now()));
+            self.start = Some(self.device.sync().map(|()| {
+                phases::start();
+                Instant::now()
+            }));
         }
     }
 }
 
-fn td3(config: &Td3Config, run: &Workload, steps: usize, device: &Device) -> Result<Timing> {
+fn td3(
+    config: &Td3Config,
+    run: &Workload,
+    steps: usize,
+    device: &Device,
+    profile: bool,
+) -> Result<Timing> {
     let cfg = &config.common;
     let gym = TimeLimitGym::new(
         NormalizedPendulum {
@@ -248,10 +269,14 @@ fn td3(config: &Td3Config, run: &Workload, steps: usize, device: &Device) -> Res
         },
         config.max_episode_steps,
     )?;
-    let mut env = DeviceMultiGymWrapper::new(
-        VectorizedGymWrapper::from(gym),
-        Device::flex(),
-        device.clone(),
+    let mut env = phases::Environment(
+        DeviceMultiGymWrapper::new(
+            VectorizedGymWrapper::from(gym),
+            Device::flex(),
+            device.clone(),
+        ),
+        phases::ENV_STEP,
+        profile,
     );
     let actor = MLP::builder()
         .input_size(cfg.observation_shape[0])
@@ -338,8 +363,13 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     let mut target = None;
     let mut steps = None;
     let mut threads = 1;
+    let mut profile = false;
     let mut arguments = arguments.into_iter();
     while let Some(flag) = arguments.next() {
+        if flag == "--phases" {
+            profile = true;
+            continue;
+        }
         let value = arguments
             .next()
             .ok_or_else(|| format!("missing value after {flag}"))?;
@@ -366,21 +396,23 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     let device = select_device(target.device(), "native")?.autodiff();
     Device::flex().seed(seed);
     device.seed(seed);
-    let timing = match run.name {
+    let (timing, phase_seconds) = phases::run(profile, &device, || match run.name {
         "ppo-cartpole" => ppo(
             &serde_json::from_value(config.clone())?,
             run,
             steps,
             &device,
-        )?,
+            profile,
+        ),
         "td3-pendulum" => td3(
             &serde_json::from_value(config.clone())?,
             run,
             steps,
             &device,
-        )?,
-        _ => return Err("unimplemented classic-control run".into()),
-    };
+            profile,
+        ),
+        _ => Err("unimplemented classic-control run".into()),
+    })?;
     let output = json!({
         "run": run.name, "algorithm": run.algorithm, "framework": "modurl",
         "framework_version": "0.1.0 (workspace)", "backend": format!("burn 0.23.0-pre.3 ({})", target.backend()),
@@ -395,6 +427,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
         "optimizer_steps": timing.updates, "actor_updates": timing.actor_updates,
         "elapsed_seconds": timing.seconds, "steps_per_second": steps as f64 / timing.seconds,
         "config": config,
+        "phase_seconds": phase_seconds,
     });
     println!("{RESULT_PREFIX}{output}");
     Ok(())

@@ -13,6 +13,7 @@ use crate::support::{
     nature_cnn::{NatureCnn, NatureCnnError},
 };
 
+use crate::phases;
 #[cfg(feature = "tracing")]
 use crate::profile;
 use crate::runner::{WORKLOADS, Workload};
@@ -42,6 +43,7 @@ struct Args {
     threads: usize,
     workload: Workload,
     config: Value,
+    phases: bool,
 }
 
 impl Args {
@@ -55,8 +57,13 @@ impl Args {
         let mut steps = None;
         let mut threads = 1;
         let mut num_envs = None;
+        let mut phases = false;
         let mut arguments = arguments.into_iter();
         while let Some(flag) = arguments.next() {
+            if flag == "--phases" {
+                phases = true;
+                continue;
+            }
             let value = arguments
                 .next()
                 .ok_or_else(|| format!("missing value after {flag}"))?;
@@ -103,6 +110,7 @@ impl Args {
             threads,
             workload,
             config,
+            phases,
         };
         if parsed.threads == 0 || parsed.steps == 0 {
             return Err("--threads and --steps must be nonzero".to_owned());
@@ -149,7 +157,10 @@ impl<I> DQNLogger<I> for DQNTimingLogger {
     fn log_collection(&mut self, entry: &QCollectionLogEntry<I>) {
         if entry.collection_timestep == self.warmup_steps {
             match self.device.sync() {
-                Ok(()) => self.start = Some(Instant::now()),
+                Ok(()) => {
+                    phases::start();
+                    self.start = Some(Instant::now());
+                }
                 Err(error) => self.sync_error = Some(error),
             }
         }
@@ -210,9 +221,13 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         atari::FrameObservationSpace,
         action_space.clone(),
     ))?;
-    let mut envs = DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone());
+    let mut envs = phases::Environment(
+        DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone()),
+        phases::ENV_STEP,
+        args.phases,
+    );
     if args.algorithm == "rnd" {
-        let mut envs = RndMultiGymWrapper::builder()
+        let envs = RndMultiGymWrapper::builder()
             .gym(envs)
             .target_network(rnd::Network::new(device, false)?)
             .predictor_network(rnd::Network::new(device, true)?)
@@ -230,6 +245,7 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .update_proportion(args.config["rnd_update_proportion"].as_f64().unwrap())
             .gradient_clip(0.5)
             .build()?;
+        let mut envs = phases::Environment(envs, phases::RND, args.phases);
         return train_ppo(args, device, action_count, &mut envs);
     }
     train_ppo(args, device, action_count, &mut envs)
@@ -299,6 +315,7 @@ where
     )?;
     debug_result(agent.learn(envs, args.warmup_steps))?;
     device.sync()?;
+    phases::start();
     #[cfg(feature = "tracing")]
     if let Some(path) = &args.trace {
         return profile::record(path, device, args.trace_sync, || {
@@ -318,7 +335,11 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         108_000,
         false,
     )]))?;
-    let mut envs = DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone());
+    let mut envs = phases::Environment(
+        DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone()),
+        phases::ENV_STEP,
+        args.phases,
+    );
     if envs.action_space().get_possible_values() != 4 {
         return Err("Breakout requires its four-action minimal action set".into());
     }
@@ -385,16 +406,18 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
     let device = select_device(&args.device, &args.backend)?.autodiff();
     Device::flex().seed(SEED);
     device.seed(SEED);
-    let elapsed = match args.algorithm.as_str() {
-        "ppo" | "rnd" => ppo(&args, &device)?,
-        "dqn" => dqn(&args, &device)?,
-        _ => unreachable!(),
-    };
+    let (elapsed, phase_seconds) =
+        phases::run(args.phases, &device, || match args.algorithm.as_str() {
+            "ppo" | "rnd" => ppo(&args, &device),
+            "dqn" => dqn(&args, &device),
+            _ => unreachable!(),
+        })?;
     let output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
         "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
         "ale_version": "0.6 (bundled)",
         "autotuning": if args.device == "cpu" { "not applicable" } else if args.device == "cuda" { "enabled" } else { "disabled" },
         "trace": args.trace,
+        "phase_seconds": phase_seconds,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },
         "fusion": if args.device == "cpu" { "unavailable: CPU Flex" } else { "enabled" },
         "environment_workers": if args.algorithm == "dqn" { json!(0) } else { args.config["environments"].clone() },

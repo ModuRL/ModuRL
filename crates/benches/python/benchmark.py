@@ -27,6 +27,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.dqn.policies import DQNPolicy, QNetwork
 
 from td3 import make_td3_runner
+from phases import PhaseTimer, instrument, instrument_sb3
 
 WORKLOADS = json.loads((Path(__file__).resolve().parents[1] / "workloads.json").read_text())
 SEED = 42
@@ -44,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--phases", action="store_true")
     args = parser.parse_args()
     args.algorithm = args.run.split("-", 1)[0] if args.run else args.algorithm or "ppo"
     args.config = WORKLOADS[args.run or (RND_RUN if args.algorithm == "rnd" else args.algorithm)].copy()
@@ -215,21 +217,30 @@ class MatchedPPO(PPO):
         self.policy.set_training_mode(True)
         self._update_learning_rate(self.policy.optimizer)
         clip = self.clip_range(self._current_progress_remaining)
+
+        def loss_for(batch):
+            values, log_prob, entropy = self.policy.evaluate_actions(batch.observations, batch.actions.long().flatten())
+            values = values.flatten()
+            advantages = batch.advantages
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            ratio = (log_prob - batch.old_log_prob).exp()
+            policy_loss = -torch.minimum(advantages * ratio, advantages * ratio.clamp(1 - clip, 1 + clip)).mean()
+            clipped_values = batch.old_values + (values - batch.old_values).clamp(-clip, clip)
+            value_loss = torch.maximum((values - batch.returns).square(), (clipped_values - batch.returns).square()).mean()
+            return policy_loss + self.vf_coef * value_loss - self.ent_coef * entropy.mean()
+
+        def update(loss):
+            self.policy.optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+            self.policy.optimizer.step()
+
+        timer = getattr(self, "benchmark_phase_timer", None)
+        loss_for = instrument(timer, "learner_forward", loss_for)
+        update = instrument(timer, "learner_backward_optimizer", update)
         for _ in range(self.n_epochs):
             for batch in self.rollout_buffer.get(self.batch_size):
-                values, log_prob, entropy = self.policy.evaluate_actions(batch.observations, batch.actions.long().flatten())
-                values = values.flatten()
-                advantages = batch.advantages
-                advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-                ratio = (log_prob - batch.old_log_prob).exp()
-                policy_loss = -torch.minimum(advantages * ratio, advantages * ratio.clamp(1 - clip, 1 + clip)).mean()
-                clipped_values = batch.old_values + (values - batch.old_values).clamp(-clip, clip)
-                value_loss = torch.maximum((values - batch.returns).square(), (clipped_values - batch.returns).square()).mean()
-                loss = policy_loss + self.vf_coef * value_loss - self.ent_coef * entropy.mean()
-                self.policy.optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
-                self.policy.optimizer.step()
+                update(loss_for(batch))
                 self.benchmark_updates = getattr(self, "benchmark_updates", 0) + 1
             self._n_updates += 1
 
@@ -314,6 +325,7 @@ def make_sb3_runner(args, device):
                            replay_buffer_class=AlignedReplayBuffer, policy_kwargs=policy, **common)
         assert_parameter_count(model.q_net, config)
         model.benchmark_fusion = enable_fusion([model.q_net.features_extractor, model.q_net_target.features_extractor], device)
+    instrument_sb3(getattr(args, "phase_timer", None), model, ppo=args.algorithm == "ppo")
     first_call = True
 
     def run(steps):
@@ -441,68 +453,94 @@ def make_cleanrl_ppo_runner(args, device):
     values = torch.zeros(shape, device=device)
     reset, _ = envs.reset(seed=[SEED + index for index in range(environments)])
     next_observation = torch.as_tensor(reset, device=device)
+    timer = getattr(args, "phase_timer", None)
+    env_step = instrument(timer, "env_step", envs.step)
+
+    @torch.no_grad()
+    def prepare(next_observation):
+        next_value = model.value(next_observation)
+        advantages = torch.zeros_like(rewards)
+        gae = torch.zeros(environments, device=device)
+        for step in reversed(range(horizon)):
+            mask = (~episode_ends[step]).float()
+            delta = rewards[step] + gamma * next_value * mask - values[step]
+            gae = delta + gamma * gae_lambda * mask * gae
+            advantages[step] = gae
+            next_value = values[step]
+        return advantages, advantages + values
+
+    def learn(advantages, returns):
+        flat_obs = observations.flatten(0, 1)
+        flat_actions, flat_log_probs = actions.flatten(), log_probs.flatten()
+        flat_advantages, flat_returns, flat_values = advantages.flatten(), returns.flatten(), values.flatten()
+
+        def loss_for(batch):
+            _, log_prob, entropy, value = model.action_and_value(flat_obs[batch], flat_actions[batch])
+            ratio = (log_prob - flat_log_probs[batch]).exp()
+            advantage = flat_advantages[batch]
+            advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
+            policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - clip, 1 + clip)).mean()
+            clipped = flat_values[batch] + (value - flat_values[batch]).clamp(-clip, clip)
+            value_loss = torch.maximum((value - flat_returns[batch]).square(), (clipped - flat_returns[batch]).square()).mean()
+            return policy_loss + config["value_coefficient"] * value_loss - config["entropy_coefficient"] * entropy.mean()
+
+        def update(loss):
+            optimizer.zero_grad()
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), config["max_gradient_norm"])
+            optimizer.step()
+
+        loss_for = instrument(timer, "learner_forward", loss_for)
+        update = instrument(timer, "learner_backward_optimizer", update)
+        indices = np.arange(rollout_size)
+        for _ in range(config["ppo_epochs"]):
+            np.random.shuffle(indices)
+            for start in range(0, rollout_size, batch_size):
+                update(loss_for(indices[start:start + batch_size]))
+                model.benchmark_updates += 1
+
+    def novelty(next_observation, step_reward, done, info):
+        if len(done):
+            next_observation = next_observation.clone()
+            terminal = np.stack([info["final_obs"][index] for index in done])
+            next_observation[done] = torch.as_tensor(terminal, device=device)
+        return rnd.reward(next_observation, step_reward)
+
+    prepare = instrument(timer, "advantage", prepare)
+    learn = instrument(timer, "learner_other", learn)
+    if rnd is not None:
+        update_rnd = instrument(timer, "rnd", rnd.update_if_ready)
+        novelty = instrument(timer, "rnd", novelty)
+
+    def collect():
+        nonlocal next_observation
+        for step in range(horizon):
+            if rnd is not None:
+                update_rnd()
+            observations[step] = next_observation
+            with torch.no_grad():
+                action, log_prob, _, value = model.action_and_value(next_observation)
+            actions[step], log_probs[step], values[step] = action, log_prob, value
+            obs, reward, terminated, truncated, info = env_step(action.cpu().numpy())
+            model.num_timesteps += environments
+            next_observation = torch.as_tensor(obs, device=device)
+            step_reward = torch.as_tensor(reward, dtype=torch.float32, device=device)
+            if rnd is not None:
+                step_reward = novelty(next_observation, step_reward, np.flatnonzero(terminated | truncated), info)
+            indices = np.flatnonzero(truncated & ~terminated)
+            if len(indices):
+                terminal = np.stack([info["final_obs"][index] for index in indices])
+                with torch.no_grad():
+                    step_reward[indices] += gamma * model.value(torch.as_tensor(terminal, device=device))
+            rewards[step] = step_reward
+            episode_ends[step] = torch.as_tensor(terminated | truncated, device=device)
+
+    collect = instrument(timer, "rollout", collect)
 
     def run(steps):
-        nonlocal next_observation
         for _ in range(steps // rollout_size):
-            for step in range(horizon):
-                if rnd is not None:
-                    rnd.update_if_ready()
-                observations[step] = next_observation
-                with torch.no_grad():
-                    action, log_prob, _, value = model.action_and_value(next_observation)
-                actions[step], log_probs[step], values[step] = action, log_prob, value
-                obs, reward, terminated, truncated, info = envs.step(action.cpu().numpy())
-                model.num_timesteps += environments
-                next_observation = torch.as_tensor(obs, device=device)
-                step_reward = torch.as_tensor(reward, dtype=torch.float32, device=device)
-                if rnd is not None:
-                    transition_obs = next_observation
-                    done = np.flatnonzero(terminated | truncated)
-                    if len(done):
-                        transition_obs = transition_obs.clone()
-                        terminal = np.stack([info["final_obs"][index] for index in done])
-                        transition_obs[done] = torch.as_tensor(terminal, device=device)
-                    step_reward = rnd.reward(transition_obs, step_reward)
-                indices = np.flatnonzero(truncated & ~terminated)
-                if len(indices):
-                    terminal = np.stack([info["final_obs"][index] for index in indices])
-                    with torch.no_grad():
-                        step_reward[indices] += gamma * model.value(torch.as_tensor(terminal, device=device))
-                rewards[step] = step_reward
-                episode_ends[step] = torch.as_tensor(terminated | truncated, device=device)
-            with torch.no_grad():
-                next_value = model.value(next_observation)
-                advantages = torch.zeros_like(rewards)
-                gae = torch.zeros(environments, device=device)
-                for step in reversed(range(horizon)):
-                    mask = (~episode_ends[step]).float()
-                    delta = rewards[step] + gamma * next_value * mask - values[step]
-                    gae = delta + gamma * gae_lambda * mask * gae
-                    advantages[step] = gae
-                    next_value = values[step]
-                returns = advantages + values
-            flat_obs = observations.flatten(0, 1)
-            flat_actions, flat_log_probs = actions.flatten(), log_probs.flatten()
-            flat_advantages, flat_returns, flat_values = advantages.flatten(), returns.flatten(), values.flatten()
-            indices = np.arange(rollout_size)
-            for _ in range(config["ppo_epochs"]):
-                np.random.shuffle(indices)
-                for start in range(0, rollout_size, batch_size):
-                    batch = indices[start:start + batch_size]
-                    _, log_prob, entropy, value = model.action_and_value(flat_obs[batch], flat_actions[batch])
-                    ratio = (log_prob - flat_log_probs[batch]).exp()
-                    advantage = flat_advantages[batch]
-                    advantage = (advantage - advantage.mean()) / (advantage.std() + 1e-8)
-                    policy_loss = -torch.minimum(advantage * ratio, advantage * ratio.clamp(1 - clip, 1 + clip)).mean()
-                    clipped = flat_values[batch] + (value - flat_values[batch]).clamp(-clip, clip)
-                    value_loss = torch.maximum((value - flat_returns[batch]).square(), (clipped - flat_returns[batch]).square()).mean()
-                    loss = policy_loss + config["value_coefficient"] * value_loss - config["entropy_coefficient"] * entropy.mean()
-                    optimizer.zero_grad()
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), config["max_gradient_norm"])
-                    optimizer.step()
-                    model.benchmark_updates += 1
+            collect()
+            learn(*prepare(next_observation))
 
     return run, envs.close, f"cleanrl/{source}@e421c2e5 (adapted)", model
 
@@ -520,6 +558,22 @@ def make_cleanrl_dqn_runner(args, device):
     replay = AlignedReplayBuffer(config["replay_capacity"], action_space=env.action_space, observation_space=env.observation_space, device=device)
     observation, _ = env.reset(seed=SEED)
     total_steps = 0
+    timer = getattr(args, "phase_timer", None)
+    env_step = instrument(timer, "env_step", env.step)
+    env_reset = instrument(timer, "env_step", env.reset)
+
+    def learn():
+        batch = replay.sample(32)
+        with torch.no_grad():
+            targets = batch.rewards + (1 - batch.dones) * 0.99 * target(batch.next_observations).max(1, keepdim=True).values
+        predictions = online(batch.observations).gather(1, batch.actions.long())
+        loss = nn.functional.mse_loss(predictions, targets)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        online.benchmark_updates += 1
+
+    learn = instrument(timer, "learner", learn)
 
     def run(steps):
         nonlocal observation, total_steps
@@ -530,22 +584,14 @@ def make_cleanrl_dqn_runner(args, device):
             else:
                 with torch.no_grad():
                     action = int(online(torch.as_tensor(observation[None], device=device)).argmax(1).item())
-            next_observation, reward, terminated, truncated, _ = env.step(action)
+            next_observation, reward, terminated, truncated, _ = env_step(action)
             replay.add(observation[None], next_observation[None], np.asarray([action]), np.asarray([reward]),
                        np.asarray([terminated or truncated]), [{"TimeLimit.truncated": truncated and not terminated}])
             observation = next_observation
             if terminated or truncated:
-                observation, _ = env.reset()
+                observation, _ = env_reset()
             if total_steps > 80000 and total_steps % 4 == 0:
-                batch = replay.sample(32)
-                with torch.no_grad():
-                    targets = batch.rewards + (1 - batch.dones) * 0.99 * target(batch.next_observations).max(1, keepdim=True).values
-                predictions = online(batch.observations).gather(1, batch.actions.long())
-                loss = nn.functional.mse_loss(predictions, targets)
-                optimizer.zero_grad()
-                loss.backward()
-                optimizer.step()
-                online.benchmark_updates += 1
+                learn()
             if total_steps % 1000 == 0:
                 target.load_state_dict(online.state_dict())
 
@@ -571,6 +617,7 @@ def main() -> None:
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
+    args.phase_timer = PhaseTimer(lambda: synchronize(device)) if args.phases else None
     if args.algorithm == "td3":
         run, close, version, model = make_td3_runner(args, device)
     elif args.framework == "sb3":
@@ -586,10 +633,14 @@ def main() -> None:
         if (args.run or args.algorithm == "rnd") and model.num_timesteps != args.warmup_steps:
             raise ValueError("runner collected a different number of warmup transitions")
         synchronize(device)
+        if args.phase_timer is not None:
+            args.phase_timer.active = True
         start = time.perf_counter()
         run(args.steps)
         synchronize(device)
         elapsed = time.perf_counter() - start
+        if args.phase_timer is not None:
+            args.phase_timer.active = False
         optimizer_steps = model.benchmark_updates - warmup_updates
         actor_updates = getattr(model, "benchmark_actor_updates", 0) - warmup_actor_updates
         if args.algorithm in ("ppo", "rnd"):
@@ -613,6 +664,7 @@ def main() -> None:
                   threads=args.threads, environment_workers=workers,
                   worker_kind="processes" if workers else "none",
                   worker_start=args.worker_start if workers else None,
+                  phase_seconds=dict(args.phase_timer.seconds) if args.phase_timer else None,
                   measured_steps=args.steps, warmup_steps=args.warmup_steps,
                   optimizer_steps=optimizer_steps, actor_updates=actor_updates if args.algorithm == "td3" else None,
                   elapsed_seconds=elapsed, steps_per_second=args.steps / elapsed, config=args.config)
