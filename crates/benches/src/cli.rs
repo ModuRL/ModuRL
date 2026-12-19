@@ -24,6 +24,7 @@ Usage: modurl-benches [OPTIONS]
   --python PATH                Python executable for SB3 and CleanRL [default: python]
   --python-compile on|off      Use PyTorch Inductor for SB3 and CleanRL [default: on]
   --compare LABEL=PATH         Compare with a prebuilt ModuRL benchmark binary; repeatable
+  --cache-dir PATH|off         Persistent ModuRL GPU cache parent [default: target/benchmark-cache]
   --trace-dir PATH             Capture a separate ModuRL PPO Atari trace per sample
   --trace-sync                 Synchronize traced spans (diagnostic, changes timing)
   --phases                     Run a separate synchronized phase profile per case
@@ -98,6 +99,7 @@ pub(crate) struct Options {
     pub(crate) python: PathBuf,
     pub(crate) python_compile: bool,
     pub(crate) compare: Vec<(String, PathBuf)>,
+    pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) trace_dir: Option<PathBuf>,
     pub(crate) trace_sync: bool,
     pub(crate) phases: bool,
@@ -119,6 +121,7 @@ impl Options {
             python: "python".into(),
             python_compile: true,
             compare: Vec::new(),
+            cache_dir: Some("target/benchmark-cache".into()),
             trace_dir: None,
             trace_sync: false,
             phases: false,
@@ -177,6 +180,7 @@ impl Options {
                     };
                 }
                 "--trace-dir" => options.trace_dir = Some(value.into()),
+                "--cache-dir" => options.cache_dir = (value != "off").then(|| value.into()),
                 "--output" => options.output = Some(value.into()),
                 "--compare" => {
                     let (label, path) = value
@@ -349,6 +353,19 @@ mod tests {
         assert_eq!(options.frameworks, Framework::ALL);
         assert!(options.rom.is_none());
         assert!(parse(["--run", "td3-pendulum", "--steps", "3"]).is_err());
+    }
+
+    #[test]
+    fn cache_parent_is_configurable_and_can_be_disabled() {
+        assert_eq!(
+            parse([]).unwrap().cache_dir,
+            Some("target/benchmark-cache".into())
+        );
+        assert_eq!(
+            parse(["--cache-dir", "custom"]).unwrap().cache_dir,
+            Some("custom".into())
+        );
+        assert_eq!(parse(["--cache-dir", "off"]).unwrap().cache_dir, None);
     }
 
     #[test]

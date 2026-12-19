@@ -92,6 +92,29 @@ convolution in both implementations; PyTorch CUDA matmul follows the local worke
 CubeK matmul setting (allowed by default). These flags permit reduced precision where
 supported; they do not guarantee identical kernel choices.
 
+### Persistent ModuRL GPU cache
+
+CUDA and Metal workers share CubeCL's autotuning cache across fresh processes
+and benchmark invocations. CUDA also persists compiled PTX. The benchmark's
+WGPU/MSL path does not persist compiled Metal shaders through CubeCL. The
+default cache parent is `target/benchmark-cache` relative to the run directory.
+Use `--cache-dir /path/to/cache` to change it or `--cache-dir off` to disable
+CubeCL environment persistence for these workers. This does not change Python
+or GPU driver caches.
+
+The manager owns only the `modurl-cubecl/<build-label>/<backend>` directories
+under that parent. An incompatible, missing, or unreadable stamp causes the
+corresponding directory to be deleted and recreated. The stamp records the
+resolved Burn, CubeCL, and CubeK package versions and sources (including Git
+revisions or local source fingerprints); CubeCL keys its entries by hardware
+and compiler. A matching stamp is reported as a cache hit, not a guarantee
+that every kernel or tuning key is already cached. Older comparison binaries
+without cache support are reported as unmanaged.
+
+Warmup still runs before the timed window. JSON reports cache status and path
+for each ModuRL case, `worker_wall_seconds` for each worker including warmup, and
+`serial_worker_seconds` summed across headline and diagnostic workers.
+
 ### LibTorch comparison
 
 Burn 0.23 removed the LibTorch backend. Use a ModuRL revision pinned to Burn 0.22 to reproduce

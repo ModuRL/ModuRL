@@ -3,13 +3,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
 use crate::{
     RESULT_PREFIX, Result,
+    cache::{Cache, Status},
     cli::{Framework, Options, Target},
 };
 
@@ -175,6 +178,8 @@ pub(crate) struct Capabilities {
     atari_batch_sweep: bool,
     #[serde(default)]
     phases: bool,
+    #[serde(default)]
+    gpu_cache_identity: Option<Value>,
 }
 
 impl Capabilities {
@@ -193,6 +198,10 @@ impl Capabilities {
             classic: true,
             atari_batch_sweep: cfg!(feature = "atari"),
             phases: cfg!(feature = "tracing"),
+            gpu_cache_identity: Some(
+                serde_json::from_str(env!("MODURL_GPU_CACHE_IDENTITY"))
+                    .expect("build cache identity"),
+            ),
         }
     }
 
@@ -387,6 +396,7 @@ struct Case<'a> {
     samples: Vec<Value>,
     profile: Option<Value>,
     skip_reason: Option<String>,
+    cache: Option<Status>,
 }
 
 impl Case<'_> {
@@ -437,11 +447,16 @@ impl Case<'_> {
         if profile {
             command.arg("--phases");
         }
+        if let Some(cache) = &self.cache {
+            cache.configure(&mut command);
+        }
+        let worker_start = Instant::now();
         let status = command
             .stdout(file.try_clone()?)
             .stderr(file)
             .status()
             .map_err(|error| format!("could not start {id}: {error}; log: {}", log.display()))?;
+        let worker_wall_seconds = worker_start.elapsed().as_secs_f64();
         if !status.success() {
             return Err(format!("{id} failed ({status}); see {}", log.display()).into());
         }
@@ -449,6 +464,7 @@ impl Case<'_> {
         let mut result = validate_sample(&output, self, options.threads)
             .map_err(|error| format!("{id}: {error}; see {}", log.display()))?;
         result["log"] = json!(log);
+        result["worker_wall_seconds"] = json!(worker_wall_seconds);
         if profile {
             self.profile = Some(phase_report(&result)?);
         } else {
@@ -490,6 +506,7 @@ fn phase_report(sample: &Value) -> Result<Value> {
     );
     Ok(json!({
         "elapsed_seconds": total, "phases": phases, "log": sample["log"],
+        "worker_wall_seconds": sample["worker_wall_seconds"],
         "fusion": sample["fusion"], "autotuning": sample["autotuning"],
         "autotune_level": sample["autotune_level"], "tf32": sample["tf32"],
         "python_compile": sample["python_compile"], "compiled_graphs": sample["compiled_graphs"],
@@ -629,6 +646,9 @@ fn write_report(
             "runner": case.worker.name(), "warmup_steps": case.workload.warmup_steps,
             "measured_steps": case.steps, "config": case.config, "samples": case.samples,
         });
+        if let Some(cache) = &case.cache {
+            result["cubecl_cache"] = json!(cache);
+        }
         let runner = case.worker.name();
         let device = case.target.device();
         let backend = match case.worker {
@@ -730,7 +750,7 @@ fn write_report(
         })
         .collect();
     let report = json!({
-        "schema_version": 5,
+        "schema_version": 6,
         "generated_at": now.to_rfc3339(),
         "git_revision": git(&["rev-parse", "HEAD"]),
         "dirty_worktree": git(&["status", "--porcelain"]).map(|status| !status.is_empty()),
@@ -740,6 +760,10 @@ fn write_report(
             "cpu": cpu_name(),
         },
         "threads": options.threads, "repeats": options.repeats, "rom_sha256": rom_sha256,
+        "serial_worker_seconds": cases.iter()
+            .flat_map(|case| case.samples.iter().chain(case.profile.iter()))
+            .filter_map(|sample| sample["worker_wall_seconds"].as_f64())
+            .sum::<f64>(),
         "montezuma_rom_sha256": montezuma_rom_sha256,
         "builds": build_paths, "results": results,
     });
@@ -813,12 +837,34 @@ pub(crate) fn run(options: Options) -> Result<()> {
                         samples: Vec::new(),
                         profile: None,
                         skip_reason: None,
+                        cache: None,
                     };
                     case.skip_reason = case.worker.skip_reason(&case, &options);
                     group.push(case);
                 }
                 groups.push(group);
             }
+        }
+    }
+    let mut caches = HashMap::new();
+    for case in groups
+        .iter_mut()
+        .flatten()
+        .filter(|case| case.skip_reason.is_none())
+    {
+        if let Worker::Rust(build) = &case.worker {
+            let key = (build.label.as_str(), case.target.device());
+            if let std::collections::hash_map::Entry::Vacant(entry) = caches.entry(key) {
+                let cache = Cache::prepare(
+                    options.cache_dir.as_deref(),
+                    key.0,
+                    case.target,
+                    build.capabilities.gpu_cache_identity.as_ref(),
+                )?;
+                cache.report.announce(key.0, case.target);
+                entry.insert(cache);
+            }
+            case.cache = Some(caches[&key].report.clone());
         }
     }
     let now = Utc::now();

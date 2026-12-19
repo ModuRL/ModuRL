@@ -27,7 +27,15 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 [features]
 default = ["atari"]
 atari = ["dep:modurl_ale"]
-cuda = ["burn/cuda", "burn/fusion", "burn/autotune", "dep:burn-cubecl", "dep:cubek-std"]
-metal = ["burn/wgpu-msl", "burn/fusion", "burn/autotune", "dep:burn-cubecl"]
+cuda = ["burn/cuda", "burn/fusion", "burn/autotune", "burn/persistence", "dep:burn-cubecl", "dep:cubek-std"]
+metal = ["burn/wgpu-msl", "burn/fusion", "burn/autotune", "burn/persistence", "dep:burn-cubecl"]
 rendering = ["modurl_ale/rendering"]
 tracing = ["modurl/tracing", "dep:tracing", "dep:tracing-subscriber"]
+
+[build-dependencies]
+serde_json = "1.0"
+sha2 = "0.10"
+toml = "1.1"
+
+[dev-dependencies]
+tempfile = "3"

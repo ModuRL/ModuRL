@@ -3,6 +3,7 @@ use std::{env, error::Error, process::ExitCode};
 
 #[cfg(feature = "atari")]
 mod atari_worker;
+mod cache;
 mod classic_worker;
 mod cli;
 mod optimization;
@@ -35,13 +36,19 @@ fn entry() -> Result<()> {
         }
         Some("__worker-atari") => {
             arguments.next();
+            #[cfg(all(feature = "atari", any(feature = "cuda", feature = "metal")))]
+            cache::configure_worker();
             #[cfg(feature = "atari")]
             let result = atari_worker::run(arguments);
             #[cfg(not(feature = "atari"))]
             let result = Err("Atari requires --features atari".into());
             result
         }
-        Some("__worker-classic") => classic_worker::run(arguments.skip(1)),
+        Some("__worker-classic") => {
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            cache::configure_worker();
+            classic_worker::run(arguments.skip(1))
+        }
         _ => cli::run(arguments),
     }
 }
