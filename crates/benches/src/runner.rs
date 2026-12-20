@@ -180,6 +180,8 @@ pub(crate) struct Capabilities {
     phases: bool,
     #[serde(default)]
     gpu_cache_identity: Option<Value>,
+    #[serde(default)]
+    cuda_matmul_tf32: Option<bool>,
 }
 
 impl Capabilities {
@@ -202,6 +204,7 @@ impl Capabilities {
                 serde_json::from_str(env!("MODURL_GPU_CACHE_IDENTITY"))
                     .expect("build cache identity"),
             ),
+            cuda_matmul_tf32: cfg!(feature = "cuda").then(crate::optimization::cuda_matmul_tf32),
         }
     }
 
@@ -234,16 +237,21 @@ impl Capabilities {
 }
 
 pub(crate) fn list() {
-    println!("Run             Workload");
+    let width = WORKLOADS
+        .iter()
+        .map(|workload| workload.name.len())
+        .max()
+        .unwrap_or(0);
+    println!("{:<width$}  Workload", "Run");
     for workload in WORKLOADS {
         println!(
-            "{:<15} {}{}",
+            "{:<width$}  {}{}",
             workload.name,
             workload.description,
-            if workload.atari {
-                " (requires --rom)"
-            } else {
-                ""
+            match workload.algorithm {
+                "rnd" => " (requires --montezuma-rom)",
+                _ if workload.atari => " (requires --rom)",
+                _ => "",
             }
         );
     }
@@ -353,11 +361,7 @@ impl Worker<'_> {
                 if case.target == Target::Cuda {
                     command.args([
                         "--cuda-matmul-tf32",
-                        if crate::optimization::cuda_matmul_tf32() {
-                            "on"
-                        } else {
-                            "off"
-                        },
+                        if case.cuda_matmul_tf32 { "on" } else { "off" },
                     ]);
                 }
                 if !case.workload.atari {
@@ -397,6 +401,7 @@ struct Case<'a> {
     profile: Option<Value>,
     skip_reason: Option<String>,
     cache: Option<Status>,
+    cuda_matmul_tf32: bool,
 }
 
 impl Case<'_> {
@@ -465,6 +470,12 @@ impl Case<'_> {
             .map_err(|error| format!("{id}: {error}; see {}", log.display()))?;
         result["log"] = json!(log);
         result["worker_wall_seconds"] = json!(worker_wall_seconds);
+        if result["compile_error"].is_string() {
+            eprintln!(
+                "{id} ({label}): eager (compile unavailable); see {}",
+                log.display()
+            );
+        }
         if profile {
             self.profile = Some(phase_report(&result)?);
         } else {
@@ -641,8 +652,12 @@ fn write_report(
     println!("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |");
     let mut results = Vec::new();
     for case in cases {
+        let backend = match case.worker {
+            Worker::Rust(_) => case.target.backend(),
+            Worker::Python(_) => "torch",
+        };
         let mut result = json!({
-            "run": case.workload.name, "backend": case.target.backend(), "device": case.target,
+            "run": case.workload.name, "backend": backend, "device": case.target,
             "runner": case.worker.name(), "warmup_steps": case.workload.warmup_steps,
             "measured_steps": case.steps, "config": case.config, "samples": case.samples,
         });
@@ -651,10 +666,6 @@ fn write_report(
         }
         let runner = case.worker.name();
         let device = case.target.device();
-        let backend = match case.worker {
-            Worker::Rust(_) => case.target.backend(),
-            Worker::Python(_) => "torch",
-        };
         let workload = case.workload.name;
         let environments = &case.config["environments"];
         result["environments"] = environments.clone();
@@ -695,7 +706,6 @@ fn write_report(
                 "seconds": times, "transitions_per_second": sps, "modurl_speedup": speedup,
             });
         }
-        result["backend"] = json!(backend);
         if options.phases {
             result["profile"] = case.profile.clone().unwrap_or_else(|| json!({
                 "skip_reason": case.skip_reason.as_deref().unwrap_or("build does not support phase profiling")
@@ -738,7 +748,6 @@ fn write_report(
     let montezuma_rom_sha256 = options
         .montezuma_rom
         .as_ref()
-        .filter(|path| path.is_file())
         .map(|rom| fs::read(rom).map(|bytes| format!("{:x}", Sha256::digest(bytes))))
         .transpose()?;
     let build_paths: Vec<_> = builds
@@ -800,15 +809,28 @@ fn cpu_name() -> Option<String> {
 }
 
 pub(crate) fn run(options: Options) -> Result<()> {
+    let local = Capabilities::local();
+    let cuda_matmul_tf32 = local.cuda_matmul_tf32.unwrap_or(true);
     let mut builds = Vec::new();
     if options.frameworks.contains(&Framework::Modurl) {
         builds.push(Build {
             label: "modurl".into(),
             path: env::current_exe()?,
-            capabilities: Capabilities::local(),
+            capabilities: local,
         });
         for (label, path) in &options.compare {
-            builds.push(Build::compare(label.clone(), path)?);
+            let build = Build::compare(label.clone(), path)?;
+            if options.targets.contains(&Target::Cuda)
+                && build
+                    .capabilities
+                    .cuda_matmul_tf32
+                    .is_some_and(|tf32| tf32 != cuda_matmul_tf32)
+            {
+                eprintln!(
+                    "CUDA matmul TF32 differs for {label}; Python matches the primary ModuRL build"
+                );
+            }
+            builds.push(build);
         }
     }
     let mut groups = Vec::new();
@@ -838,6 +860,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
                         profile: None,
                         skip_reason: None,
                         cache: None,
+                        cuda_matmul_tf32,
                     };
                     case.skip_reason = case.worker.skip_reason(&case, &options);
                     group.push(case);

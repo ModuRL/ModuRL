@@ -2,6 +2,28 @@ use serde_json::Value;
 use std::process::Command;
 
 #[test]
+fn list_and_help_work_with_other_options() {
+    let list = Command::new(env!("CARGO_BIN_EXE_modurl-benches"))
+        .args(["--device", "cpu", "--list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let stdout = String::from_utf8(list.stdout).unwrap();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("rnd-montezuma-128  ")
+                && line.ends_with("(requires --montezuma-rom)"))
+    );
+    let help = Command::new(env!("CARGO_BIN_EXE_modurl-benches"))
+        .args(["--device", "cpu", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8(help.stdout).unwrap().contains("Usage:"));
+}
+
+#[test]
 fn rnd_reports_swept_batches_and_unsupported_arms_without_a_rom() {
     let output = Command::new(env!("CARGO_BIN_EXE_modurl-benches"))
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))

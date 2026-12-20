@@ -106,8 +106,14 @@ pub(crate) struct Options {
     pub(crate) output: Option<PathBuf>,
 }
 
+enum Invocation {
+    Help,
+    List,
+    Run(Box<Options>),
+}
+
 impl Options {
-    fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Self> {
+    fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Invocation> {
         let mut options = Self {
             workloads: Vec::new(),
             targets: Vec::new(),
@@ -131,6 +137,11 @@ impl Options {
         let mut algorithm = None;
         let mut runs = Vec::new();
         while let Some(flag) = arguments.next() {
+            match flag.as_str() {
+                "--help" | "-h" => return Ok(Invocation::Help),
+                "--list" => return Ok(Invocation::List),
+                _ => {}
+            }
             if flag == "--phases" {
                 options.phases = true;
                 continue;
@@ -139,50 +150,59 @@ impl Options {
                 options.trace_sync = true;
                 continue;
             }
-            let value = arguments
-                .next()
-                .ok_or_else(|| format!("missing value after {flag}"))?;
+            let mut value = || {
+                arguments
+                    .next()
+                    .ok_or_else(|| format!("missing value after {flag}"))
+            };
             match flag.as_str() {
-                "--algorithm" if algorithm.is_none() => algorithm = Some(value),
+                "--algorithm" if algorithm.is_none() => algorithm = Some(value()?),
                 "--algorithm" => return Err("--algorithm may only be specified once".into()),
-                "--run" => push_unique(&mut runs, value),
-                "--device" => push_unique(&mut options.targets, Target::parse(&value)?),
-                "--backend" if value == "native" => {}
-                "--backend" if value == "libtorch" => {
-                    return Err(
-                        "Burn 0.23 removed the LibTorch backend; use --backend native".into(),
-                    );
-                }
-                "--backend" => push_unique(&mut options.targets, Target::parse(&value)?),
+                "--run" => push_unique(&mut runs, value()?),
+                "--device" => push_unique(&mut options.targets, Target::parse(&value()?)?),
+                "--backend" => match value()?.as_str() {
+                    "native" => {}
+                    "libtorch" => {
+                        return Err(
+                            "Burn 0.23 removed the LibTorch backend; use --backend native".into(),
+                        );
+                    }
+                    backend => push_unique(&mut options.targets, Target::parse(backend)?),
+                },
                 "--framework" => {
+                    let value = value()?;
                     let framework = Framework::ALL
                         .into_iter()
                         .find(|framework| framework.name() == value)
                         .ok_or_else(|| format!("unknown framework: {value}"))?;
                     push_unique(&mut options.frameworks, framework);
                 }
-                "--rom" => options.rom = Some(value.into()),
-                "--montezuma-rom" => options.montezuma_rom = Some(value.into()),
+                "--rom" => options.rom = Some(value()?.into()),
+                "--montezuma-rom" => options.montezuma_rom = Some(value()?.into()),
                 "--num-envs" => {
-                    for count in value.split(',') {
+                    for count in value()?.split(',') {
                         push_unique(&mut options.num_envs, positive(&flag, count)?);
                     }
                 }
-                "--repeats" => options.repeats = positive(&flag, &value)?,
-                "--steps" => options.steps = Some(positive(&flag, &value)?),
-                "--threads" => options.threads = positive(&flag, &value)?,
-                "--python" => options.python = value.into(),
+                "--repeats" => options.repeats = positive(&flag, &value()?)?,
+                "--steps" => options.steps = Some(positive(&flag, &value()?)?),
+                "--threads" => options.threads = positive(&flag, &value()?)?,
+                "--python" => options.python = value()?.into(),
                 "--python-compile" => {
-                    options.python_compile = match value.as_str() {
+                    options.python_compile = match value()?.as_str() {
                         "on" => true,
                         "off" => false,
                         _ => return Err("--python-compile expects on or off".into()),
                     };
                 }
-                "--trace-dir" => options.trace_dir = Some(value.into()),
-                "--cache-dir" => options.cache_dir = (value != "off").then(|| value.into()),
-                "--output" => options.output = Some(value.into()),
+                "--trace-dir" => options.trace_dir = Some(value()?.into()),
+                "--cache-dir" => {
+                    let value = value()?;
+                    options.cache_dir = (value != "off").then(|| value.into());
+                }
+                "--output" => options.output = Some(value()?.into()),
                 "--compare" => {
+                    let value = value()?;
                     let (label, path) = value
                         .split_once('=')
                         .ok_or("--compare requires LABEL=PATH")?;
@@ -240,6 +260,11 @@ impl Options {
         {
             return Err(format!("ROM file does not exist: {}", path.display()).into());
         }
+        if let Some(path) = &options.montezuma_rom
+            && !path.is_file()
+        {
+            return Err(format!("Montezuma ROM file does not exist: {}", path.display()).into());
+        }
         if options.targets.is_empty() {
             options
                 .targets
@@ -281,7 +306,7 @@ impl Options {
                     .measured_steps(options.steps)?;
             }
         }
-        Ok(options)
+        Ok(Invocation::Run(Box::new(options)))
     }
 }
 
@@ -299,11 +324,10 @@ fn push_unique<T: Eq>(values: &mut Vec<T>, value: T) {
 }
 
 pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
-    let arguments: Vec<_> = arguments.into_iter().collect();
-    match arguments.as_slice() {
-        [flag] if flag == "--help" || flag == "-h" => print!("{HELP}"),
-        [flag] if flag == "--list" => runner::list(),
-        _ => return runner::run(Options::parse(arguments)?),
+    match Options::parse(arguments)? {
+        Invocation::Help => print!("{HELP}"),
+        Invocation::List => runner::list(),
+        Invocation::Run(options) => return runner::run(*options),
     }
     Ok(())
 }
@@ -313,10 +337,43 @@ mod tests {
     use super::*;
 
     fn parse<const N: usize>(arguments: [&str; N]) -> Result<Options> {
-        Options::parse(arguments.into_iter().map(str::to_owned))
+        let Invocation::Run(options) = Options::parse(arguments.into_iter().map(str::to_owned))?
+        else {
+            panic!("expected benchmark options");
+        };
+        Ok(*options)
     }
 
     const ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    #[test]
+    fn rejects_invalid_montezuma_rom_and_distinguishes_unknown_flags() {
+        assert!(
+            parse([
+                "--montezuma-rom",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/missing.bin")
+            ])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Montezuma ROM file does not exist")
+        );
+        assert!(parse(["--montezuma-rom", ROM]).is_ok());
+        assert!(
+            parse(["--unknown"])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unknown argument")
+        );
+        assert!(
+            parse(["--steps"])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("missing value")
+        );
+    }
 
     #[test]
     fn legacy_all_uses_each_algorithms_fixed_steps_and_warmup() {

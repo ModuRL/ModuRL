@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -92,15 +93,28 @@ fn path_identity(package: &Value) -> Value {
             .expect("path dependency manifest"),
     );
     let root = manifest.parent().expect("path dependency root");
-    let mut digest = Sha256::new();
-    hash_path(root, manifest, &mut digest);
+    let mut paths = BTreeSet::from([manifest.to_path_buf()]);
     for target in package["targets"]
         .as_array()
         .expect("Cargo package targets")
     {
         let source = PathBuf::from(target["src_path"].as_str().expect("target source path"));
         let base = source.parent().expect("target source directory");
-        hash_path(root, if base == root { &source } else { base }, &mut digest);
+        paths.insert(if base == root {
+            source
+        } else {
+            base.to_path_buf()
+        });
+    }
+    let mut digest = Sha256::new();
+    for path in &paths {
+        if !path
+            .ancestors()
+            .skip(1)
+            .any(|parent| paths.contains(parent))
+        {
+            hash_path(root, path, &mut digest);
+        }
     }
     let revision = git_output(root, &["rev-parse", "HEAD"]);
     if revision.is_some() {
