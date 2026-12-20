@@ -59,7 +59,8 @@ def parse_args() -> argparse.Namespace:
         interval = args.config["rollout_size"] if args.algorithm == "ppo" else args.config["policy_delay"]
     else:
         defaults = {"ppo": (40960, 40960), "dqn": (4096, 80004), "rnd": (16384, 16384)}[args.algorithm]
-        interval = args.config.get("rollout_size", 4)
+        interval = (args.config["update_frequency"] if args.algorithm == "dqn"
+                    else args.config["rollout_size"])
         if args.rom is None or not args.rom.is_file():
             parser.error(f"provide a local {args.config['environment']} ROM with --rom (got {args.rom})")
         args.rom = args.rom.resolve()
@@ -75,6 +76,8 @@ def parse_args() -> argparse.Namespace:
                          and (args.num_envs is not None or args.algorithm == "rnd") else "spawn")
     args.steps = defaults[0] if args.steps is None else args.steps
     args.warmup_steps = defaults[1]
+    if args.algorithm == "dqn":
+        args.warmup_steps = (args.warmup_steps + interval - 1) // interval * interval
     if args.threads < 1 or args.steps < 1 or args.steps % interval:
         parser.error(f"--threads must be positive; --steps must be a positive multiple of {interval}")
     return args
@@ -251,9 +254,14 @@ class MatchedPPO(PPO):
 class MatchedDQN(DQN):
     """Uses MSE without gradient clipping and an absolute transition epsilon schedule."""
 
+    epsilon_annealing_steps = WORKLOADS["dqn"]["epsilon_annealing_steps"]
+
     def _on_step(self) -> None:
         self._n_calls += 1
-        self.exploration_rate = epsilon(self.num_timesteps)
+        if self.num_timesteps % self.target_update_interval == 0:
+            self.q_net_target.load_state_dict(self.q_net.state_dict())
+        self.exploration_rate = epsilon(self.num_timesteps, self.exploration_initial_eps,
+                                        self.exploration_final_eps, self.epsilon_annealing_steps)
 
     def loss(self, observations, actions, next_observations, rewards, dones):
         return dqn_loss(self.q_net, self.q_net_target, self.gamma,
@@ -270,8 +278,6 @@ class MatchedDQN(DQN):
             loss.backward()
             self.policy.optimizer.step()
             self.benchmark_updates = getattr(self, "benchmark_updates", 0) + 1
-        if self.num_timesteps % self.target_update_interval == 0:
-            self.q_net_target.load_state_dict(self.q_net.state_dict())
         self._n_updates += gradient_steps
 
 
@@ -282,8 +288,8 @@ def dqn_loss(online, target, gamma, observations, actions, next_observations, re
     return nn.functional.mse_loss(predictions, targets)
 
 
-def epsilon(timestep: int) -> float:
-    return 1.0 - 0.99 * min(timestep / 1_000_000, 1.0)
+def epsilon(timestep: int, initial: float, final: float, annealing_steps: int) -> float:
+    return initial - (initial - final) * min(timestep / annealing_steps, 1.0)
 
 
 def assert_parameter_count(model: nn.Module, config: dict) -> None:
@@ -332,6 +338,7 @@ def make_sb3_runner(args, device, compiler=None):
                            target_update_interval=config["target_update_interval"],
                            exploration_initial_eps=config["epsilon_initial"], exploration_final_eps=config["epsilon_final"],
                            replay_buffer_class=AlignedReplayBuffer, policy_kwargs=policy, **common)
+        model.epsilon_annealing_steps = config["epsilon_annealing_steps"]
         assert_parameter_count(model.q_net, config)
         if compiler:
             compiler.method(model.q_net)
@@ -496,6 +503,7 @@ def make_cleanrl_ppo_runner(args, device, compiler=None):
 
     if compiler:
         loss_for = compiler.function(loss_for)
+    loss_for = instrument(timer, "learner_forward", loss_for)
 
     def learn(advantages, returns):
         flat_obs = observations.flatten(0, 1)
@@ -512,7 +520,6 @@ def make_cleanrl_ppo_runner(args, device, compiler=None):
             nn.utils.clip_grad_norm_(model.parameters(), config["max_gradient_norm"])
             optimizer.step()
 
-        batch_loss = instrument(timer, "learner_forward", batch_loss)
         update = instrument(timer, "learner_backward_optimizer", update)
         indices = np.arange(rollout_size)
         for _ in range(config["ppo_epochs"]):
@@ -611,7 +618,8 @@ def make_cleanrl_dqn_runner(args, device, compiler=None):
             greedy_action()
         for _ in range(steps):
             total_steps += 1
-            if random.random() < epsilon(total_steps - 1):
+            if random.random() < epsilon(total_steps - 1, config["epsilon_initial"],
+                                         config["epsilon_final"], config["epsilon_annealing_steps"]):
                 action = env.action_space.sample()
             else:
                 action = greedy_action()
@@ -675,7 +683,10 @@ def run_benchmark(args, device, compiler):
             if actor_updates != args.steps // args.config["policy_delay"]:
                 raise ValueError(f"unexpected actor update count: {actor_updates}")
         else:
-            expected_updates = args.steps // args.config["update_frequency"]
+            frequency = args.config["update_frequency"]
+            before = max(args.warmup_steps, args.config["training_start"]) // frequency
+            after = (args.warmup_steps + args.steps) // frequency
+            expected_updates = max(0, after - before)
         if (args.run or args.algorithm == "rnd") and model.num_timesteps != args.warmup_steps + args.steps:
             raise ValueError("runner collected a different number of measured transitions")
         if optimizer_steps != expected_updates:

@@ -64,6 +64,7 @@ Use `--framework modurl`, `--framework sb3`, or `--framework cleanrl` to select 
 The default runs all three frameworks, with five fresh-process samples each and a rotating order between repeats.
 `--algorithm all` runs both workloads sequentially and includes both in the report.
 DQN's 1,000,000-transition replay keeps U8 `[4, 84, 84]` frame stacks in CPU memory, about 26 GiB per runner process before other overhead. Make sure that much RAM is free before running `--algorithm dqn` or `--algorithm all`.
+All DQN arms copy the target on the configured transition interval. At a transition that also trains, SB3 copies before training via its collection hook; ModuRL and CleanRL copy after training.
 `--steps` sets measured transitions, `--repeats` sets samples, and `--threads` sets tensor compute threads.
 PPO still uses 32 environment workers when `--threads 1` is selected.
 PPO `--steps` must be a positive multiple of 4,096 transitions.

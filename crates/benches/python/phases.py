@@ -45,3 +45,6 @@ def instrument_sb3(timer, model, ppo=False):
         model.collect_rollouts = timer.wrap("rollout", model.collect_rollouts)
         buffer = model.rollout_buffer
         buffer.compute_returns_and_advantage = timer.wrap("advantage", buffer.compute_returns_and_advantage)
+        predict = model.policy.predict_values
+        bootstrap = timer.wrap("advantage", predict)
+        model.policy.predict_values = lambda obs: bootstrap(obs) if buffer.full else predict(obs)

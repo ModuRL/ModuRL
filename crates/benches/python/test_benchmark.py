@@ -8,7 +8,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 import benchmark
 from compilation import Compilation, CompileUnavailable, configure_tf32, run_with_compilation
 from rnd import Distillation
-from phases import PhaseTimer
+from phases import PhaseTimer, instrument_sb3
 
 
 class ByteGym(gym.Env):
@@ -150,6 +150,53 @@ class BenchmarkTests(unittest.TestCase):
         finally:
             handle.remove()
             env.close()
+
+    def test_sb3_dqn_copies_targets_at_non_training_steps(self):
+        config = dict(benchmark.WORKLOADS["dqn"], replay_capacity=24, training_start=4,
+                      batch_size=4, update_frequency=4, target_update_interval=3,
+                      epsilon_annealing_steps=12)
+        args = SimpleNamespace(config=config, algorithm="dqn", run=None, rom=None)
+        with patch.object(benchmark, "environment_factory", return_value=ByteGym):
+            run, close, _, model = benchmark.make_sb3_runner(args, torch.device("cpu"))
+        copied_at = []
+        load = model.q_net_target.load_state_dict
+
+        def copy_target(state):
+            copied_at.append(model.num_timesteps)
+            return load(state)
+
+        try:
+            with patch.object(model.q_net_target, "load_state_dict", side_effect=copy_target):
+                run(8)
+            self.assertEqual(copied_at, [3, 6])
+            self.assertEqual(model.benchmark_updates, 1)
+            self.assertAlmostEqual(model.exploration_rate, 0.34)
+        finally:
+            close()
+
+    def test_sb3_only_final_rollout_bootstrap_moves_into_advantage(self):
+        calls = []
+
+        class Timer:
+            def wrap(self, phase, function):
+                def timed(*args, **kwargs):
+                    calls.append(phase)
+                    return function(*args, **kwargs)
+                return timed
+
+        buffer = SimpleNamespace(full=False, compute_returns_and_advantage=lambda: None)
+        model = SimpleNamespace(
+            rollout_buffer=buffer, policy=SimpleNamespace(predict_values=lambda obs: obs),
+            get_env=lambda: SimpleNamespace(step=lambda: None),
+            train=lambda: None, collect_rollouts=lambda: None,
+        )
+        instrument_sb3(Timer(), model, ppo=True)
+        self.assertEqual(model.policy.predict_values("terminal"), "terminal")
+        self.assertEqual(calls, [])
+        buffer.full = True
+        self.assertEqual(model.policy.predict_values("last observation"), "last observation")
+        buffer.compute_returns_and_advantage()
+        self.assertEqual(calls, ["advantage", "advantage"])
 
     def test_cleanrl_models_accept_only_native_bytes(self):
         for model, config in [(benchmark.CleanRLPPOModel(ByteGym.observation_space), benchmark.WORKLOADS["ppo"]),
