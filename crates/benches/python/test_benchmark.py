@@ -165,6 +165,43 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 model.encoder(observation.float())
 
+    def test_off_policy_compiled_losses_are_warmed_up(self):
+        class GraphCheck(Compilation):
+            def backend(self, graph, inputs):
+                self.assert_warmup()
+                return graph.forward
+
+            def assert_warmup(self):
+                if self.measuring:
+                    raise AssertionError("loss recompiled after warmup")
+                self.graphs += 1
+
+        for framework in ("sb3", "cleanrl"):
+            for algorithm in ("dqn", "td3"):
+                with self.subTest(framework=framework, algorithm=algorithm):
+                    name = "td3-pendulum" if algorithm == "td3" else None
+                    config = benchmark.WORKLOADS[name or algorithm].copy()
+                    if algorithm == "dqn":
+                        config.update(replay_capacity=24, training_start=4, batch_size=4)
+                    args = SimpleNamespace(config=config, run=name, rom=None,
+                                           algorithm=algorithm, framework=framework)
+                    compiler = GraphCheck()
+                    with patch.object(benchmark, "environment_factory", return_value=ByteGym):
+                        factory = (benchmark.make_td3_runner if algorithm == "td3" else
+                                   benchmark.make_sb3_runner if framework == "sb3" else
+                                   benchmark.make_cleanrl_dqn_runner)
+                        run, close, _, model = factory(args, torch.device("cpu"), compiler)
+                    try:
+                        warmup = config["warmup_steps"] if algorithm == "td3" else 12
+                        run(warmup)
+                        self.assertGreaterEqual(compiler.graphs, 3 if algorithm == "td3" else 2)
+                        before = model.benchmark_updates
+                        compiler.measuring = True
+                        run(2 if algorithm == "td3" else 4)
+                        self.assertEqual(model.benchmark_updates - before, 2 if algorithm == "td3" else 1)
+                    finally:
+                        close()
+
     def test_classic_rollouts_and_replay_resume_after_warmup(self):
         device = torch.device("cpu")
         for name in ("ppo-cartpole", "td3-pendulum"):

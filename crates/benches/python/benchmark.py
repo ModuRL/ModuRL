@@ -255,15 +255,17 @@ class MatchedDQN(DQN):
         self._n_calls += 1
         self.exploration_rate = epsilon(self.num_timesteps)
 
+    def loss(self, observations, actions, next_observations, rewards, dones):
+        return dqn_loss(self.q_net, self.q_net_target, self.gamma,
+                        observations, actions, next_observations, rewards, dones)
+
     def train(self, gradient_steps: int, batch_size: int = 100) -> None:
         self.policy.set_training_mode(True)
         self._update_learning_rate(self.policy.optimizer)
         for _ in range(gradient_steps):
             batch = self.replay_buffer.sample(batch_size)
-            with torch.no_grad():
-                target = batch.rewards + (1 - batch.dones) * self.gamma * self.q_net_target(batch.next_observations).max(1, keepdim=True).values
-            predictions = self.q_net(batch.observations).gather(1, batch.actions.long())
-            loss = nn.functional.mse_loss(predictions, target)
+            loss = self.loss(batch.observations, batch.actions, batch.next_observations,
+                             batch.rewards, batch.dones)
             self.policy.optimizer.zero_grad()
             loss.backward()
             self.policy.optimizer.step()
@@ -271,6 +273,13 @@ class MatchedDQN(DQN):
         if self.num_timesteps % self.target_update_interval == 0:
             self.q_net_target.load_state_dict(self.q_net.state_dict())
         self._n_updates += gradient_steps
+
+
+def dqn_loss(online, target, gamma, observations, actions, next_observations, rewards, dones):
+    with torch.no_grad():
+        targets = rewards + (1 - dones) * gamma * target(next_observations).max(1, keepdim=True).values
+    predictions = online(observations).gather(1, actions.long())
+    return nn.functional.mse_loss(predictions, targets)
 
 
 def epsilon(timestep: int) -> float:
@@ -317,20 +326,24 @@ def make_sb3_runner(args, device, compiler=None):
             )
     else:
         envs = DummyVecEnv([environment_factory(args.rom, 0, config)])
-        model = MatchedDQN(ByteDQNPolicy, envs, buffer_size=config["replay_capacity"], batch_size=32,
-                           learning_starts=config["training_start"], train_freq=(4, "step"), gradient_steps=1,
-                           target_update_interval=1000, exploration_initial_eps=1.0, exploration_final_eps=0.01,
+        model = MatchedDQN(ByteDQNPolicy, envs, buffer_size=config["replay_capacity"],
+                           batch_size=config["batch_size"], learning_starts=config["training_start"],
+                           train_freq=(config["update_frequency"], "step"), gradient_steps=1,
+                           target_update_interval=config["target_update_interval"],
+                           exploration_initial_eps=config["epsilon_initial"], exploration_final_eps=config["epsilon_final"],
                            replay_buffer_class=AlignedReplayBuffer, policy_kwargs=policy, **common)
         assert_parameter_count(model.q_net, config)
         if compiler:
             compiler.method(model.q_net)
-            compiler.method(model.q_net_target)
+            compiler.method(model, "loss")
     instrument_sb3(getattr(args, "phase_timer", None), model, ppo=args.algorithm == "ppo")
     first_call = True
 
     def run(steps):
         nonlocal first_call
         model.learn(total_timesteps=steps, reset_num_timesteps=first_call, log_interval=None)
+        if first_call and compiler and args.algorithm == "dqn":
+            model.predict(model._last_obs, deterministic=True)
         first_call = False
 
     return run, envs.close, f"{importlib.metadata.version('stable-baselines3')} (adapted)", model
@@ -555,17 +568,16 @@ def make_cleanrl_ppo_runner(args, device, compiler=None):
 
 
 def make_cleanrl_dqn_runner(args, device, compiler=None):
-    config = WORKLOADS["dqn"]
+    config = args.config
     env = environment_factory(args.rom, 0, config)()
     online = CleanRLDQNModel(env.observation_space).to(device)
     target = CleanRLDQNModel(env.observation_space).to(device)
     target.load_state_dict(online.state_dict())
     assert_parameter_count(online, config)
-    optimizer = torch.optim.Adam(online.parameters(), lr=1e-4, eps=1e-8)
+    optimizer = torch.optim.Adam(online.parameters(), lr=config["learning_rate"], eps=config["adam_epsilon"])
     online.benchmark_updates = 0
     if compiler:
         compiler.method(online)
-        compiler.method(target)
     replay = AlignedReplayBuffer(config["replay_capacity"], action_space=env.action_space, observation_space=env.observation_space, device=device)
     observation, _ = env.reset(seed=SEED)
     total_steps = 0
@@ -573,12 +585,19 @@ def make_cleanrl_dqn_runner(args, device, compiler=None):
     env_step = instrument(timer, "env_step", env.step)
     env_reset = instrument(timer, "env_step", env.reset)
 
-    def learn():
-        batch = replay.sample(32)
+    def greedy_action():
         with torch.no_grad():
-            targets = batch.rewards + (1 - batch.dones) * 0.99 * target(batch.next_observations).max(1, keepdim=True).values
-        predictions = online(batch.observations).gather(1, batch.actions.long())
-        loss = nn.functional.mse_loss(predictions, targets)
+            return int(online(torch.as_tensor(observation[None], device=device)).argmax(1).item())
+
+    def loss_for(observations, actions, next_observations, rewards, dones):
+        return dqn_loss(online, target, config["gamma"], observations, actions, next_observations, rewards, dones)
+
+    if compiler:
+        loss_for = compiler.function(loss_for)
+
+    def learn():
+        batch = replay.sample(config["batch_size"])
+        loss = loss_for(batch.observations, batch.actions, batch.next_observations, batch.rewards, batch.dones)
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
@@ -588,22 +607,23 @@ def make_cleanrl_dqn_runner(args, device, compiler=None):
 
     def run(steps):
         nonlocal observation, total_steps
+        if compiler and total_steps == 0:
+            greedy_action()
         for _ in range(steps):
             total_steps += 1
             if random.random() < epsilon(total_steps - 1):
                 action = env.action_space.sample()
             else:
-                with torch.no_grad():
-                    action = int(online(torch.as_tensor(observation[None], device=device)).argmax(1).item())
+                action = greedy_action()
             next_observation, reward, terminated, truncated, _ = env_step(action)
             replay.add(observation[None], next_observation[None], np.asarray([action]), np.asarray([reward]),
                        np.asarray([terminated or truncated]), [{"TimeLimit.truncated": truncated and not terminated}])
             observation = next_observation
             if terminated or truncated:
                 observation, _ = env_reset()
-            if total_steps > 80000 and total_steps % 4 == 0:
+            if total_steps > config["training_start"] and total_steps % config["update_frequency"] == 0:
                 learn()
-            if total_steps % 1000 == 0:
+            if total_steps % config["target_update_interval"] == 0:
                 target.load_state_dict(online.state_dict())
 
     return run, env.close, "cleanrl/dqn_atari.py@e421c2e5 (adapted)", online

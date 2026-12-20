@@ -39,6 +39,47 @@ class MatchedTD3(TD3):
             return actions, actions
         return super()._sample_action(learning_starts, action_noise, n_envs)
 
+    def critic_loss(self, observations, actions, next_observations, rewards, dones, discounts):
+        with torch.no_grad():
+            noise = actions.clone().normal_(0, self.target_policy_noise)
+            noise = noise.clamp(-self.target_noise_clip, self.target_noise_clip)
+            next_actions = (self.actor_target(next_observations) + noise).clamp(-1, 1)
+            next_q = torch.cat(self.critic_target(next_observations, next_actions), dim=1)
+            target = rewards + (1 - dones) * discounts * next_q.min(dim=1, keepdim=True).values
+        return sum(nn.functional.mse_loss(q, target) for q in self.critic(observations, actions))
+
+    def actor_loss(self, observations):
+        return -self.critic.q1_forward(observations, self.actor(observations)).mean()
+
+    def train(self, gradient_steps: int, batch_size: int = 100) -> None:
+        self.policy.set_training_mode(True)
+        self._update_learning_rate([self.actor.optimizer, self.critic.optimizer])
+        actor_losses, critic_losses = [], []
+        for _ in range(gradient_steps):
+            self._n_updates += 1
+            batch = self.replay_buffer.sample(batch_size, env=self._vec_normalize_env)
+            discounts = batch.discounts if batch.discounts is not None else self.gamma
+            critic_loss = self.critic_loss(batch.observations, batch.actions, batch.next_observations,
+                                           batch.rewards, batch.dones, discounts)
+            critic_losses.append(critic_loss.item())
+            self.critic.optimizer.zero_grad()
+            critic_loss.backward()
+            self.critic.optimizer.step()
+            if self._n_updates % self.policy_delay == 0:
+                actor_loss = self.actor_loss(batch.observations)
+                actor_losses.append(actor_loss.item())
+                self.actor.optimizer.zero_grad()
+                actor_loss.backward()
+                self.actor.optimizer.step()
+                polyak_update(self.critic.parameters(), self.critic_target.parameters(), self.tau)
+                polyak_update(self.actor.parameters(), self.actor_target.parameters(), self.tau)
+                polyak_update(self.critic_batch_norm_stats, self.critic_batch_norm_stats_target, 1.0)
+                polyak_update(self.actor_batch_norm_stats, self.actor_batch_norm_stats_target, 1.0)
+        self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
+        if actor_losses:
+            self.logger.record("train/actor_loss", np.mean(actor_losses))
+        self.logger.record("train/critic_loss", np.mean(critic_losses))
+
 
 def environment(config):
     env = gym.make(config["environment"], max_episode_steps=config["max_episode_steps"])
@@ -72,9 +113,9 @@ def make_sb3_td3_runner(config, device, timer=None, compiler=None):
     check_parameters(config, model.actor, model.critic)
     first = True
     if compiler:
-        for network in (model.actor, model.actor_target, model.critic, model.critic_target):
-            compiler.method(network)
-        compiler.method(model.critic, "q1_forward")
+        compiler.method(model.actor)
+        compiler.method(model, "critic_loss")
+        compiler.method(model, "actor_loss")
     instrument_sb3(timer, model)
 
     def run(steps):
@@ -111,8 +152,7 @@ def make_cleanrl_td3_runner(config, device, timer=None, compiler=None):
     model = CleanRLTD3(config).to(device)
     check_parameters(config, model.actor, model.critics)
     if compiler:
-        for network in (model.actor, model.actor_target, *model.critics, *model.critic_targets):
-            compiler.method(network)
+        compiler.method(model.actor)
     actor_optimizer = torch.optim.Adam(model.actor.parameters(), lr=config["learning_rate"],
                                        eps=config["adam_epsilon"])
     critic_optimizer = torch.optim.Adam(model.critics.parameters(), lr=config["learning_rate"],
@@ -122,25 +162,36 @@ def make_cleanrl_td3_runner(config, device, timer=None, compiler=None):
     env_step = instrument(timer, "env_step", env.step)
     env_reset = instrument(timer, "env_step", env.reset)
 
-    def learn():
-        batch = replay.sample(config["batch_size"])
+    def critic_loss_for(observations, actions, next_observations, rewards, dones):
         with torch.no_grad():
             noise_clip = config["target_noise_clip"]
-            noise = (torch.randn_like(batch.actions) * config["target_policy_noise"]).clamp(-noise_clip, noise_clip)
-            next_actions = (model.actor_target(batch.next_observations) + noise).clamp(-limit, limit)
-            next_inputs = torch.cat((batch.next_observations, next_actions), dim=1)
+            noise = (torch.randn_like(actions) * config["target_policy_noise"]).clamp(-noise_clip, noise_clip)
+            next_actions = (model.actor_target(next_observations) + noise).clamp(-limit, limit)
+            next_inputs = torch.cat((next_observations, next_actions), dim=1)
             next_q = torch.minimum(*(critic(next_inputs) for critic in model.critic_targets))
-            target = batch.rewards + (1 - batch.dones) * config["gamma"] * next_q
-        inputs = torch.cat((batch.observations, batch.actions), dim=1)
-        critic_loss = sum(nn.functional.mse_loss(critic(inputs), target) for critic in model.critics)
+            target = rewards + (1 - dones) * config["gamma"] * next_q
+        inputs = torch.cat((observations, actions), dim=1)
+        return sum(nn.functional.mse_loss(critic(inputs), target) for critic in model.critics)
+
+    def actor_loss_for(observations):
+        actor_inputs = torch.cat((observations, model.actor(observations)), dim=1)
+        return -model.critics[0](actor_inputs).mean()
+
+    if compiler:
+        critic_loss_for = compiler.function(critic_loss_for)
+        actor_loss_for = compiler.function(actor_loss_for)
+
+    def learn():
+        batch = replay.sample(config["batch_size"])
+        critic_loss = critic_loss_for(batch.observations, batch.actions, batch.next_observations,
+                                      batch.rewards, batch.dones)
         critic_optimizer.zero_grad()
         critic_loss.backward()
         critic_optimizer.step()
         model.benchmark_updates += 1
 
         if model.benchmark_updates % config["policy_delay"] == 0:
-            actor_inputs = torch.cat((batch.observations, model.actor(batch.observations)), dim=1)
-            actor_loss = -model.critics[0](actor_inputs).mean()
+            actor_loss = actor_loss_for(batch.observations)
             actor_optimizer.zero_grad()
             actor_loss.backward()
             actor_optimizer.step()

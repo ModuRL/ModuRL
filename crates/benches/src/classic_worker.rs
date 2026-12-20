@@ -93,14 +93,14 @@ fn ppo(
     let environments = (0..config.environments)
         .map(|index| CartPoleV1::builder().seed(cfg.seed + index as u64).build())
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut env = phases::Environment(
-        DeviceMultiGymWrapper::new(
+    let mut env = DeviceMultiGymWrapper::new(
+        phases::Environment(
             VectorizedGymWrapper::new(environments)?,
-            Device::flex(),
-            device.clone(),
+            phases::ENV_STEP,
+            profile,
         ),
-        phases::ENV_STEP,
-        profile,
+        Device::flex(),
+        device.clone(),
     );
     let network = |outputs, gain| {
         MLP::builder()
@@ -269,14 +269,10 @@ fn td3(
         },
         config.max_episode_steps,
     )?;
-    let mut env = phases::Environment(
-        DeviceMultiGymWrapper::new(
-            VectorizedGymWrapper::from(gym),
-            Device::flex(),
-            device.clone(),
-        ),
-        phases::ENV_STEP,
-        profile,
+    let mut env = DeviceMultiGymWrapper::new(
+        phases::Environment(VectorizedGymWrapper::from(gym), phases::ENV_STEP, profile),
+        Device::flex(),
+        device.clone(),
     );
     let actor = MLP::builder()
         .input_size(cfg.observation_shape[0])

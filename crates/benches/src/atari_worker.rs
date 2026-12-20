@@ -28,6 +28,7 @@ const PPO_ENV_COUNT: usize = 32;
 #[cfg(test)]
 const PPO_ROLLOUT_SIZE: usize = PPO_ENV_COUNT * 128;
 const DQN_REPLAY_CAPACITY: usize = 1_000_000;
+#[cfg(test)]
 const DQN_TRAINING_START: usize = 80_000;
 
 #[derive(Debug)]
@@ -221,10 +222,10 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         atari::FrameObservationSpace,
         action_space.clone(),
     ))?;
-    let mut envs = phases::Environment(
-        DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone()),
-        phases::ENV_STEP,
-        args.phases,
+    let mut envs = DeviceMultiGymWrapper::new(
+        phases::Environment(envs, phases::ENV_STEP, args.phases),
+        Device::flex(),
+        device.clone(),
     );
     if args.algorithm == "rnd" {
         let envs = RndMultiGymWrapper::builder()
@@ -233,7 +234,7 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .predictor_network(rnd::Network::new(device, true)?)
             .optimizer(
                 AdamWConfig::new()
-                    .with_epsilon(1e-5)
+                    .with_epsilon(args.config["adam_epsilon"].as_f64().unwrap() as f32)
                     .with_weight_decay(0.0)
                     .init(),
             )
@@ -243,7 +244,7 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .gamma_intrinsic(args.config["intrinsic_gamma"].as_f64().unwrap())
             .update_interval(args.config["rnd_update_interval"].as_u64().unwrap() as usize)
             .update_proportion(args.config["rnd_update_proportion"].as_f64().unwrap())
-            .gradient_clip(0.5)
+            .gradient_clip(args.config["max_gradient_norm"].as_f64().unwrap())
             .build()?;
         let mut envs = phases::Environment(envs, phases::RND, args.phases);
         return train_ppo(args, device, action_count, &mut envs);
@@ -282,7 +283,7 @@ where
         config["trainable_parameters"].as_u64().unwrap() as usize
     );
     let optimizer = AdamWConfig::new()
-        .with_epsilon(1e-5)
+        .with_epsilon(config["adam_epsilon"].as_f64().unwrap() as f32)
         .with_weight_decay(0.0)
         .init();
     let networks = SharedPPONetwork::builder()
@@ -302,14 +303,16 @@ where
             .network_info(networks)
             .batch_size(config["rollout_size"].as_u64().unwrap() as usize)
             .mini_batch_size(config["mini_batch_size"].as_u64().unwrap() as usize)
-            .num_epochs(4)
+            .num_epochs(config["ppo_epochs"].as_u64().unwrap() as usize)
             .gamma(config["gamma"].as_f64().unwrap())
-            .advantage_estimator(GAE::new(0.95).unwrap())
-            .clip_range(ConstantSchedule::new(0.1))
+            .advantage_estimator(GAE::new(config["gae_lambda"].as_f64().unwrap())?)
+            .clip_range(ConstantSchedule::new(
+                config["clip_range"].as_f64().unwrap(),
+            ))
             .clip_value_loss(true)
             .vf_coef(config["value_coefficient"].as_f64().unwrap())
             .ent_coef(config["entropy_coefficient"].as_f64().unwrap())
-            .gradient_clip(0.5)
+            .gradient_clip(config["max_gradient_norm"].as_f64().unwrap())
             .training_horizon(args.warmup_steps + args.steps)
             .build(),
     )?;
@@ -329,16 +332,17 @@ where
 }
 
 fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
+    let config = &args.config;
     let envs = debug_result(VectorizedGymWrapper::new(vec![atari::make_atari_env(
         args.rom.clone(),
         SEED as i32,
         108_000,
         false,
     )]))?;
-    let mut envs = phases::Environment(
-        DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone()),
-        phases::ENV_STEP,
-        args.phases,
+    let mut envs = DeviceMultiGymWrapper::new(
+        phases::Environment(envs, phases::ENV_STEP, args.phases),
+        Device::flex(),
+        device.clone(),
     );
     if envs.action_space().get_possible_values() != 4 {
         return Err("Breakout requires its four-action minimal action set".into());
@@ -354,7 +358,7 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         updates: 0,
     };
     let optimizer = AdamWConfig::new()
-        .with_epsilon(1e-8)
+        .with_epsilon(config["adam_epsilon"].as_f64().unwrap() as f32)
         .with_weight_decay(0.0)
         .init();
     let mut agent = debug_result(
@@ -364,13 +368,13 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .online_q_network(online)
             .logger(&mut logger)
             .optimizer(optimizer)
-            .learning_rate(1e-4)
+            .learning_rate(config["learning_rate"].as_f64().unwrap())
             .replay_capacity(DQN_REPLAY_CAPACITY)
-            .batch_size(32)
-            .training_start(DQN_TRAINING_START + 1)
-            .update_frequency(4)
-            .target_update_interval(1_000)
-            .gamma(0.99)
+            .batch_size(config["batch_size"].as_u64().unwrap() as usize)
+            .training_start(config["training_start"].as_u64().unwrap() as usize + 1)
+            .update_frequency(config["update_frequency"].as_u64().unwrap() as usize)
+            .target_update_interval(config["target_update_interval"].as_u64().unwrap() as usize)
+            .gamma(config["gamma"].as_f64().unwrap())
             .training_horizon(horizon)
             .epsilon_schedule(move |progress: f64| {
                 1.0 - 0.99 * (progress * horizon as f64 / 1_000_000.0).min(1.0)

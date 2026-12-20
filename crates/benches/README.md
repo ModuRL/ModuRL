@@ -49,7 +49,7 @@ Each sample runs in a fresh process, one sample at a time. Runner order and work
 The scenarios share [workloads.json](workloads.json). The manager checks the reported configuration, measured/warmup transitions and update counts; TD3 also checks delayed actor updates. Counts are update rounds (one TD3 round optimizes both critics). The table shows arithmetic means and sample standard deviations for elapsed seconds and transitions/s; with one sample SD is unavailable. Speedup is runner median time divided by ModuRL median time for the same workload and target. JSON preserves the individual samples and additional statistics.
 
 The CartPole model and loop adapt [CleanRL's `ppo.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/ppo.py): four environments, 128 steps each, four minibatches and four epochs. We use a constant learning rate, terminal-value bootstrapping, and the same clipped value objective across all three implementations.
-Pendulum adapts [CleanRL's `td3_continuous_action.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/td3_continuous_action.py). It keeps the two 256-wide layers, batch size 256 and policy delay two, but shortens replay fill and training. All arms learn in normalized `[-1, 1]` action coordinates (the environment sees torque in `[-2, 2]`), sample without replacement and bootstrap through time limits. The first critic update uses the last random collection action. The Python TD3 and PPO MLPs run eagerly.
+Pendulum adapts [CleanRL's `td3_continuous_action.py`](https://github.com/vwxyzjn/cleanrl/blob/e421c2e50b81febf639fced51a69e2602593d50d/cleanrl/td3_continuous_action.py). It keeps the two 256-wide layers, batch size 256 and policy delay two, but shortens replay fill and training. All arms learn in normalized `[-1, 1]` action coordinates (the environment sees torque in `[-2, 2]`), sample without replacement and bootstrap through time limits. The first critic update uses the last random collection action.
 Frameworks keep their own environment implementation, RNG, tensor kernels, and optimizer plumbing, so seeded trajectories and model weights need not match.
 
 ## Breakout comparison
@@ -80,7 +80,8 @@ The Metal arm uses WGPU pinned to Metal/MSL; there is no separate generic WGPU a
 CubeCL defaults to balanced tuning effort. CPU Flex does not use CubeCL fusion or autotuning.
 
 SB3 and CleanRL default to PyTorch Inductor for the policy, value, Q and RND networks
-used by each workload, including PPO loss computation. Forward and backward graphs
+used by each workload, including PPO loss, DQN loss and targets, and TD3 actor
+and critic losses and targets. Forward and backward graphs
 are warmed up outside timing. PPO uses fixed-size training minibatches; variable-size
 CleanRL terminal-value inference stays eager. If compilation fails (for example, no
 C++ compiler or CUDA-compatible Triton), or a new graph is requested after warmup,
@@ -89,7 +90,8 @@ reason in JSON. Use `--python-compile off` to request eager explicitly.
 
 JSON records each sample's fusion, autotuning and TF32 settings. CUDA permits TF32
 convolution in both implementations; PyTorch CUDA matmul follows the local worker's
-CubeK matmul setting (allowed by default). These flags permit reduced precision where
+CubeK matmul setting advertised by the primary ModuRL build (allowed by default).
+An alternate `--compare` build may use a different setting. These flags permit reduced precision where
 supported; they do not guarantee identical kernel choices.
 
 ### Persistent ModuRL GPU cache
@@ -130,7 +132,7 @@ cargo run --locked --release -p modurl-benches --features tracing -- --run ppo-c
 
 The manager runs one additional fresh-process profile per case **after** the headline throughput samples. Phase shares use that profile's elapsed time, not the unfenced benchmark time. The phase rows are exclusive; `other` is unclassified time, including overhead from synchronization and the profiler itself. The JSON report stores the profile separately from ordinary samples. `--trace-dir` and `--phases` cannot be combined.
 
-PPO reports `env_step`, `rollout` (policy inference plus collection bookkeeping), `advantage`, `learner_forward`, `learner_backward_optimizer`, and remaining learner work in `learner_other`. Montezuma also reports `rnd` (intrinsic reward plus predictor update). DQN and TD3 report `env_step` and `learner`; the existing ModuRL spans do not separate replay sampling, backward or the optimizer inside that update. Phase boundaries follow each framework's public calls and available tracing spans; for example, Rust's environment phase also contains its device-transfer wrapper. Diagnostic shares are not suitable for comparing headline throughput.
+PPO reports `env_step`, `rollout` (policy inference plus collection bookkeeping), `advantage`, `learner_forward`, `learner_backward_optimizer`, and remaining learner work in `learner_other`. Montezuma also reports `rnd` (intrinsic reward plus predictor update). DQN and TD3 report `env_step` and `learner`; the existing ModuRL spans do not separate replay sampling, backward or the optimizer inside that update. In all arms, `env_step` measures CPU environment stepping, including reset and vectorization work, but excludes transfers between the environment and learner devices. Diagnostic shares are not suitable for comparing headline throughput.
 
 Use `--trace-dir` to record ModuRL's measured PPO interval after warmup:
 
