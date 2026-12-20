@@ -27,7 +27,6 @@ pub(crate) struct Workload {
     pub(crate) warmup_steps: usize,
     default_steps: usize,
     step_multiple: usize,
-    updates_per_multiple: usize,
     num_envs: Option<usize>,
 }
 
@@ -40,7 +39,6 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         warmup_steps: 40_960,
         default_steps: 40_960,
         step_multiple: 4_096,
-        updates_per_multiple: 16,
         num_envs: None,
     },
     Workload {
@@ -50,8 +48,7 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         description: "Breakout: byte replay on CPU, Nature CNN and hard target updates",
         warmup_steps: 80_004,
         default_steps: 4_096,
-        step_multiple: 4,
-        updates_per_multiple: 1,
+        step_multiple: 1,
         num_envs: None,
     },
     Workload {
@@ -62,7 +59,6 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         warmup_steps: 16_384,
         default_steps: 16_384,
         step_multiple: 128 * 128,
-        updates_per_multiple: 16,
         num_envs: None,
     },
     Workload {
@@ -73,7 +69,6 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         warmup_steps: 512,
         default_steps: 2_048,
         step_multiple: 512,
-        updates_per_multiple: 16,
         num_envs: None,
     },
     Workload {
@@ -84,7 +79,6 @@ pub(crate) const WORKLOADS: &[Workload] = &[
         warmup_steps: 544,
         default_steps: 128,
         step_multiple: 2,
-        updates_per_multiple: 2,
         num_envs: None,
     },
 ];
@@ -120,22 +114,27 @@ impl Workload {
             self.default_steps = self.step_multiple;
             self.num_envs = Some(count);
         }
+        if self.algorithm == "dqn" {
+            let config = self.config()?;
+            self.step_multiple = config["update_frequency"].as_u64().unwrap() as usize;
+            self.warmup_steps = self.warmup_steps.div_ceil(self.step_multiple) * self.step_multiple;
+        }
         Ok(self)
     }
 
     pub(crate) fn measured_steps(&self, steps: Option<usize>) -> Result<usize> {
         let steps = steps.unwrap_or(self.default_steps);
-        if steps == 0 || !steps.is_multiple_of(self.step_multiple) {
+        let config = self.config()?;
+        let multiple = self.step_multiple;
+        if steps == 0 || !steps.is_multiple_of(multiple) {
             return Err(format!(
                 "{}: --steps must be a positive multiple of {}",
-                self.name, self.step_multiple
+                self.name, multiple
             )
             .into());
         }
         if steps.checked_add(self.warmup_steps).is_none()
-            || (steps / self.step_multiple)
-                .checked_mul(self.updates_per_multiple)
-                .is_none()
+            || self.expected_updates(&config, steps).is_none()
         {
             return Err(format!("{}: --steps is too large", self.name).into());
         }
@@ -162,8 +161,19 @@ impl Workload {
         Ok(config)
     }
 
-    pub(crate) fn expected_updates(&self, steps: usize) -> usize {
-        steps / self.step_multiple * self.updates_per_multiple
+    pub(crate) fn expected_updates(&self, config: &Value, steps: usize) -> Option<usize> {
+        match self.algorithm {
+            "ppo" | "rnd" => (steps / config["mini_batch_size"].as_u64().unwrap() as usize)
+                .checked_mul(config["ppo_epochs"].as_u64().unwrap() as usize),
+            "dqn" => {
+                let frequency = config["update_frequency"].as_u64().unwrap() as usize;
+                let training_start = config["training_start"].as_u64().unwrap() as usize;
+                let before = self.warmup_steps.max(training_start) / frequency;
+                let after = self.warmup_steps.checked_add(steps)? / frequency;
+                Some(after.saturating_sub(before))
+            }
+            _ => Some(steps),
+        }
     }
 }
 
@@ -547,7 +557,7 @@ fn validate_sample(stdout: &str, case: &Case<'_>, threads: usize) -> Result<Valu
         ("warmup_steps", json!(case.workload.warmup_steps)),
         (
             "optimizer_steps",
-            json!(case.workload.expected_updates(case.steps)),
+            json!(case.workload.expected_updates(&case.config, case.steps)),
         ),
     ] {
         if result[key] != expected {
@@ -931,6 +941,29 @@ pub(crate) fn run(options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_expectations_follow_the_workload_config() {
+        let ppo = WORKLOADS
+            .iter()
+            .find(|workload| workload.algorithm == "ppo")
+            .unwrap();
+        let dqn = WORKLOADS
+            .iter()
+            .find(|workload| workload.algorithm == "dqn")
+            .unwrap();
+        assert_eq!(
+            ppo.expected_updates(&json!({"mini_batch_size": 64, "ppo_epochs": 3}), 128),
+            Some(6)
+        );
+        assert_eq!(
+            dqn.expected_updates(
+                &json!({"update_frequency": 8, "training_start": dqn.warmup_steps + 8}),
+                24
+            ),
+            Some(2)
+        );
+    }
 
     #[test]
     fn phase_report_uses_profiled_wall_time_and_accounts_for_unclassified_work() {

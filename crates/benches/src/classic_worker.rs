@@ -16,9 +16,10 @@ use std::time::Instant;
 use crate::{
     RESULT_PREFIX, Result,
     cli::{Target, positive},
-    phases,
+    debug_error, phases,
     runner::{WORKLOADS, Workload},
     select_device,
+    worker::PpoUpdates,
 };
 
 #[derive(Deserialize)]
@@ -67,15 +68,6 @@ struct PpoConfig {
     max_gradient_norm: f64,
 }
 
-#[derive(Default)]
-struct PpoUpdates(usize);
-
-impl PPOLogger for PpoUpdates {
-    fn log(&mut self, _: &PPOLogEntry) {
-        self.0 += 1;
-    }
-}
-
 struct Timing {
     seconds: f64,
     updates: usize,
@@ -96,7 +88,7 @@ fn ppo(
     let mut env = DeviceMultiGymWrapper::new(
         phases::Environment(
             VectorizedGymWrapper::new(environments)?,
-            phases::ENV_STEP,
+            phases::EnvironmentPhase::Step,
             profile,
         ),
         Device::flex(),
@@ -130,7 +122,7 @@ fn ppo(
         .critic_learning_rate(cfg.learning_rate)
         .combined_loss(true)
         .build()?;
-    let mut logger = PpoUpdates::default();
+    let mut logger = PpoUpdates::new(run.warmup_steps);
     let mut agent = PPOAgent::builder()
         .action_space(env.action_space())
         .observation_space(env.observation_space())
@@ -165,10 +157,7 @@ fn ppo(
     if agent.schedule_progress().elapsed_steps() != run.warmup_steps + steps {
         return Err("PPO did not collect the intended transitions".into());
     }
-    let updates = logger
-        .0
-        .checked_sub(run.expected_updates(run.warmup_steps))
-        .ok_or("PPO did not complete its warmup updates")?;
+    let updates = logger.finish(steps, config.mini_batch_size, config.ppo_epochs)?;
     Ok(Timing {
         seconds,
         updates,
@@ -270,7 +259,11 @@ fn td3(
         config.max_episode_steps,
     )?;
     let mut env = DeviceMultiGymWrapper::new(
-        phases::Environment(VectorizedGymWrapper::from(gym), phases::ENV_STEP, profile),
+        phases::Environment(
+            VectorizedGymWrapper::from(gym),
+            phases::EnvironmentPhase::Step,
+            profile,
+        ),
         Device::flex(),
         device.clone(),
     );
@@ -348,10 +341,6 @@ fn td3(
         updates: timing.updates,
         actor_updates: Some(timing.actor_updates),
     })
-}
-
-fn debug_error(error: impl std::fmt::Debug) -> Box<dyn std::error::Error> {
-    format!("{error:?}").into()
 }
 
 pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {

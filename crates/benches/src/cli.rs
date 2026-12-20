@@ -449,7 +449,10 @@ mod tests {
             let run = ppo.with_num_envs(count).unwrap();
             assert_eq!(run.warmup_steps, expected * 128);
             assert_eq!(run.measured_steps(None).unwrap(), expected * 128);
-            assert_eq!(run.expected_updates(expected * 128), 16);
+            assert_eq!(
+                run.expected_updates(&run.config().unwrap(), expected * 128),
+                Some(16)
+            );
             assert_eq!(run.config().unwrap()["environments"], expected);
         }
         assert_eq!(dqn.env_counts(&options).collect::<Vec<_>>(), [None]);

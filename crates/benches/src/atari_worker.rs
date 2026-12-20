@@ -11,22 +11,21 @@ use std::{error::Error, fmt::Debug, path::PathBuf, time::Instant};
 use crate::support::{
     atari,
     nature_cnn::{NatureCnn, NatureCnnError},
+    rnd,
 };
 
 use crate::phases;
 #[cfg(feature = "tracing")]
 use crate::profile;
 use crate::runner::{WORKLOADS, Workload};
-use crate::select_device;
-
-#[path = "support/rnd.rs"]
-mod rnd;
+use crate::{debug_error, select_device, worker::PpoUpdates};
 
 const SEED: u64 = 42;
 #[cfg(test)]
 const PPO_ENV_COUNT: usize = 32;
 #[cfg(test)]
 const PPO_ROLLOUT_SIZE: usize = PPO_ENV_COUNT * 128;
+#[cfg(test)]
 const DQN_REPLAY_CAPACITY: usize = 1_000_000;
 #[cfg(test)]
 const DQN_TRAINING_START: usize = 80_000;
@@ -132,10 +131,6 @@ impl Args {
     }
 }
 
-fn debug_result<T, E: Debug>(result: Result<T, E>) -> Result<T, Box<dyn Error>> {
-    result.map_err(|error| format!("{error:?}").into())
-}
-
 #[derive(Module, Debug)]
 struct AtariQNetwork {
     encoder: NatureCnn,
@@ -200,14 +195,20 @@ impl Forward<Tensor<4, Int>> for AtariQNetwork {
 
 impl QNetwork<Tensor<4, Int>> for AtariQNetwork {}
 
-fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
+fn ppo(args: &Args, device: &Device) -> Result<(f64, usize), Box<dyn Error>> {
     let action_count = if args.algorithm == "rnd" { 18 } else { 4 };
+    let max_episode_frames = args.config["max_episode_frames"].as_u64().unwrap() as usize;
     let action_space = Discrete::new(action_count)?;
     let constructors = (0..args.config["environments"].as_u64().unwrap() as usize)
         .map(|index| {
             let rom = args.rom.clone();
             move || {
-                let env = atari::make_atari_env(rom, (SEED + index as u64) as i32, 400_000, false);
+                let env = atari::make_atari_env(
+                    rom,
+                    (SEED + index as u64) as i32,
+                    max_episode_frames,
+                    false,
+                );
                 assert_eq!(
                     env.action_space().get_possible_values(),
                     action_count,
@@ -217,13 +218,14 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             }
         })
         .collect();
-    let envs = debug_result(MultithreadedVectorizedGymWrapper::new(
+    let envs = MultithreadedVectorizedGymWrapper::new(
         constructors,
         atari::FrameObservationSpace,
         action_space.clone(),
-    ))?;
+    )
+    .map_err(debug_error)?;
     let mut envs = DeviceMultiGymWrapper::new(
-        phases::Environment(envs, phases::ENV_STEP, args.phases),
+        phases::Environment(envs, phases::EnvironmentPhase::Step, args.phases),
         Device::flex(),
         device.clone(),
     );
@@ -246,7 +248,7 @@ fn ppo(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
             .update_proportion(args.config["rnd_update_proportion"].as_f64().unwrap())
             .gradient_clip(args.config["max_gradient_norm"].as_f64().unwrap())
             .build()?;
-        let mut envs = phases::Environment(envs, phases::RND, args.phases);
+        let mut envs = phases::Environment(envs, phases::EnvironmentPhase::Rnd, args.phases);
         return train_ppo(args, device, action_count, &mut envs);
     }
     train_ppo(args, device, action_count, &mut envs)
@@ -257,7 +259,7 @@ fn train_ppo<I, G>(
     device: &Device,
     action_count: usize,
     envs: &mut G,
-) -> Result<f64, Box<dyn Error>>
+) -> Result<(f64, usize), Box<dyn Error>>
 where
     G: MultiGym<I, ActionSpace = Discrete, ObservationSpace = atari::FrameObservationSpace>,
     G::Error: Debug,
@@ -296,51 +298,68 @@ where
         .optimizer(optimizer)
         .learning_rate(config["learning_rate"].as_f64().unwrap())
         .build()?;
-    let mut agent = debug_result(
-        PPOAgent::builder()
-            .action_space(envs.action_space())
-            .observation_space(envs.observation_space())
-            .network_info(networks)
-            .batch_size(config["rollout_size"].as_u64().unwrap() as usize)
-            .mini_batch_size(config["mini_batch_size"].as_u64().unwrap() as usize)
-            .num_epochs(config["ppo_epochs"].as_u64().unwrap() as usize)
-            .gamma(config["gamma"].as_f64().unwrap())
-            .advantage_estimator(GAE::new(config["gae_lambda"].as_f64().unwrap())?)
-            .clip_range(ConstantSchedule::new(
-                config["clip_range"].as_f64().unwrap(),
-            ))
-            .clip_value_loss(true)
-            .vf_coef(config["value_coefficient"].as_f64().unwrap())
-            .ent_coef(config["entropy_coefficient"].as_f64().unwrap())
-            .gradient_clip(config["max_gradient_norm"].as_f64().unwrap())
-            .training_horizon(args.warmup_steps + args.steps)
-            .build(),
-    )?;
-    debug_result(agent.learn(envs, args.warmup_steps))?;
+    let mut logger = PpoUpdates::new(args.warmup_steps);
+    let mini_batch_size = config["mini_batch_size"].as_u64().unwrap() as usize;
+    let epochs = config["ppo_epochs"].as_u64().unwrap() as usize;
+    let mut agent = PPOAgent::builder()
+        .action_space(envs.action_space())
+        .observation_space(envs.observation_space())
+        .network_info(networks)
+        .batch_size(config["rollout_size"].as_u64().unwrap() as usize)
+        .mini_batch_size(mini_batch_size)
+        .num_epochs(epochs)
+        .gamma(config["gamma"].as_f64().unwrap())
+        .advantage_estimator(GAE::new(config["gae_lambda"].as_f64().unwrap())?)
+        .clip_range(ConstantSchedule::new(
+            config["clip_range"].as_f64().unwrap(),
+        ))
+        .clip_value_loss(true)
+        .vf_coef(config["value_coefficient"].as_f64().unwrap())
+        .ent_coef(config["entropy_coefficient"].as_f64().unwrap())
+        .gradient_clip(config["max_gradient_norm"].as_f64().unwrap())
+        .training_horizon(args.warmup_steps + args.steps)
+        .logger(&mut logger)
+        .build()
+        .map_err(debug_error)?;
+    agent.learn(envs, args.warmup_steps).map_err(debug_error)?;
+    if agent.schedule_progress().elapsed_steps() != args.warmup_steps {
+        return Err("PPO did not collect the intended warmup transitions".into());
+    }
     device.sync()?;
     phases::start();
+    let mut measure = || {
+        let start = Instant::now();
+        agent.learn(envs, args.steps).map_err(debug_error)?;
+        device.sync()?;
+        Ok::<_, Box<dyn Error>>(start.elapsed().as_secs_f64())
+    };
     #[cfg(feature = "tracing")]
-    if let Some(path) = &args.trace {
-        return profile::record(path, device, args.trace_sync, || {
-            debug_result(agent.learn(envs, args.steps))
-        });
+    let elapsed = if let Some(path) = &args.trace {
+        profile::record(path, device, args.trace_sync, || {
+            agent.learn(envs, args.steps).map_err(debug_error)
+        })?
+    } else {
+        measure()?
+    };
+    #[cfg(not(feature = "tracing"))]
+    let elapsed = measure()?;
+    if agent.schedule_progress().elapsed_steps() != args.warmup_steps + args.steps {
+        return Err("PPO did not collect the intended measured transitions".into());
     }
-    let start = Instant::now();
-    debug_result(agent.learn(envs, args.steps))?;
-    device.sync()?;
-    Ok(start.elapsed().as_secs_f64())
+    Ok((elapsed, logger.finish(args.steps, mini_batch_size, epochs)?))
 }
 
-fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
+fn dqn(args: &Args, device: &Device) -> Result<(f64, usize), Box<dyn Error>> {
     let config = &args.config;
-    let envs = debug_result(VectorizedGymWrapper::new(vec![atari::make_atari_env(
+    let envs = VectorizedGymWrapper::new(vec![atari::make_atari_env(
         args.rom.clone(),
         SEED as i32,
-        108_000,
+        config["max_episode_frames"].as_u64().unwrap() as usize,
         false,
-    )]))?;
+    )])
+    .map_err(debug_error)?;
     let mut envs = DeviceMultiGymWrapper::new(
-        phases::Environment(envs, phases::ENV_STEP, args.phases),
+        phases::Environment(envs, phases::EnvironmentPhase::Step, args.phases),
         Device::flex(),
         device.clone(),
     );
@@ -361,28 +380,35 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         .with_epsilon(config["adam_epsilon"].as_f64().unwrap() as f32)
         .with_weight_decay(0.0)
         .init();
-    let mut agent = debug_result(
-        DQNAgent::builder()
-            .action_space(envs.action_space())
-            .observation_space(envs.observation_space())
-            .online_q_network(online)
-            .logger(&mut logger)
-            .optimizer(optimizer)
-            .learning_rate(config["learning_rate"].as_f64().unwrap())
-            .replay_capacity(DQN_REPLAY_CAPACITY)
-            .batch_size(config["batch_size"].as_u64().unwrap() as usize)
-            .training_start(config["training_start"].as_u64().unwrap() as usize + 1)
-            .update_frequency(config["update_frequency"].as_u64().unwrap() as usize)
-            .target_update_interval(config["target_update_interval"].as_u64().unwrap() as usize)
-            .gamma(config["gamma"].as_f64().unwrap())
-            .training_horizon(horizon)
-            .epsilon_schedule(move |progress: f64| {
-                1.0 - 0.99 * (progress * horizon as f64 / 1_000_000.0).min(1.0)
-            })
-            .replay_device(Device::flex())
-            .build(),
-    )?;
-    debug_result(agent.learn(&mut envs, horizon))?;
+    let initial = config["epsilon_initial"].as_f64().unwrap();
+    let final_ = config["epsilon_final"].as_f64().unwrap();
+    let annealing_steps = config["epsilon_annealing_steps"].as_f64().unwrap();
+    let update_frequency = config["update_frequency"].as_u64().unwrap() as usize;
+    let training_start = config["training_start"].as_u64().unwrap() as usize;
+    let mut agent = DQNAgent::builder()
+        .action_space(envs.action_space())
+        .observation_space(envs.observation_space())
+        .online_q_network(online)
+        .logger(&mut logger)
+        .optimizer(optimizer)
+        .learning_rate(config["learning_rate"].as_f64().unwrap())
+        .replay_capacity(config["replay_capacity"].as_u64().unwrap() as usize)
+        .batch_size(config["batch_size"].as_u64().unwrap() as usize)
+        .training_start(training_start + 1)
+        .update_frequency(update_frequency)
+        .target_update_interval(config["target_update_interval"].as_u64().unwrap() as usize)
+        .gamma(config["gamma"].as_f64().unwrap())
+        .training_horizon(horizon)
+        .epsilon_schedule(move |progress: f64| {
+            initial - (initial - final_) * (progress * horizon as f64 / annealing_steps).min(1.0)
+        })
+        .replay_device(Device::flex())
+        .build()
+        .map_err(debug_error)?;
+    agent.learn(&mut envs, horizon).map_err(debug_error)?;
+    if agent.schedule_progress().elapsed_steps() != horizon {
+        return Err("DQN did not collect the intended transitions".into());
+    }
     device.sync()?;
     if let Some(error) = logger.sync_error {
         return Err(error.into());
@@ -391,15 +417,20 @@ fn dqn(args: &Args, device: &Device) -> Result<f64, Box<dyn Error>> {
         .start
         .ok_or("DQN did not reach its warmup boundary")?;
     let elapsed = start.elapsed().as_secs_f64();
-    if logger.updates != args.steps / 4 + 1 {
-        return Err(format!(
-            "DQN performed {} updates, expected {}",
-            logger.updates,
-            args.steps / 4 + 1
-        )
-        .into());
+    let warmup_updates =
+        (args.warmup_steps / update_frequency).saturating_sub(training_start / update_frequency);
+    let updates = logger
+        .updates
+        .checked_sub(warmup_updates)
+        .ok_or("DQN did not complete its warmup updates")?;
+    let expected = args
+        .workload
+        .expected_updates(config, args.steps)
+        .ok_or("too many DQN updates")?;
+    if updates != expected {
+        return Err(format!("DQN performed {} updates, expected {}", updates, expected).into());
     }
-    Ok(elapsed)
+    Ok((elapsed, updates))
 }
 
 pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -410,7 +441,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
     let device = select_device(&args.device, &args.backend)?.autodiff();
     Device::flex().seed(SEED);
     device.seed(SEED);
-    let (elapsed, phase_seconds) =
+    let ((elapsed, updates), phase_seconds) =
         phases::run(args.phases, &device, || match args.algorithm.as_str() {
             "ppo" | "rnd" => ppo(&args, &device),
             "dqn" => dqn(&args, &device),
@@ -425,7 +456,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
         "environment_workers": if args.algorithm == "dqn" { json!(0) } else { args.config["environments"].clone() },
         "worker_kind": if args.algorithm == "dqn" { "none" } else { "threads" },
         "measured_steps": args.steps, "warmup_steps": args.warmup_steps, "elapsed_seconds": elapsed,
-        "optimizer_steps": args.workload.expected_updates(args.steps),
+        "optimizer_steps": updates,
         "steps_per_second": args.steps as f64 / elapsed, "config": args.config });
     crate::optimization::add_settings(&mut output, crate::cli::Target::parse(&args.device)?);
     println!("BENCH_RESULT={output}");

@@ -7,11 +7,13 @@ use modurl::{
 };
 use std::collections::BTreeMap;
 
-pub(crate) const ENV_STEP: &str = "env_step";
-#[cfg(feature = "atari")]
-pub(crate) const RND: &str = "rnd";
+pub(crate) enum EnvironmentPhase {
+    Step,
+    #[cfg(feature = "atari")]
+    Rnd,
+}
 
-pub(crate) struct Environment<G>(pub G, pub &'static str, pub bool);
+pub(crate) struct Environment<G>(pub G, pub EnvironmentPhase, pub bool);
 
 impl<G, I, const A: usize> MultiGym<I, A> for Environment<G>
 where
@@ -31,14 +33,19 @@ where
         #[cfg(feature = "tracing")]
         if self.2 {
             return match self.1 {
-                ENV_STEP => tracing::trace_span!(target: "modurl::performance", "bench.env_step")
-                    .in_scope(|| self.0.step(action)),
-                _ => tracing::trace_span!(target: "modurl::performance", "bench.rnd")
-                    .in_scope(|| self.0.step(action)),
+                EnvironmentPhase::Step => {
+                    tracing::trace_span!(target: "modurl::performance", "bench.env_step")
+                        .in_scope(|| self.0.step(action))
+                }
+                #[cfg(feature = "atari")]
+                EnvironmentPhase::Rnd => {
+                    tracing::trace_span!(target: "modurl::performance", "bench.rnd")
+                        .in_scope(|| self.0.step(action))
+                }
             };
         }
         #[cfg(not(feature = "tracing"))]
-        let _ = (self.1, self.2);
+        let _ = (&self.1, self.2);
         self.0.step(action)
     }
 
@@ -110,7 +117,7 @@ mod capture {
     impl Collector {
         fn synchronize(&mut self) {
             if let Err(error) = self.device.sync() {
-                self.error = Some(error);
+                self.error.get_or_insert(error);
             }
         }
     }
@@ -119,7 +126,7 @@ mod capture {
 
     fn phase(name: &str) -> Option<&'static str> {
         Some(match name {
-            "bench.env_step" => ENV_STEP,
+            "bench.env_step" => "env_step",
             "bench.rnd" => "rnd",
             "ppo.prepare_rollout" => "advantage",
             "ppo.collect_rollout" => "rollout",

@@ -13,9 +13,14 @@ mod profile;
 mod runner;
 #[cfg(feature = "atari")]
 mod support;
+mod worker;
 
 const RESULT_PREFIX: &str = "BENCH_RESULT=";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn debug_error(error: impl std::fmt::Debug) -> Box<dyn Error> {
+    format!("{error:?}").into()
+}
 
 fn main() -> ExitCode {
     match entry() {
