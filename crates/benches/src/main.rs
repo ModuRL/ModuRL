@@ -369,7 +369,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => unreachable!(),
     };
     let output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
-        "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
+        "backend": format!("burn 0.23.0-pre.4 ({})", args.backend), "device": args.device, "threads": args.threads,
         "autotuning": if args.device == "cpu" { "not applicable" } else if cfg!(feature = "cuda") { "enabled" } else { "disabled" },
         "trace": args.trace,
         "timing_mode": if args.trace_sync { "synchronized trace" } else if args.trace.is_some() { "host trace" } else { "untraced" },

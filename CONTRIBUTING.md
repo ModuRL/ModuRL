@@ -4,7 +4,7 @@ Base your branch and pull request on `master`. Open an [issue](https://github.co
 
 ## Setup and checks
 
-Use stable Rust (1.95 or newer) with `rustfmt` and `clippy`. Run these [CI checks](.github/workflows/rust.yml) from the repository root:
+Use stable Rust (1.96 or newer) with `rustfmt` and `clippy`. Run these [CI checks](.github/workflows/rust.yml) from the repository root:
 
 ```sh
 cargo fmt --all --check
