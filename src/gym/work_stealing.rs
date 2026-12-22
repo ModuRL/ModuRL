@@ -405,6 +405,7 @@ mod tests {
         type ActionSpace = Discrete;
         type ObservationSpace = BoxSpace<2>;
 
+        /// Accepts scalar Int action `[1]` and returns a `[1]` observation after synchronizing at the barrier.
         fn step(&mut self, _action: Tensor<1, Int>) -> Result<StepInfo<()>, Self::Error> {
             self.barrier.wait();
             Ok(StepInfo {
@@ -463,6 +464,7 @@ mod tests {
         type ActionSpace = Discrete;
         type ObservationSpace = BoxSpace<2>;
 
+        /// Accepts scalar Int action `[1]` and returns the updated state as a `[1]` observation.
         fn step(&mut self, action: Tensor<1, Int>) -> Result<StepInfo<()>, Self::Error> {
             self.value += action.into_scalar::<i32>();
             Ok(StepInfo {
