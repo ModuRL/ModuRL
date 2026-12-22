@@ -528,18 +528,11 @@ def make_cleanrl_ppo_runner(args, device, compiler=None):
                 update(batch_loss(indices[start:start + batch_size]))
                 model.benchmark_updates += 1
 
-    def novelty(next_observation, step_reward, done, info):
-        if len(done):
-            next_observation = next_observation.clone()
-            terminal = np.stack([info["final_obs"][index] for index in done])
-            next_observation[done] = torch.as_tensor(terminal, device=device)
-        return rnd.reward(next_observation, step_reward)
-
     prepare = instrument(timer, "advantage", prepare)
     learn = instrument(timer, "learner_other", learn)
     if rnd is not None:
         update_rnd = instrument(timer, "rnd", rnd.update_if_ready)
-        novelty = instrument(timer, "rnd", novelty)
+        novelty = instrument(timer, "rnd", rnd.reward)
 
     def collect():
         nonlocal next_observation
@@ -555,7 +548,13 @@ def make_cleanrl_ppo_runner(args, device, compiler=None):
             next_observation = torch.as_tensor(obs, device=device)
             step_reward = torch.as_tensor(reward, dtype=torch.float32, device=device)
             if rnd is not None:
-                step_reward = novelty(next_observation, step_reward, np.flatnonzero(terminated | truncated), info)
+                done = np.flatnonzero(terminated | truncated)
+                rnd_observation = next_observation
+                if len(done):
+                    rnd_observation = next_observation.clone()
+                    terminal = np.stack([info["final_obs"][index] for index in done])
+                    rnd_observation[done] = torch.as_tensor(terminal, device=device)
+                step_reward = novelty(rnd_observation, step_reward)
             indices = np.flatnonzero(truncated & ~terminated)
             if len(indices):
                 terminal = np.stack([info["final_obs"][index] for index in indices])

@@ -225,12 +225,12 @@ fn ppo(args: &Args, device: &Device) -> Result<(f64, usize), Box<dyn Error>> {
     )
     .map_err(debug_error)?;
     let mut envs = DeviceMultiGymWrapper::new(
-        phases::Environment(envs, phases::EnvironmentPhase::Step, args.phases),
+        phases::Environment(envs, args.phases),
         Device::flex(),
         device.clone(),
     );
     if args.algorithm == "rnd" {
-        let envs = RndMultiGymWrapper::builder()
+        let mut envs = RndMultiGymWrapper::builder()
             .gym(envs)
             .target_network(rnd::Network::new(device, false)?)
             .predictor_network(rnd::Network::new(device, true)?)
@@ -248,7 +248,6 @@ fn ppo(args: &Args, device: &Device) -> Result<(f64, usize), Box<dyn Error>> {
             .update_proportion(args.config["rnd_update_proportion"].as_f64().unwrap())
             .gradient_clip(args.config["max_gradient_norm"].as_f64().unwrap())
             .build()?;
-        let mut envs = phases::Environment(envs, phases::EnvironmentPhase::Rnd, args.phases);
         return train_ppo(args, device, action_count, &mut envs);
     }
     train_ppo(args, device, action_count, &mut envs)
@@ -359,7 +358,7 @@ fn dqn(args: &Args, device: &Device) -> Result<(f64, usize), Box<dyn Error>> {
     )])
     .map_err(debug_error)?;
     let mut envs = DeviceMultiGymWrapper::new(
-        phases::Environment(envs, phases::EnvironmentPhase::Step, args.phases),
+        phases::Environment(envs, args.phases),
         Device::flex(),
         device.clone(),
     );
@@ -518,10 +517,10 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tracing"))]
     struct ByteGym;
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tracing"))]
     impl Gym<(), 2> for ByteGym {
         type Error = std::convert::Infallible;
         type ActionSpace = Discrete;
@@ -557,6 +556,62 @@ mod tests {
         fn observation_space(&self) -> Self::ObservationSpace {
             atari::FrameObservationSpace
         }
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn rnd_phase_captures_distillation_without_wrapping_environment_steps() {
+        #[derive(Module, Debug)]
+        struct ByteFeatures(MLP);
+
+        impl Forward<Tensor<4, Int>> for ByteFeatures {
+            type Output = Tensor<2>;
+            type Error = ModelError;
+
+            /// Reduces frames [batch, 4, 84, 84] to one feature per observation [batch, 1].
+            fn forward(&self, observations: Tensor<4, Int>) -> Result<Tensor<2>, ModelError> {
+                self.0
+                    .forward(observations.float().flatten::<2>(1, 3).mean_dim(1))
+            }
+        }
+
+        let device = Device::flex().autodiff();
+        let features = || {
+            ByteFeatures(
+                MLP::builder()
+                    .input_size(1)
+                    .output_size(1)
+                    .options((&device, DType::F32))
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let env = DeviceMultiGymWrapper::new(
+            phases::Environment(VectorizedGymWrapper::from(ByteGym), true),
+            Device::flex(),
+            device.clone(),
+        );
+        let mut env = RndMultiGymWrapper::builder()
+            .gym(env)
+            .target_network(features())
+            .predictor_network(features())
+            .optimizer(AdamWConfig::new().init())
+            .build()
+            .unwrap();
+        let (_, times) = phases::run(true, &device, || {
+            env.reset().map_err(debug_error)?;
+            phases::start();
+            for _ in 0..2 {
+                env.step(Tensor::zeros([1, 1], (&device, DType::U32)))
+                    .map_err(debug_error)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let times = times.unwrap();
+        assert!(env.last_predictor_loss().is_some());
+        assert!(times["rnd"] > 0.0);
+        assert!(times["env_step"] > 0.0);
     }
 
     #[cfg(feature = "cuda")]

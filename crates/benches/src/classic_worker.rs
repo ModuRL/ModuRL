@@ -86,11 +86,7 @@ fn ppo(
         .map(|index| CartPoleV1::builder().seed(cfg.seed + index as u64).build())
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut env = DeviceMultiGymWrapper::new(
-        phases::Environment(
-            VectorizedGymWrapper::new(environments)?,
-            phases::EnvironmentPhase::Step,
-            profile,
-        ),
+        phases::Environment(VectorizedGymWrapper::new(environments)?, profile),
         Device::flex(),
         device.clone(),
     );
@@ -259,11 +255,7 @@ fn td3(
         config.max_episode_steps,
     )?;
     let mut env = DeviceMultiGymWrapper::new(
-        phases::Environment(
-            VectorizedGymWrapper::from(gym),
-            phases::EnvironmentPhase::Step,
-            profile,
-        ),
+        phases::Environment(VectorizedGymWrapper::from(gym), profile),
         Device::flex(),
         device.clone(),
     );
