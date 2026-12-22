@@ -212,6 +212,35 @@ class BenchmarkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 model.encoder(observation.float())
 
+    def test_sb3_td3_does_not_read_losses_for_logging(self):
+        config = dict(benchmark.WORKLOADS["td3-pendulum"], batch_size=4, random_steps=5)
+        args = SimpleNamespace(config=config, framework="sb3")
+        run, close, _, model = benchmark.make_td3_runner(args, torch.device("cpu"))
+        losses = []
+        item = torch.Tensor.item
+
+        def track(loss_for):
+            def wrapped(*args):
+                loss = loss_for(*args)
+                losses.append(loss)
+                return loss
+            return wrapped
+
+        def read(tensor):
+            self.assertFalse(any(tensor is loss for loss in losses))
+            return item(tensor)
+
+        model.critic_loss = track(model.critic_loss)
+        model.actor_loss = track(model.actor_loss)
+        try:
+            with patch.object(torch.Tensor, "item", read):
+                run(6)
+            self.assertEqual(len(losses), 3)
+            self.assertEqual(model.benchmark_updates, 2)
+            self.assertEqual(model.benchmark_actor_updates, 1)
+        finally:
+            close()
+
     def test_off_policy_compiled_losses_are_warmed_up(self):
         class GraphCheck(Compilation):
             def backend(self, graph, inputs):
