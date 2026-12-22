@@ -468,6 +468,11 @@ impl PPOEpisodeTracker {
 pub trait PPOLogger<I = ()> {
     fn log(&mut self, info: &PPOLogEntry);
 
+    /// Opt out of collection telemetry and its device-to-host reward reads.
+    fn log_collections(&self) -> bool {
+        true
+    }
+
     fn log_collection(&mut self, _info: &PPOCollectionLogEntry<I>) {}
 }
 
@@ -1157,6 +1162,9 @@ where
         let Some(logging_info) = &mut self.logging_info else {
             return Ok(());
         };
+        if !logging_info.logger.log_collections() {
+            return Ok(());
+        }
 
         let rewards_vec = rewards
             .clone()
@@ -1241,7 +1249,10 @@ where
 
     /// Resizes logged episode tracking to `environment_count` environments; keeps partial episodes when the count matches.
     fn prepare_episode_tracker(&mut self, environment_count: usize) {
-        if self.logging_info.is_some()
+        if self
+            .logging_info
+            .as_ref()
+            .is_some_and(|info| info.logger.log_collections())
             && self.episode_tracker.environment_count() != environment_count
         {
             self.episode_tracker = PPOEpisodeTracker::new(environment_count);

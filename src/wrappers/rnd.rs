@@ -391,6 +391,15 @@ where
         self.update_predictor()
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "rnd.update_predictor",
+            target = "modurl::performance",
+            level = "trace",
+            skip_all
+        )
+    )]
     fn update_predictor<GE>(&mut self) -> Result<(), RndMultiGymError<GE, T::Error, P::Error>> {
         let batch = if self.buffered_observations.len() == 1 {
             self.buffered_observations[0].clone()
@@ -480,6 +489,9 @@ where
 
         let next_observations = step.transition_next_observations()?.without_autodiff();
 
+        #[cfg(feature = "tracing")]
+        let _span =
+            tracing::trace_span!(target: "modurl::performance", "rnd.intrinsic_reward").entered();
         let target_features = self
             .target_network
             .forward(next_observations.clone())
