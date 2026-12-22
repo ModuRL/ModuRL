@@ -392,7 +392,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     })?;
     let mut output = json!({
         "run": run.name, "algorithm": run.algorithm, "framework": "modurl",
-        "framework_version": "0.1.0 (workspace)", "backend": format!("burn 0.23.0-pre.3 ({})", target.backend()),
+        "framework_version": "0.1.0 (workspace)", "backend": format!("burn 0.23.0-pre.4 ({})", target.backend()),
         "device": target, "threads": threads, "measured_steps": steps, "warmup_steps": run.warmup_steps,
         "worker_kind": "none", "environment_workers": 0,
         "optimizer_steps": timing.updates, "actor_updates": timing.actor_updates,

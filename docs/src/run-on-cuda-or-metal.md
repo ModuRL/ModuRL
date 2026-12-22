@@ -8,7 +8,7 @@ feature and construct a device for that backend.
 Enable CUDA on your direct `burn` dependency in `Cargo.toml`:
 
 ```toml
-burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "optim", "autodiff", "cuda", "flex"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "optim", "autodiff", "cuda", "flex"] }
 ```
 
 In a program, replace `Device::flex()` with:
@@ -25,7 +25,7 @@ support must be available on the machine.
 Enable Metal on your direct `burn` dependency in `Cargo.toml`:
 
 ```toml
-burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "optim", "autodiff", "wgpu-msl", "flex"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "optim", "autodiff", "wgpu-msl", "flex"] }
 ```
 
 In a program, replace `Device::flex()` with:

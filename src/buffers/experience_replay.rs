@@ -60,7 +60,13 @@ pub enum ReplayStorageError {
     #[error("replay index {0} exceeds the supported integer range")]
     IndexTooLarge(usize),
     #[error(transparent)]
-    ObservationBatch(#[from] ObservationBatchError),
+    ObservationBatch(Box<ObservationBatchError>),
+}
+
+impl From<ObservationBatchError> for ReplayStorageError {
+    fn from(error: ObservationBatchError) -> Self {
+        Self::ObservationBatch(Box::new(error))
+    }
 }
 
 impl From<ExperienceReplayError<ReplayStorageError>> for ReplayStorageError {
@@ -242,7 +248,7 @@ fn map_observation_batch_error(
             expected,
             actual,
         },
-        other => ReplayStorageError::ObservationBatch(other),
+        other => other.into(),
     }
 }
 
@@ -555,6 +561,26 @@ mod tests {
     use burn::tensor::Bool;
     use proptest::{collection::vec, prelude::*};
     use std::convert::Infallible;
+
+    #[test]
+    fn replay_observation_error_preserves_the_tensor_read_source() {
+        let observation_error = TensorReadError::InvalidShape {
+            expected: 1,
+            actual: 2,
+        }
+        .into();
+        let error = map_observation_batch_error("observations", observation_error);
+
+        assert!(matches!(error, ReplayStorageError::ObservationBatch(_)));
+        assert!(matches!(
+            std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<TensorReadError>()),
+            Some(TensorReadError::InvalidShape {
+                expected: 1,
+                actual: 2
+            })
+        ));
+    }
 
     struct IndexStorage {
         capacity: usize,

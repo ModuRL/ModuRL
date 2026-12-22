@@ -18,8 +18,8 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - PPO, A2C, and RND check gradient clipping limits during gradient updates, not at build time.
   A zero limit is allowed. `PPONetwork::backpropagate_loss` now returns `Self::Error`;
   built-in PPO networks and RND report invalid limits through their `ClipGradients` error variants.
-- The minimum Rust version increases from 1.88 to 1.95. The Rust edition remains 2024.
-- All public APIs use Burn 0.23.0-pre.3 instead of Candle tensors, devices, dtypes, and model parameters.
+- The minimum Rust version increases from 1.88 to 1.96. The Rust edition remains 2024.
+- All public APIs use Burn 0.23.0-pre.4 instead of Candle tensors, devices, dtypes, and model parameters.
   Burn tensors include rank and kind in their type: `Tensor<R>`, `Tensor<R, Int>`, and `Tensor<R, Bool>`.
   Candle tensors cannot be passed directly to these APIs.
 - Many tensor inputs now take owned tensors instead of references. Clone a tensor when the caller must retain it.
@@ -345,6 +345,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `ExperienceReplayError::TensorError` and `ReplayStorageError::TensorError`, `MissingBatchDimension`,
   and `ItemShapeMismatch` are removed. `UninitializedEnvironmentCount` becomes `EnvironmentCountNotSet`.
   Added `ReplayStorageError::IndexTooLarge` for indices outside the signed 64-bit range.
+  `ReplayStorageError::ObservationBatch` now boxes its error; conversion from `ObservationBatchError` is unchanged.
 - Removed `ReplayDeviceStrategy` and `ReplayStorageConfig`. SAC, DDPG, TD3, DQN and DDQN optimize on the device of their model parameters,
   which must share one device (`ModelDevice` otherwise, now also on `QLearningConfigurationError`).
   Replay is stored on that device unless the builder sets `.replay_device(..)`.

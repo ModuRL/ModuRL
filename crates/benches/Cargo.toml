@@ -10,9 +10,9 @@ name = "modurl-benches"
 path = "src/main.rs"
 
 [dependencies]
-burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
-burn-cubecl = { version = "=0.23.0-pre.3", default-features = false, optional = true }
-cubek-std = { version = "=0.4.0-pre.3", default-features = false, optional = true }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
+burn-cubecl = { version = "=0.23.0-pre.4", default-features = false, optional = true }
+cubek-std = { version = "=0.4.0-pre.4", default-features = false, optional = true }
 modurl = { path = "../..", features = ["multithreading"] }
 modurl_ale = { path = "../modurl_ale", optional = true }
 modurl_gym = { path = "../modurl_gym" }

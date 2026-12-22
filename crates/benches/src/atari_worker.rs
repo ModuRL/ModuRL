@@ -447,7 +447,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
             _ => unreachable!(),
         })?;
     let mut output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
-        "backend": format!("burn 0.23.0-pre.3 ({})", args.backend), "device": args.device, "threads": args.threads,
+        "backend": format!("burn 0.23.0-pre.4 ({})", args.backend), "device": args.device, "threads": args.threads,
         "ale_version": "0.6 (bundled)",
         "trace": args.trace,
         "phase_seconds": phase_seconds,
