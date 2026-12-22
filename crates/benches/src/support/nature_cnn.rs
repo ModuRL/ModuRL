@@ -49,7 +49,7 @@ impl NatureCnn {
 }
 
 /// Initializes convolution weights [output_channels, input_channels, kernel, kernel] and biases [output_channels] on device.
-fn convolution(
+pub(crate) fn convolution(
     channels: [usize; 2],
     kernel: usize,
     stride: usize,

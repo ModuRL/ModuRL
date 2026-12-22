@@ -669,6 +669,7 @@ dependencies = [
  "burn-std",
  "burn-store",
  "burn-vision",
+ "cubecl",
 ]
 
 [[package]]
@@ -727,6 +728,7 @@ dependencies = [
  "burn-backend",
  "burn-backend-extension",
  "burn-cpu",
+ "burn-cubecl",
  "burn-cuda",
  "burn-derive",
  "burn-dispatch",
@@ -2020,6 +2022,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
+ "ciborium",
  "cubecl-common",
  "cubecl-environment",
  "cubecl-ir",
@@ -4436,10 +4439,17 @@ version = "0.0.0"
 dependencies = [
  "burn",
  "burn-cubecl",
+ "chrono",
+ "cubek-std",
  "modurl",
  "modurl_ale",
+ "modurl_gym",
  "rayon",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
