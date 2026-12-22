@@ -91,8 +91,9 @@ reason in JSON. Use `--python-compile off` to request eager explicitly.
 
 JSON records each sample's fusion, autotuning and TF32 settings. CUDA permits TF32
 convolution in both implementations; PyTorch CUDA matmul follows the local worker's
-CubeK matmul setting advertised by the primary ModuRL build (allowed by default).
-An alternate `--compare` build may use a different setting. These flags permit reduced precision where
+CubeK matmul setting advertised by the primary ModuRL build, or the first eligible
+`--compare` build when the primary cannot run that case (allowed by default).
+The speedup column still uses the primary build only. Other builds may use a different setting. These flags permit reduced precision where
 supported; they do not guarantee identical kernel choices.
 
 ### Persistent ModuRL GPU cache

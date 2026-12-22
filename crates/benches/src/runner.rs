@@ -317,7 +317,7 @@ impl Worker<'_> {
         }
     }
 
-    fn skip_reason(&self, case: &Case<'_>, options: &Options) -> Option<String> {
+    fn skip_reason(&self, case: &Case<'_>, options: &Options, builds: &[Build]) -> Option<String> {
         if case.workload.algorithm == "rnd" {
             if matches!(self, Self::Python(Framework::Sb3)) {
                 return Some("SB3 has no matched PPO + RND implementation".into());
@@ -333,8 +333,11 @@ impl Worker<'_> {
                 .capabilities
                 .skip_reason(&case.workload, case.target, options);
         }
-        if options.frameworks.contains(&Framework::Modurl) {
-            return Capabilities::local()
+        if let Some(primary) = builds.first()
+            && comparison_build(builds, &case.workload, case.target, options).is_none()
+        {
+            return primary
+                .capabilities
                 .skip_reason(&case.workload, case.target, options)
                 .map(|reason| format!("ModuRL comparison unavailable: {reason}"));
         }
@@ -399,6 +402,20 @@ impl Worker<'_> {
             .env("RAYON_NUM_THREADS", options.threads.to_string());
         command
     }
+}
+
+fn comparison_build<'a>(
+    builds: &'a [Build],
+    workload: &Workload,
+    target: Target,
+    options: &Options,
+) -> Option<&'a Build> {
+    builds.iter().find(|build| {
+        build
+            .capabilities
+            .skip_reason(workload, target, options)
+            .is_none()
+    })
 }
 
 struct Case<'a> {
@@ -819,28 +836,15 @@ fn cpu_name() -> Option<String> {
 }
 
 pub(crate) fn run(options: Options) -> Result<()> {
-    let local = Capabilities::local();
-    let cuda_matmul_tf32 = local.cuda_matmul_tf32.unwrap_or(true);
     let mut builds = Vec::new();
     if options.frameworks.contains(&Framework::Modurl) {
         builds.push(Build {
             label: "modurl".into(),
             path: env::current_exe()?,
-            capabilities: local,
+            capabilities: Capabilities::local(),
         });
         for (label, path) in &options.compare {
-            let build = Build::compare(label.clone(), path)?;
-            if options.targets.contains(&Target::Cuda)
-                && build
-                    .capabilities
-                    .cuda_matmul_tf32
-                    .is_some_and(|tf32| tf32 != cuda_matmul_tf32)
-            {
-                eprintln!(
-                    "CUDA matmul TF32 differs for {label}; Python matches the primary ModuRL build"
-                );
-            }
-            builds.push(build);
+            builds.push(Build::compare(label.clone(), path)?);
         }
     }
     let mut groups = Vec::new();
@@ -850,6 +854,29 @@ pub(crate) fn run(options: Options) -> Result<()> {
             let steps = workload.measured_steps(options.steps)?;
             let config = workload.config()?;
             for &target in &options.targets {
+                let reference = comparison_build(&builds, &workload, target, &options);
+                let cuda_matmul_tf32 = reference
+                    .and_then(|build| build.capabilities.cuda_matmul_tf32)
+                    .unwrap_or(true);
+                if target == Target::Cuda
+                    && let Some(reference) = reference
+                {
+                    for build in builds.iter().filter(|build| {
+                        build
+                            .capabilities
+                            .skip_reason(&workload, target, &options)
+                            .is_none()
+                            && build
+                                .capabilities
+                                .cuda_matmul_tf32
+                                .is_some_and(|tf32| tf32 != cuda_matmul_tf32)
+                    }) {
+                        eprintln!(
+                            "CUDA matmul TF32 differs for {} ({}); Python matches {}",
+                            build.label, workload.name, reference.label
+                        );
+                    }
+                }
                 let mut group = Vec::new();
                 let workers = builds.iter().map(Worker::Rust).chain(
                     options
@@ -872,7 +899,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
                         cache: None,
                         cuda_matmul_tf32,
                     };
-                    case.skip_reason = case.worker.skip_reason(&case, &options);
+                    case.skip_reason = case.worker.skip_reason(&case, &options, &builds);
                     group.push(case);
                 }
                 groups.push(group);
@@ -941,6 +968,75 @@ pub(crate) fn run(options: Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn python_runs_when_only_the_alternate_build_supports_the_target() {
+        let workload = WORKLOADS
+            .iter()
+            .find(|run| run.name == "ppo-cartpole")
+            .unwrap();
+        let options = Options {
+            workloads: vec![workload],
+            targets: vec![Target::Cuda],
+            frameworks: vec![Framework::Modurl, Framework::Sb3, Framework::Cleanrl],
+            rom: None,
+            montezuma_rom: None,
+            num_envs: vec![],
+            repeats: 1,
+            steps: None,
+            threads: 1,
+            python: "python".into(),
+            python_compile: false,
+            compare: vec![],
+            cache_dir: None,
+            trace_dir: None,
+            trace_sync: false,
+            phases: false,
+            output: None,
+        };
+        let builds = [
+            Build {
+                label: "modurl".into(),
+                path: "primary".into(),
+                capabilities: Capabilities {
+                    devices: vec!["cpu".into()],
+                    ..Capabilities::local()
+                },
+            },
+            Build {
+                label: "alternate".into(),
+                path: "alternate".into(),
+                capabilities: Capabilities {
+                    devices: vec!["cuda".into()],
+                    cuda_matmul_tf32: Some(false),
+                    ..Capabilities::local()
+                },
+            },
+        ];
+        for framework in [Framework::Sb3, Framework::Cleanrl] {
+            let case = Case {
+                workload: *workload,
+                target: Target::Cuda,
+                worker: Worker::Python(framework),
+                steps: 512,
+                config: workload.config().unwrap(),
+                samples: vec![],
+                profile: None,
+                skip_reason: None,
+                cache: None,
+                cuda_matmul_tf32: false,
+            };
+            assert!(
+                case.worker
+                    .skip_reason(&case, &options, &builds[..1])
+                    .is_some()
+            );
+            assert_eq!(case.worker.skip_reason(&case, &options, &builds), None);
+        }
+        let reference = comparison_build(&builds, workload, Target::Cuda, &options).unwrap();
+        assert_eq!(reference.label, "alternate");
+        assert_eq!(reference.capabilities.cuda_matmul_tf32, Some(false));
+    }
 
     #[test]
     fn update_expectations_follow_the_workload_config() {
