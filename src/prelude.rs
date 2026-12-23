@@ -54,7 +54,10 @@ pub use crate::gym::{
     VectorizedGymWrapper,
 };
 #[cfg(feature = "multithreading")]
-pub use crate::gym::{MultithreadedStackedMultiGym, MultithreadedVectorizedGymWrapper};
+pub use crate::gym::{
+    MultithreadedStackedMultiGym, MultithreadedVectorizedGymWrapper,
+    WorkStealingVectorizedGymWrapper,
+};
 pub use crate::models::{
     DuelingMLP, Forward, MLP, MaskedLogits, MaskedLogitsError, ModelError,
     probabilistic_model::ExpectationPolicy, probabilistic_model::PolicyTypes,

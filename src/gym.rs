@@ -9,11 +9,15 @@ mod test_support;
 #[cfg(feature = "multithreading")]
 mod threaded;
 mod vectorized;
+#[cfg(feature = "multithreading")]
+mod work_stealing;
 
 pub use stacked::{StackedMultiGym, StackedMultiGymError};
 #[cfg(feature = "multithreading")]
 pub use threaded::{MultithreadedStackedMultiGym, MultithreadedVectorizedGymWrapper};
 pub use vectorized::{VectorizedGymError, VectorizedGymWrapper};
+#[cfg(feature = "multithreading")]
+pub use work_stealing::WorkStealingVectorizedGymWrapper;
 
 /// Unbatched observation item type for an [`ObservationSpace`].
 pub type ObservationItem<S> = <<S as ObservationSpace>::Batch as ObservationBatch>::Item;
