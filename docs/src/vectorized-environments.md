@@ -38,6 +38,27 @@ batching and auto-reset behavior of `VectorizedGymWrapper`. If an inner
 environment returns an error, reset the complete batch before stepping it
 again.
 
+With the same `multithreading` feature, use `WorkStealingVectorizedGymWrapper`
+when you already have a `Vec<G>` of `Send` `Gym` values and want a shared pool
+instead of one worker thread per environment. The wrapper uses a persistent
+Rayon work-stealing thread pool for resets and steps. An environment can run on
+different workers across calls, so use `MultithreadedVectorizedGymWrapper` for
+environments that must be created and used on the same thread.
+
+- `WorkStealingVectorizedGymWrapper::new(envs)` uses the available parallelism,
+  capped at the number of environments, and falls back to one worker if the
+  available parallelism cannot be determined.
+- `WorkStealingVectorizedGymWrapper::with_num_threads(envs, num_threads)` lets
+  you set the pool size explicitly, for example to use fewer workers than
+  environments.
+
+Both constructors reject an empty list with `VectorizedGymError::Empty`.
+`with_num_threads` rejects zero workers with `VectorizedGymError::InvalidThreadCount`,
+and either constructor can return `VectorizedGymError::ThreadPoolBuild` if Rayon
+cannot build the pool. The wrapper preserves environment order and auto-resets
+ended environments. If an inner environment returns an error, reset the whole
+batch before stepping again.
+
 ## Reset Once, Then Step
 
 Before a manual loop, call `reset` once to receive one initial observation per

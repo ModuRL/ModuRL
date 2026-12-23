@@ -176,9 +176,13 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
   `MultithreadedVectorizedGymWrapper<G, I, BA>`.
   Constructors take the associated space values; threaded vectorized construction now returns `Result` and rejects an empty list.
   These wrappers remain behind `multithreading`.
+- The `multithreading` feature now enables `rayon`. Added `WorkStealingVectorizedGymWrapper` in
+  `modurl::gym` to reset and step `Send` environments on a persistent work-stealing thread pool.
 - Updated `VectorizedGymError` and `StackedMultiGymError` for the Burn interfaces.
   Removed `Batch` from both enums.
   Added `VectorizedGymError::Empty` and feature-gated `WorkerDisconnected` variants for threaded failures.
+  With `multithreading`, `VectorizedGymError` also adds `InvalidThreadCount` for a zero worker count and
+  `ThreadPoolBuild` for Rayon pool construction failures.
   The `expected` and `actual` fields of
   `StackedMultiGymError::IncompatibleObservationShape` and
   `StackedMultiGymError::IncompatibleActionShape` now use `Shape` instead of `Vec<usize>`.
@@ -405,6 +409,7 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 
 ### Prelude changes
 
+- With `multithreading`, `modurl::prelude` now exports `WorkStealingVectorizedGymWrapper`.
 - Exposed `clip_gradients` and `ClipGradientsError` at the crate root and in the prelude.
   The helper clips the global L2 norm of model gradients and rejects invalid limits without modifying gradients.
 - Added exports for `Forward`, `ModelError`, `PolicyTypes`, `ActionSpace`, `ObservationSpace`, `ActionMap`, `SpaceError`,
