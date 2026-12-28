@@ -8,7 +8,7 @@
 
 use bon::bon;
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, Param, ParamId},
     optim::{GradientsParams, ModuleOptimizer},
     tensor::{DType, Device, Distribution, Tensor, TensorData, kind::Basic},
 };
@@ -155,6 +155,35 @@ pub struct BoundRndMultiGym<'w, 'm, G, T, P, B = Tensor<2>> {
     models: RndModels<'m, T, P>,
 }
 
+type TargetParamSignature = Vec<(ParamId, Vec<usize>, DType, Device)>;
+
+struct TargetSignatureCollector {
+    params: TargetParamSignature,
+}
+
+impl ModuleVisitor for TargetSignatureCollector {
+    /// Records the ID, shape, dtype, and device of a rank-D Float parameter.
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        let tensor = param.val();
+        self.params.push((
+            param.id,
+            tensor.dims().to_vec(),
+            tensor.dtype(),
+            tensor.device(),
+        ));
+    }
+}
+
+fn target_signature<T: Module>(target: &T) -> Option<TargetParamSignature> {
+    let mut collector = TargetSignatureCollector { params: Vec::new() };
+    target.visit(&mut collector);
+    if collector.params.is_empty() {
+        None
+    } else {
+        Some(collector.params)
+    }
+}
+
 /// Wraps a [`MultiGym`] to add Random Network Distillation (RND) intrinsic exploration rewards.
 ///
 /// Models and optimizer are caller-owned and borrowed per training phase via [`Self::bind`]
@@ -192,6 +221,7 @@ pub struct RndMultiGymWrapper<G, B = Tensor<2>> {
     discounted_intrinsic_returns: Option<Tensor<2>>,
     buffered_observations: Vec<B>,
     buffered_target_features: Vec<Tensor<2>>,
+    buffered_target_signature: Option<TargetParamSignature>,
     last_intrinsic_rewards: Option<Tensor<2>>,
     last_predictor_loss: Option<Tensor<1>>,
 }
@@ -251,6 +281,7 @@ impl<G, B> RndMultiGymWrapper<G, B> {
             discounted_intrinsic_returns: None,
             buffered_observations: Vec::with_capacity(update_interval),
             buffered_target_features: Vec::with_capacity(update_interval),
+            buffered_target_signature: None,
             last_intrinsic_rewards: None,
             last_predictor_loss: None,
         })
@@ -291,6 +322,7 @@ impl<G, B> RndMultiGymWrapper<G, B> {
         if !training {
             self.buffered_observations.clear();
             self.buffered_target_features.clear();
+            self.buffered_target_signature = None;
         }
     }
 
@@ -426,14 +458,37 @@ where
         *models.predictor_network = models.predictor_network.clone().train();
         let predictor_features = models
             .predictor_network
-            .forward(batch)
+            .forward(batch.clone())
             .map_err(RndMultiGymError::PredictorNetwork)?;
 
-        let target_features = if self.buffered_target_features.len() == 1 {
-            self.buffered_target_features[0].clone()
+        let current_signature = target_signature(models.target_network);
+        let target_features = if current_signature.is_some()
+            && self.buffered_target_signature == current_signature
+            && self.buffered_target_features.len() == self.buffered_observations.len()
+        {
+            if self.buffered_target_features.len() == 1 {
+                self.buffered_target_features[0].clone()
+            } else {
+                Tensor::cat(self.buffered_target_features.clone(), 0)
+            }
         } else {
-            Tensor::cat(self.buffered_target_features.clone(), 0)
+            models
+                .target_network
+                .valid()
+                .no_grad()
+                .forward(batch)
+                .map_err(RndMultiGymError::TargetNetwork)?
+                .without_autodiff()
         };
+
+        let target_dims = target_features.dims();
+        let predictor_dims = predictor_features.dims();
+        if target_dims != predictor_dims {
+            return Err(RndMultiGymError::OutputShapeMismatch {
+                target: target_dims,
+                predictor: predictor_dims,
+            });
+        }
 
         let target_on_predictor = target_features
             .to_device(&predictor_features.device())
@@ -477,6 +532,7 @@ where
 
         self.buffered_observations.clear();
         self.buffered_target_features.clear();
+        self.buffered_target_signature = None;
         Ok(())
     }
 
@@ -552,8 +608,21 @@ where
             step.rewards * self.extrinsic_coef + intrinsic_for_step * self.intrinsic_coef;
 
         if self.training {
+            let current_signature = target_signature(models.target_network);
+            if self.buffered_observations.is_empty() {
+                self.buffered_target_signature = current_signature;
+            } else if current_signature.is_none()
+                || self.buffered_target_signature != current_signature
+            {
+                self.buffered_target_features.clear();
+                self.buffered_target_signature = None;
+            }
             self.buffered_observations.push(next_observations);
-            self.buffered_target_features.push(target_features);
+            if self.buffered_target_signature.is_some()
+                && self.buffered_target_features.len() + 1 == self.buffered_observations.len()
+            {
+                self.buffered_target_features.push(target_features);
+            }
         }
 
         Ok(step)
@@ -1219,6 +1288,133 @@ mod tests {
         assert!(
             (ep_ret[1] - non_ep_ret[1]).abs() < 1e-5,
             "non-terminal slot should match: ep={ep_ret:?}, non_ep={non_ep_ret:?}"
+        );
+    }
+
+    #[test]
+    fn rebinding_different_target_recomputes_pending_targets_and_handles_width_changes() {
+        let device = Device::flex().autodiff();
+        let obs = vec![1.0, -0.5, 0.25, 0.75];
+        let gym = ConstantObsMultiGym::new(obs, 1, 0.0, device.clone());
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .learning_rate(1e-2)
+            .update_interval(2)
+            .normalize_intrinsic_rewards(false)
+            .build()
+            .unwrap();
+
+        let actions = Tensor::<2, Int>::zeros([1, 1], &device);
+
+        // Buffer one step with target_a (width 4).
+        let target_a = make_mlp(4, 4, &device, 0.5);
+        let mut predictor_a = make_mlp(4, 4, &device, 0.1);
+        let mut opt_a = AdamConfig::new().init();
+        wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_a)
+                    .predictor_network(&mut predictor_a)
+                    .optimizer(&mut opt_a)
+                    .build(),
+            )
+            .step(actions.clone())
+            .unwrap();
+
+        // Rebind with a different target_b (same width 4) and a predictor identical to target_b.
+        // If stale target_a features were used, MSE loss would be > 0 instead of ~0.
+        let target_b = make_mlp(4, 4, &device, 2.0);
+        let mut predictor_b = target_b.clone();
+        let mut opt_b = AdamConfig::new().init();
+        wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_b)
+                    .predictor_network(&mut predictor_b)
+                    .optimizer(&mut opt_b)
+                    .build(),
+            )
+            .flush_predictor_updates()
+            .unwrap();
+        let loss = wrapper
+            .last_predictor_loss()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            loss < 1e-6,
+            "expected predictor identical to rebound target_b to have ~0 loss, got {loss}"
+        );
+
+        // Buffer one step with width-4 target_a, then rebind with width-8 target_c + predictor_c.
+        // Must recompute targets for width 8 without panicking.
+        wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_a)
+                    .predictor_network(&mut predictor_a)
+                    .optimizer(&mut opt_a)
+                    .build(),
+            )
+            .step(actions.clone())
+            .unwrap();
+
+        let target_c = make_mlp(4, 8, &device, 1.0);
+        let mut predictor_c = target_c.clone();
+        let mut opt_c = AdamConfig::new().init();
+        wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_c)
+                    .predictor_network(&mut predictor_c)
+                    .optimizer(&mut opt_c)
+                    .build(),
+            )
+            .step(actions)
+            .unwrap();
+
+        // Mismatched predictor/target widths during flush must return OutputShapeMismatch, not panic.
+        let err = wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_c)
+                    .predictor_network(&mut predictor_a)
+                    .optimizer(&mut opt_a)
+                    .build(),
+            )
+            .flush_predictor_updates()
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RndMultiGymError::OutputShapeMismatch {
+                target: [2, 8],
+                predictor: [2, 4],
+            }
+        ));
+
+        // Buffers are preserved after the error, and flushing with matching width-8 models succeeds.
+        wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target_c)
+                    .predictor_network(&mut predictor_c)
+                    .optimizer(&mut opt_c)
+                    .build(),
+            )
+            .flush_predictor_updates()
+            .unwrap();
+        let width_8_loss = wrapper
+            .last_predictor_loss()
+            .unwrap()
+            .clone()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        assert!(
+            width_8_loss < 1e-4,
+            "expected predictor identical to rebound width-8 target_c to have ~0 loss, got {width_8_loss}"
         );
     }
 }
