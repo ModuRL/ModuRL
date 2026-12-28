@@ -213,7 +213,6 @@ fn ppo(
         .actor_learning_rate(cfg.learning_rate)
         .critic_learning_rate(cfg.learning_rate)
         .combined_loss(true)
-        .deterministic_gradient_norm(false)
         .build()?;
     let mut logger = PpoUpdates::new(run.warmup_steps);
     let mut agent = PPOAgent::builder()
