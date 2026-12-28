@@ -246,40 +246,14 @@ fn entropy_configuration_rejects_invalid_parameters() {
             Err(SACConfigurationError::InvalidAlpha)
         ));
     }
-    let device = Device::flex().autodiff();
     for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
-            SACEntropyConfiguration::automatic(
-                Param::from_tensor(Tensor::zeros([1], &device)),
-                SgdConfig::new().init(),
-                rate
-            ),
+            SACEntropyConfiguration::automatic(rate),
             Err(SACConfigurationError::InvalidLearningRate)
         ));
     }
     assert!(matches!(
-        SACEntropyConfiguration::automatic(
-            Param::from_tensor(Tensor::zeros([2], &device)),
-            SgdConfig::new().init(),
-            0.1
-        ),
-        Err(SACConfigurationError::InvalidLogAlphaShape)
-    ));
-    assert!(matches!(
-        SACEntropyConfiguration::automatic(
-            Param::from_tensor(Tensor::full([1], f64::NAN, &device)),
-            SgdConfig::new().init(),
-            0.1
-        ),
-        Err(SACConfigurationError::InvalidLogAlpha)
-    ));
-    assert!(matches!(
-        SACEntropyConfiguration::automatic_with_target_schedule(
-            Param::from_tensor(Tensor::zeros([1], &device)),
-            SgdConfig::new().init(),
-            0.1,
-            |_| f64::NAN
-        ),
+        SACEntropyConfiguration::automatic_with_target_schedule(0.1, |_| f64::NAN),
         Err(SACConfigurationError::InvalidTargetEntropySchedule)
     ));
 }
@@ -326,7 +300,7 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
     .unwrap();
     let mut batch = categorical_batch(&device, DType::F64);
     let targets = agent
-        .compute_bellman_targets(&policy, &critics, &batch)
+        .compute_bellman_targets(&policy, &critics, None, &batch)
         .unwrap();
     assert_eq!(targets.dtype(), DType::F64);
     assert!(!targets.is_require_grad());
@@ -544,6 +518,7 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
             &mut policy,
             &mut policy_opt,
             &critics,
+            None,
             &batch,
             &ScheduleProgress::new(None).unwrap(),
         )
@@ -597,9 +572,9 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
             0.01 * (1.0 + progress)
         }
     };
+    let mut log_alpha = Param::from_tensor(Tensor::zeros([1], &device));
+    let mut alpha_opt = SgdConfig::new().init();
     let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-        Param::from_tensor(Tensor::zeros([1], &device)),
-        SgdConfig::new().init(),
         record_rate(&temperature_progress),
         |progress| 1.0 - progress,
     )
@@ -638,6 +613,8 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
                 .policy_optimizer(&mut policy_opt)
                 .critics(&mut critics)
                 .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
                 .build(),
             &mut environment,
             0,
@@ -651,6 +628,8 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
                 .policy_optimizer(&mut policy_opt)
                 .critics(&mut critics)
                 .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
                 .build(),
             &mut environment,
             2,
@@ -673,6 +652,8 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
                 .policy_optimizer(&mut policy_opt)
                 .critics(&mut critics)
                 .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
                 .build(),
             &mut environment,
             2,
@@ -691,6 +672,8 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
                 .policy_optimizer(&mut policy_opt)
                 .critics(&mut critics)
                 .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
                 .build(),
             &mut different_environment,
             1,
@@ -785,7 +768,7 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
         .unwrap(),
     );
     let targets = agent
-        .compute_bellman_targets(&policy, &critics, &batch)
+        .compute_bellman_targets(&policy, &critics, None, &batch)
         .unwrap();
     assert!(!targets.is_require_grad());
     assert_eq!(numbers(targets)[1], 1.0);
@@ -794,6 +777,7 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
             &mut policy,
             &mut policy_opt,
             &critics,
+            None,
             &batch,
             &ScheduleProgress::new(None).unwrap(),
         )
@@ -1288,13 +1272,14 @@ fn integer_and_boolean_observations_reach_user_models_without_casting() {
             &mut policy,
             &mut policy_opt,
             &critics,
+            None,
             &batch,
             &ScheduleProgress::new(None).unwrap(),
         )
         .unwrap();
     assert_eq!(
         agent
-            .compute_bellman_targets(&policy, &critics, &batch)
+            .compute_bellman_targets(&policy, &critics, None, &batch)
             .unwrap()
             .dtype(),
         DType::F64
@@ -1841,19 +1826,10 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
     );
     let make_agent = |target_entropy: Option<f64>| {
         let entropy_config = match target_entropy {
-            Some(target) => SACEntropyConfiguration::automatic_with_target_schedule(
-                Param::from_tensor(Tensor::zeros([1], &device)),
-                SgdConfig::new().init(),
-                0.5,
-                target,
-            )
-            .unwrap(),
-            None => SACEntropyConfiguration::automatic(
-                Param::from_tensor(Tensor::zeros([1], &device)),
-                SgdConfig::new().init(),
-                0.5,
-            )
-            .unwrap(),
+            Some(target) => {
+                SACEntropyConfiguration::automatic_with_target_schedule(0.5, target).unwrap()
+            }
+            None => SACEntropyConfiguration::automatic(0.5).unwrap(),
         };
         SACAgent::<
             SACModelGroup<
@@ -1901,6 +1877,8 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
 
     // Case 1: every row has exactly one legal action -> default target entropy is 0, so alpha stays at 1.0.
     let mut single_legal_agent = make_agent(None);
+    let mut single_log_alpha = Param::from_tensor(Tensor::zeros([1], &device)).train();
+    let mut single_alpha_opt = SgdConfig::new().init();
     let single_obs = crate::observation_batch::LegalActionMaskedObservation::new(
         Tensor::<2>::ones([2, 1], &device),
         Tensor::<2, Bool>::from_data([[false, true, false], [false, true, false]], &device),
@@ -1909,7 +1887,15 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
     let single_weights = Tensor::<3>::from_data([[[0.0f32], [1.0], [0.0]]; 2], &device);
     let progress = ScheduleProgress::new(Some(1)).unwrap();
     let update = single_legal_agent
-        .optimize_temperature(&policy, &single_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(
+            &policy,
+            Some(&mut single_log_alpha),
+            Some(&mut single_alpha_opt),
+            &single_obs,
+            &zero_logs,
+            &single_weights,
+            &progress,
+        )
         .unwrap();
     assert!(
         update.target_entropy.unwrap().abs() < 1e-6,
@@ -1918,7 +1904,8 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
     );
     let alpha_after = single_legal_agent
         .entropy_configuration
-        .alpha_tensor(&zero_logs)
+        .alpha_tensor(Some(&single_log_alpha), &zero_logs)
+        .unwrap()
         .cast(DType::F64)
         .into_scalar::<f64>();
     assert!(
@@ -1928,12 +1915,22 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
 
     // Case 2: batch with different legal-action counts (1 legal vs 3 legal) averages per-row targets.
     let mut mixed_agent = make_agent(None);
+    let mut mixed_log_alpha = Param::from_tensor(Tensor::zeros([1], &device)).train();
+    let mut mixed_alpha_opt = SgdConfig::new().init();
     let mixed_obs = crate::observation_batch::LegalActionMaskedObservation::new(
         Tensor::<2>::ones([2, 1], &device),
         Tensor::<2, Bool>::from_data([[false, true, false], [true, true, true]], &device),
     );
     let mixed_update = mixed_agent
-        .optimize_temperature(&policy, &mixed_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(
+            &policy,
+            Some(&mut mixed_log_alpha),
+            Some(&mut mixed_alpha_opt),
+            &mixed_obs,
+            &zero_logs,
+            &single_weights,
+            &progress,
+        )
         .unwrap();
     let expected_mixed = 0.5 * (0.98 * 1.0_f64.ln() + 0.98 * 3.0_f64.ln());
     assert!(
@@ -1944,8 +1941,154 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
 
     // Case 3: explicit target entropy schedule still takes precedence over the masked default.
     let mut explicit_agent = make_agent(Some(0.42));
+    let mut explicit_log_alpha = Param::from_tensor(Tensor::zeros([1], &device)).train();
+    let mut explicit_alpha_opt = SgdConfig::new().init();
     let explicit_update = explicit_agent
-        .optimize_temperature(&policy, &mixed_obs, &zero_logs, &single_weights, &progress)
+        .optimize_temperature(
+            &policy,
+            Some(&mut explicit_log_alpha),
+            Some(&mut explicit_alpha_opt),
+            &mixed_obs,
+            &zero_logs,
+            &single_weights,
+            &progress,
+        )
         .unwrap();
     assert!((explicit_update.target_entropy.unwrap() - 0.42).abs() < 1e-6);
+}
+
+#[test]
+fn sac_validates_borrowed_log_alpha_and_alpha_optimizer() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let mut env = VectorizedGymWrapper::from(EndingEnv {
+        device: Device::flex(),
+        terminated: false,
+        terminal_width: 1,
+    });
+    let mut policy =
+        ProbabilisticPolicyModel::new(linear_model(1, 2, 0.0, &device), CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let mut critics = vec![discrete_critic(&device, DType::F32)];
+    let mut critic_opts = vec![sgd()];
+
+    let mut auto_agent = SACAgent::builder()
+        .policy_learning_rate(0.1)
+        .critic_learning_rates(vec![0.1])
+        .entropy_configuration(SACEntropyConfiguration::automatic(0.1).unwrap())
+        .action_space(env.action_space())
+        .observation_space(env.observation_space())
+        .replay_capacity(16)
+        .batch_size(2)
+        .training_start(2)
+        .build()
+        .unwrap();
+
+    // Missing log_alpha / alpha_optimizer under automatic entropy
+    assert!(matches!(
+        auto_agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .build(),
+            &mut env,
+            1,
+        ),
+        Err(SACError::MissingAlphaModels)
+    ));
+
+    // Invalid log_alpha shape
+    let mut bad_shape = Param::from_tensor(Tensor::zeros([2], &device));
+    let mut alpha_opt = sgd();
+    assert!(matches!(
+        auto_agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut bad_shape)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            1,
+        ),
+        Err(SACError::ConfigurationError(
+            SACConfigurationError::InvalidLogAlphaShape
+        ))
+    ));
+
+    // Invalid log_alpha dtype
+    let mut bad_dtype = Param::from_tensor(Tensor::zeros([1], (&device, DType::F64)));
+    assert!(matches!(
+        auto_agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut bad_dtype)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            1,
+        ),
+        Err(SACError::ConfigurationError(
+            SACConfigurationError::LogAlphaDType {
+                expected: DType::F32,
+                actual: DType::F64,
+            }
+        ))
+    ));
+
+    // Non-finite log_alpha
+    let mut nan_alpha = Param::from_tensor(Tensor::full([1], f64::NAN, &device));
+    assert!(matches!(
+        auto_agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut nan_alpha)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            1,
+        ),
+        Err(SACError::ConfigurationError(
+            SACConfigurationError::InvalidLogAlpha
+        ))
+    ));
+
+    // Fixed entropy rejects unexpected log_alpha / alpha_optimizer
+    let mut fixed_agent = SACAgent::builder()
+        .policy_learning_rate(0.1)
+        .critic_learning_rates(vec![0.1])
+        .entropy_configuration(SACEntropyConfiguration::fixed(0.2).unwrap())
+        .action_space(env.action_space())
+        .observation_space(env.observation_space())
+        .replay_capacity(16)
+        .batch_size(2)
+        .training_start(2)
+        .build()
+        .unwrap();
+    let mut ok_alpha = Param::from_tensor(Tensor::zeros([1], &device));
+    assert!(matches!(
+        fixed_agent.learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut ok_alpha)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            1,
+        ),
+        Err(SACError::UnexpectedAlphaModels)
+    ));
 }

@@ -78,14 +78,14 @@ pub use crate::spaces::{
 };
 pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{
-    ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
+    BoundRndMultiGym, ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
     EpisodeStatisticsInfo, FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError,
     InputMapMultiGymWrapper, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
     NormalizeObservationGym, NormalizeObservationGymConfigurationError,
     NormalizeObservationGymError, NormalizeObservationGymState, NormalizeRewardGym,
     NormalizeRewardGymConfigurationError, NormalizeRewardGymState, OutputMapMultiGymWrapper,
-    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RndMultiGymConfigurationError,
-    RndMultiGymError, RndMultiGymWrapper, RunningMeanStd, RunningMeanStdError,
-    TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
+    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RndModels,
+    RndMultiGymConfigurationError, RndMultiGymError, RndMultiGymWrapper, RunningMeanStd,
+    RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
 };
 pub use crate::{ClipGradientsError, clip_gradients};

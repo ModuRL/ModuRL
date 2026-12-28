@@ -160,14 +160,16 @@ action distribution stochastic. Use automatic entropy tuning for the standard
 SAC workflow:
 
 ```rust,ignore
-let log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
-let alpha_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
-let entropy = SACEntropyConfiguration::automatic(log_alpha, alpha_optimizer, 3e-4)?;
+let mut log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
+let mut alpha_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
+let entropy = SACEntropyConfiguration::automatic(3e-4)?;
 ```
 
 `automatic` asks the policy for its default target entropy. The built-in
 Gaussian policy uses the negative action-component count. An affine
-distribution transform adjusts that default for its scale.
+distribution transform adjusts that default for its scale. Pass `log_alpha`
+and `alpha_optimizer` per training call via `SACModels` so all trainable state
+stays caller-owned.
 
 Pass a `ParameterSchedule` when the desired entropy should change during the
 run:
@@ -175,8 +177,6 @@ run:
 ```rust,ignore
 let target_entropy = LinearSchedule::new(-2.0, -1.0);
 let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-    log_alpha,
-    alpha_optimizer,
     3e-4,
     target_entropy,
 )?;
@@ -187,14 +187,15 @@ appropriate for the environment's action dimension rather than copying these
 illustrative values.
 
 Use a fixed coefficient when you need a known constant or want to reproduce a
-configuration without an entropy optimizer:
+configuration without an entropy optimizer (omit `.log_alpha` and
+`.alpha_optimizer` from `SACModels`):
 
 ```rust,ignore
 let entropy = SACEntropyConfiguration::fixed(0.2)?;
 ```
 
 Entropy configuration constructors return a typed error for invalid parameters.
-A fixed coefficient must be finite and nonnegative. Automatic tuning requires an explicit learning rate and Float log alpha `[1]`.
+A fixed coefficient must be finite and nonnegative. Automatic tuning requires an explicit learning rate and Float log alpha `[1]` passed through `SACModels`.
 
 ## Assemble the Agent
 
@@ -216,6 +217,8 @@ let models = SACModels::builder()
     .policy_optimizer(&mut policy_optimizer)
     .critics(&mut critics)
     .critic_optimizers(&mut critic_optimizers)
+    .log_alpha(&mut log_alpha)
+    .alpha_optimizer(&mut alpha_optimizer)
     .build();
 agent.learn(models, &mut env, total_timesteps)?;
 ```

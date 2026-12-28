@@ -256,12 +256,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)));
         sac_critic_opts.push(optimizer.init());
     }
-    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-        Param::from_tensor(Tensor::zeros([1], (&device, DType::F32))),
-        optimizer.init(),
-        3e-4,
-        |progress| (1.0 - progress) * 4.0_f64.ln(),
-    )?;
+    let mut sac_log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
+    let mut sac_alpha_opt = optimizer.init();
+    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(3e-4, |progress| {
+        (1.0 - progress) * 4.0_f64.ln()
+    })?;
     let mut sac = SACAgent::<_, _, _, TronError>::builder()
         .policy_learning_rate(3e-4)
         .critic_learning_rates(vec![3e-4, 3e-4])
@@ -330,6 +329,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .policy_optimizer(&mut sac_policy_opt)
                 .critics(&mut sac_critics)
                 .critic_optimizers(&mut sac_critic_opts)
+                .log_alpha(&mut sac_log_alpha)
+                .alpha_optimizer(&mut sac_alpha_opt)
                 .build(),
             &obs[1],
             sac_t,

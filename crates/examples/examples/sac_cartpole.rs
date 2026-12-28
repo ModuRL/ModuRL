@@ -66,12 +66,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?)));
         critic_optimizers.push(AdamWConfig::new().with_weight_decay(0.0).init());
     }
-    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-        Param::from_tensor(Tensor::zeros([1], (&device, DTYPE))),
-        AdamWConfig::new().with_weight_decay(0.0).init(),
-        3e-4,
-        move |progress| (1.0 - progress) * (action_count as f64).ln(),
-    )?;
+    let mut log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DTYPE)));
+    let mut alpha_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
+    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(3e-4, move |progress| {
+        (1.0 - progress) * (action_count as f64).ln()
+    })?;
     let mut grapher = SACGrapher::new();
     let mut agent = SACAgent::builder()
         .dtype(DTYPE)
@@ -92,6 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .policy_optimizer(&mut policy_optimizer)
         .critics(&mut critics)
         .critic_optimizers(&mut critic_optimizers)
+        .log_alpha(&mut log_alpha)
+        .alpha_optimizer(&mut alpha_optimizer)
         .build();
     agent.learn(models, &mut env, total_timesteps)?;
     grapher.display();

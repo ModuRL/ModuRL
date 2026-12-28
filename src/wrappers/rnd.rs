@@ -137,7 +137,28 @@ impl BatchedRunningStats {
     }
 }
 
+/// Borrowed target network, predictor network, and predictor optimizer passed into [`RndMultiGymWrapper`].
+///
+/// The target network is evaluated in frozen inference mode (`.valid().no_grad()`);
+/// the predictor network is placed in training mode during optimization steps and should
+/// live on an autodiff-enabled device (e.g. `Device::flex().autodiff()`).
+#[derive(bon::Builder)]
+pub struct RndModels<'m, T, P> {
+    pub(crate) target_network: &'m T,
+    pub(crate) predictor_network: &'m mut P,
+    pub(crate) optimizer: &'m mut ModuleOptimizer,
+}
+
+/// Short-lived [`MultiGym`] adapter binding [`RndMultiGymWrapper`] to caller-owned [`RndModels`].
+pub struct BoundRndMultiGym<'w, 'm, G, T, P, B = Tensor<2>> {
+    wrapper: &'w mut RndMultiGymWrapper<G, B>,
+    models: RndModels<'m, T, P>,
+}
+
 /// Wraps a [`MultiGym`] to add Random Network Distillation (RND) intrinsic exploration rewards.
+///
+/// Models and optimizer are caller-owned and borrowed per training phase via [`Self::bind`]
+/// (or per step via [`Self::step_with_models`] / [`Self::flush_predictor_updates`]).
 ///
 /// Note: this wrapper does not normalize observations internally. Supply normalized observations
 /// (for example by wrapping inner environments with [`crate::wrappers::NormalizeObservationGym`]
@@ -155,15 +176,8 @@ impl BatchedRunningStats {
 ///    intrinsic returns and combines them with extrinsic rewards:
 ///    `rewards = extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`.
 /// 5. Buffers the detached observations and cached target features for the next predictor update.
-pub struct RndMultiGymWrapper<G, T, P, B = Tensor<2>>
-where
-    T: Module,
-    P: Module,
-{
+pub struct RndMultiGymWrapper<G, B = Tensor<2>> {
     gym: G,
-    target_network: T,
-    predictor_network: P,
-    optimizer: ModuleOptimizer,
     learning_rate: f64,
     extrinsic_coef: f64,
     intrinsic_coef: f64,
@@ -183,22 +197,14 @@ where
 }
 
 #[bon]
-impl<G, T, P, B> RndMultiGymWrapper<G, T, P, B>
-where
-    T: Module,
-    P: Module,
-{
+impl<G, B> RndMultiGymWrapper<G, B> {
     /// Builds an RND wrapper around `gym`.
     ///
-    /// `target_network` is frozen with `.valid().no_grad()` so its parameters never update.
-    /// `predictor_network` is placed in training mode and should live on an autodiff-enabled
-    /// device (e.g. `Device::flex().autodiff()`).
+    /// Supply `target_network`, `predictor_network`, and `optimizer` via [`RndModels`] and
+    /// [`Self::bind`] (or [`Self::step_with_models`] / [`Self::flush_predictor_updates`]).
     #[builder]
     pub fn new(
         gym: G,
-        target_network: T,
-        predictor_network: P,
-        #[builder(into)] optimizer: ModuleOptimizer,
         #[builder(default = 1e-4)] learning_rate: f64,
         #[builder(default = 1.0)] extrinsic_coef: f64,
         #[builder(default = 1.0)] intrinsic_coef: f64,
@@ -231,9 +237,6 @@ where
 
         Ok(Self {
             gym,
-            target_network: target_network.valid().no_grad(),
-            predictor_network: predictor_network.train(),
-            optimizer,
             learning_rate,
             extrinsic_coef,
             intrinsic_coef,
@@ -253,6 +256,17 @@ where
         })
     }
 
+    /// Binds caller-owned RND networks and optimizer to produce a temporary [`MultiGym`].
+    pub fn bind<'w, 'm, T, P>(
+        &'w mut self,
+        models: RndModels<'m, T, P>,
+    ) -> BoundRndMultiGym<'w, 'm, G, T, P, B> {
+        BoundRndMultiGym {
+            wrapper: self,
+            models,
+        }
+    }
+
     pub fn inner(&self) -> &G {
         &self.gym
     }
@@ -263,14 +277,6 @@ where
 
     pub fn into_inner(self) -> G {
         self.gym
-    }
-
-    pub fn target_network(&self) -> &T {
-        &self.target_network
-    }
-
-    pub fn predictor_network(&self) -> &P {
-        &self.predictor_network
     }
 
     /// Returns whether predictor weights and running normalization statistics update on `step`.
@@ -373,32 +379,43 @@ where
     }
 }
 
-impl<G, T, P, B> RndMultiGymWrapper<G, T, P, B>
+impl<G, B> RndMultiGymWrapper<G, B>
 where
     B: ObservationBatch,
-    T: Module + Forward<B, Output = Tensor<2>>,
-    P: Module + Forward<B, Output = Tensor<2>>,
 {
     /// Runs a predictor optimization step on all currently buffered observations and clears the
     /// buffer on success. If the update fails, buffered observations and cached targets are
     /// preserved.
-    pub fn flush_predictor_updates(
+    pub fn flush_predictor_updates<T, P>(
         &mut self,
-    ) -> Result<(), RndMultiGymError<std::convert::Infallible, T::Error, P::Error>> {
+        models: &mut RndModels<'_, T, P>,
+    ) -> Result<(), RndMultiGymError<std::convert::Infallible, T::Error, P::Error>>
+    where
+        T: Module + Forward<B, Output = Tensor<2>>,
+        P: Module + Forward<B, Output = Tensor<2>>,
+    {
         if self.buffered_observations.is_empty() {
             return Ok(());
         }
-        self.update_predictor()
+        self.update_predictor(models)
     }
 
-    fn update_predictor<GE>(&mut self) -> Result<(), RndMultiGymError<GE, T::Error, P::Error>> {
+    fn update_predictor<GE, T, P>(
+        &mut self,
+        models: &mut RndModels<'_, T, P>,
+    ) -> Result<(), RndMultiGymError<GE, T::Error, P::Error>>
+    where
+        T: Module + Forward<B, Output = Tensor<2>>,
+        P: Module + Forward<B, Output = Tensor<2>>,
+    {
         let batch = if self.buffered_observations.len() == 1 {
             self.buffered_observations[0].clone()
         } else {
             B::cat(self.buffered_observations.clone())?
         };
 
-        let predictor_features = self
+        *models.predictor_network = models.predictor_network.clone().train();
+        let predictor_features = models
             .predictor_network
             .forward(batch)
             .map_err(RndMultiGymError::PredictorNetwork)?;
@@ -440,39 +457,37 @@ where
 
         self.last_predictor_loss = Some(loss.clone().without_autodiff());
 
-        let mut grads = GradientsParams::from_grads(loss.backward(), &self.predictor_network);
+        let mut grads = GradientsParams::from_grads(loss.backward(), models.predictor_network);
         if let Some(max_norm) = self.gradient_clip {
-            clip_gradients(&self.predictor_network, &mut grads, max_norm)?;
+            clip_gradients(models.predictor_network, &mut grads, max_norm)?;
         }
-        self.predictor_network =
-            self.optimizer
-                .step(self.learning_rate, self.predictor_network.clone(), grads);
+        *models.predictor_network =
+            models
+                .optimizer
+                .step(self.learning_rate, models.predictor_network.clone(), grads);
 
         self.buffered_observations.clear();
         self.buffered_target_features.clear();
         Ok(())
     }
-}
 
-impl<G, T, P, B, I, const A: usize, AK: Basic> MultiGym<I, A> for RndMultiGymWrapper<G, T, P, B>
-where
-    G: MultiGym<I, A>,
-    B: ObservationBatch,
-    G::ObservationSpace: ObservationSpace<Batch = B>,
-    G::ActionSpace: ActionSpace<A, Kind = AK>,
-    T: Module + Forward<B, Output = Tensor<2>>,
-    P: Module + Forward<B, Output = Tensor<2>>,
-{
-    type Error = RndMultiGymError<G::Error, T::Error, P::Error>;
-    type ActionSpace = G::ActionSpace;
-    type ObservationSpace = G::ObservationSpace;
-
-    fn step(
+    /// Steps the wrapped gym using borrowed [`RndModels`], adding intrinsic novelty rewards and
+    /// running any scheduled predictor optimization step.
+    #[allow(clippy::type_complexity)]
+    pub fn step_with_models<T, P, I, const A: usize, AK: Basic>(
         &mut self,
-        action: <Self::ActionSpace as crate::tensor_rank::TensorBatchTypes>::Batch,
-    ) -> Result<MultiGymStepInfo<I, B>, Self::Error> {
+        models: &mut RndModels<'_, T, P>,
+        action: <G::ActionSpace as crate::tensor_rank::TensorBatchTypes>::Batch,
+    ) -> Result<MultiGymStepInfo<I, B>, RndMultiGymError<G::Error, T::Error, P::Error>>
+    where
+        G: MultiGym<I, A>,
+        G::ObservationSpace: ObservationSpace<Batch = B>,
+        G::ActionSpace: ActionSpace<A, Kind = AK>,
+        T: Module + Forward<B, Output = Tensor<2>>,
+        P: Module + Forward<B, Output = Tensor<2>>,
+    {
         if self.training && self.buffered_observations.len() >= self.update_interval {
-            self.update_predictor()?;
+            self.update_predictor(models)?;
         }
 
         let mut step = self.gym.step(action).map_err(RndMultiGymError::Gym)?;
@@ -480,12 +495,12 @@ where
 
         let next_observations = step.transition_next_observations()?.without_autodiff();
 
-        let target_features = self
-            .target_network
+        let target_valid = models.target_network.valid().no_grad();
+        let target_features = target_valid
             .forward(next_observations.clone())
             .map_err(RndMultiGymError::TargetNetwork)?
             .without_autodiff();
-        let predictor_valid = self.predictor_network.valid();
+        let predictor_valid = models.predictor_network.valid();
         let predictor_features = predictor_valid
             .forward(next_observations.clone())
             .map_err(RndMultiGymError::PredictorNetwork)?
@@ -532,21 +547,77 @@ where
         Ok(step)
     }
 
-    fn reset(&mut self) -> Result<B, Self::Error> {
+    /// Resets the wrapped gym and clears per-episode discounted intrinsic returns.
+    pub fn reset<I, const A: usize>(&mut self) -> Result<B, G::Error>
+    where
+        G: MultiGym<I, A>,
+        G::ObservationSpace: ObservationSpace<Batch = B>,
+    {
         self.discounted_intrinsic_returns = None;
-        self.gym.reset().map_err(RndMultiGymError::Gym)
+        self.gym.reset()
+    }
+}
+
+impl<'w, 'm, G, T, P, B> BoundRndMultiGym<'w, 'm, G, T, P, B> {
+    pub fn wrapper(&self) -> &RndMultiGymWrapper<G, B> {
+        self.wrapper
+    }
+
+    pub fn wrapper_mut(&mut self) -> &mut RndMultiGymWrapper<G, B> {
+        self.wrapper
+    }
+}
+
+impl<'w, 'm, G, T, P, B> BoundRndMultiGym<'w, 'm, G, T, P, B>
+where
+    B: ObservationBatch,
+    T: Module + Forward<B, Output = Tensor<2>>,
+    P: Module + Forward<B, Output = Tensor<2>>,
+{
+    /// Runs a predictor optimization step on all currently buffered observations and clears the
+    /// buffer on success.
+    pub fn flush_predictor_updates(
+        &mut self,
+    ) -> Result<(), RndMultiGymError<std::convert::Infallible, T::Error, P::Error>> {
+        self.wrapper.flush_predictor_updates(&mut self.models)
+    }
+}
+
+impl<'w, 'm, G, T, P, B, I, const A: usize, AK: Basic> MultiGym<I, A>
+    for BoundRndMultiGym<'w, 'm, G, T, P, B>
+where
+    G: MultiGym<I, A>,
+    B: ObservationBatch,
+    G::ObservationSpace: ObservationSpace<Batch = B>,
+    G::ActionSpace: ActionSpace<A, Kind = AK>,
+    T: Module + Forward<B, Output = Tensor<2>>,
+    P: Module + Forward<B, Output = Tensor<2>>,
+{
+    type Error = RndMultiGymError<G::Error, T::Error, P::Error>;
+    type ActionSpace = G::ActionSpace;
+    type ObservationSpace = G::ObservationSpace;
+
+    fn step(
+        &mut self,
+        action: <Self::ActionSpace as crate::tensor_rank::TensorBatchTypes>::Batch,
+    ) -> Result<MultiGymStepInfo<I, B>, Self::Error> {
+        self.wrapper.step_with_models(&mut self.models, action)
+    }
+
+    fn reset(&mut self) -> Result<B, Self::Error> {
+        self.wrapper.reset().map_err(RndMultiGymError::Gym)
     }
 
     fn action_space(&self) -> Self::ActionSpace {
-        self.gym.action_space()
+        self.wrapper.gym.action_space()
     }
 
     fn observation_space(&self) -> Self::ObservationSpace {
-        self.gym.observation_space()
+        self.wrapper.gym.observation_space()
     }
 
     fn num_envs(&self) -> usize {
-        self.gym.num_envs()
+        self.wrapper.gym.num_envs()
     }
 }
 
@@ -683,15 +754,9 @@ mod tests {
     fn rejects_invalid_configuration() {
         let device = Device::flex().autodiff();
         let gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 0.0, device.clone());
-        let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
 
-        let result: Result<RndMultiGymWrapper<_, _, _>, _> = RndMultiGymWrapper::builder()
+        let result: Result<RndMultiGymWrapper<_>, _> = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .learning_rate(0.0)
             .build();
         assert!(matches!(
@@ -700,14 +765,8 @@ mod tests {
         ));
 
         let gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 0.0, device.clone());
-        let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
-        let result: Result<RndMultiGymWrapper<_, _, _>, _> = RndMultiGymWrapper::builder()
+        let result: Result<RndMultiGymWrapper<_>, _> = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .update_interval(0)
             .build();
         assert!(matches!(
@@ -716,14 +775,8 @@ mod tests {
         ));
 
         let gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 0.0, device.clone());
-        let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
-        let result: Result<RndMultiGymWrapper<_, _, _>, _> = RndMultiGymWrapper::builder()
+        let result: Result<RndMultiGymWrapper<_>, _> = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .update_proportion(0.0)
             .build();
         assert!(matches!(
@@ -735,6 +788,9 @@ mod tests {
     #[test]
     fn invalid_gradient_clip_fails_when_updating_the_predictor() {
         let device = Device::flex().autodiff();
+        let target = make_mlp(4, 8, &device, 0.5);
+        let mut predictor = make_mlp(4, 8, &device, 0.1);
+        let mut optimizer = AdamConfig::new().init();
         let mut wrapper = RndMultiGymWrapper::builder()
             .gym(ConstantObsMultiGym::new(
                 vec![1.0; 8],
@@ -742,16 +798,20 @@ mod tests {
                 0.0,
                 device.clone(),
             ))
-            .target_network(make_mlp(4, 8, &device, 0.5))
-            .predictor_network(make_mlp(4, 8, &device, 0.1))
-            .optimizer(AdamConfig::new().init())
             .gradient_clip(f64::INFINITY)
             .build()
             .unwrap();
+        let mut bound = wrapper.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut optimizer)
+                .build(),
+        );
         let actions = Tensor::<2, Int>::zeros([2, 1], &device);
-        wrapper.step(actions.clone()).unwrap();
+        bound.step(actions.clone()).unwrap();
         assert!(matches!(
-            wrapper.step(actions),
+            bound.step(actions),
             Err(RndMultiGymError::ClipGradients(
                 ClipGradientsError::InvalidMaxNorm
             ))
@@ -763,14 +823,11 @@ mod tests {
         let device = Device::flex().autodiff();
         let gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 2.0, device.clone());
         let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
+        let mut predictor = make_mlp(4, 8, &device, 0.1);
+        let mut optimizer = AdamConfig::new().init();
 
         let mut wrapper = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .learning_rate(1e-2)
             .extrinsic_coef(1.0)
             .intrinsic_coef(0.5)
@@ -779,15 +836,22 @@ mod tests {
             .build()
             .unwrap();
 
+        let mut bound = wrapper.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut optimizer)
+                .build(),
+        );
         let actions = Tensor::<2, Int>::zeros([2, 1], &device);
-        let r1 = wrapper
+        let r1 = bound
             .step(actions.clone())
             .unwrap()
             .rewards
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
-        let r2 = wrapper
+        let r2 = bound
             .step(actions)
             .unwrap()
             .rewards
@@ -807,20 +871,24 @@ mod tests {
         gym.terminal_obs = Some(vec![3.0, 3.0, 3.0, 3.0]);
 
         let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
+        let mut predictor = make_mlp(4, 8, &device, 0.1);
+        let mut optimizer = AdamConfig::new().init();
 
         let mut wrapper = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .normalize_intrinsic_rewards(false)
             .training(false)
             .build()
             .unwrap();
 
-        let step = wrapper
+        let mut bound = wrapper.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut optimizer)
+                .build(),
+        );
+        let step = bound
             .step(Tensor::<2, Int>::zeros([2, 1], &device))
             .unwrap();
         let rewards = step.rewards.into_data().try_to_vec::<f32>().unwrap();
@@ -840,14 +908,11 @@ mod tests {
             inner: make_mlp(4, 8, &device, 0.5),
             calls: target_calls.clone(),
         };
-        let predictor = make_mlp(4, 8, &device, 0.1);
-        let optimizer = AdamConfig::new().init();
+        let mut predictor = make_mlp(4, 8, &device, 0.1);
+        let mut optimizer = AdamConfig::new().init();
 
         let mut wrapper = RndMultiGymWrapper::builder()
             .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
             .learning_rate(1e-2)
             .normalize_intrinsic_rewards(false)
             .build()
@@ -857,9 +922,9 @@ mod tests {
             [[1.0f32, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
             &device.clone().without_autodiff(),
         );
-        let initial_target_out = wrapper
-            .target_network()
+        let initial_target_out = target
             .inner
+            .valid()
             .forward(obs_sample.clone())
             .unwrap()
             .into_data()
@@ -868,6 +933,13 @@ mod tests {
 
         let actions = Tensor::<2, Int>::zeros([2, 1], &device);
         let initial_reward = wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target)
+                    .predictor_network(&mut predictor)
+                    .optimizer(&mut optimizer)
+                    .build(),
+            )
             .step(actions.clone())
             .unwrap()
             .rewards
@@ -876,15 +948,29 @@ mod tests {
             .unwrap()[0];
         assert!(initial_reward > 0.0);
 
+        let mut bound = wrapper.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut optimizer)
+                .build(),
+        );
         for _ in 0..40 {
-            wrapper.step(actions.clone()).unwrap();
+            bound.step(actions.clone()).unwrap();
         }
-        wrapper.flush_predictor_updates().unwrap();
+        bound.flush_predictor_updates().unwrap();
         // Each step should evaluate the target network exactly once (cached for predictor updates).
         assert_eq!(target_calls.load(Ordering::Relaxed), 41);
 
         wrapper.set_training(false);
         let seen_reward = wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target)
+                    .predictor_network(&mut predictor)
+                    .optimizer(&mut optimizer)
+                    .build(),
+            )
             .step(actions.clone())
             .unwrap()
             .rewards
@@ -896,9 +982,9 @@ mod tests {
             "expected predictor error to drop significantly: initial={initial_reward}, seen={seen_reward}"
         );
 
-        let final_target_out = wrapper
-            .target_network()
+        let final_target_out = target
             .inner
+            .valid()
             .forward(obs_sample)
             .unwrap()
             .into_data()
@@ -909,6 +995,13 @@ mod tests {
         // Switch inner gym to a novel unseen observation.
         wrapper.inner_mut().obs = vec![-2.5, 3.0, -1.5, 2.5, -2.5, 3.0, -1.5, 2.5];
         let unseen_reward = wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target)
+                    .predictor_network(&mut predictor)
+                    .optimizer(&mut optimizer)
+                    .build(),
+            )
             .step(actions)
             .unwrap()
             .rewards
@@ -1011,24 +1104,25 @@ mod tests {
         let target = FlattenU8FramesMlp {
             mlp: make_mlp(4 * 8 * 8, 8, &device, 0.2),
         };
-        let predictor = FlattenU8FramesMlp {
+        let mut predictor = FlattenU8FramesMlp {
             mlp: make_mlp(4 * 8 * 8, 8, &device, 0.05),
         };
-        let optimizer = AdamConfig::new().init();
+        let mut optimizer = AdamConfig::new().init();
 
-        let mut wrapper = RndMultiGymWrapper::builder()
-            .gym(gym)
-            .target_network(target)
-            .predictor_network(predictor)
-            .optimizer(optimizer)
-            .build()
-            .unwrap();
+        let mut wrapper = RndMultiGymWrapper::builder().gym(gym).build().unwrap();
+        let mut bound = wrapper.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut optimizer)
+                .build(),
+        );
 
-        let reset_obs = wrapper.reset().unwrap();
+        let reset_obs = bound.reset().unwrap();
         assert_eq!(reset_obs.dims(), [2, 4, 8, 8]);
         assert_eq!(reset_obs.dtype(), DType::U8);
 
-        let step = wrapper
+        let step = bound
             .step(Tensor::<2, Int>::zeros([2, 1], &device))
             .unwrap();
         assert_eq!(step.observations.dims(), [2, 4, 8, 8]);
@@ -1036,7 +1130,7 @@ mod tests {
         let rewards = step.rewards.into_data().try_to_vec::<f32>().unwrap();
         assert!(rewards.iter().all(|&r| r.is_finite() && r > 0.0));
 
-        wrapper.flush_predictor_updates().unwrap();
+        bound.flush_predictor_updates().unwrap();
         assert!(wrapper.last_predictor_loss().is_some());
     }
 
@@ -1044,15 +1138,15 @@ mod tests {
     fn episodic_vs_non_episodic_intrinsic_returns() {
         let device = Device::flex().autodiff();
         let target = make_mlp(4, 8, &device, 0.5);
-        let predictor = make_mlp(4, 8, &device, 0.1);
+        let mut predictor_non_ep = make_mlp(4, 8, &device, 0.1);
+        let mut predictor_ep = predictor_non_ep.clone();
+        let mut opt_non_ep = AdamConfig::new().init();
+        let mut opt_ep = AdamConfig::new().init();
         let build_wrapper = |non_episodic: bool| {
             let mut gym = ConstantObsMultiGym::new(vec![1.0; 8], 2, 0.0, device.clone());
             gym.terminal_obs = Some(vec![1.0; 4]);
             RndMultiGymWrapper::builder()
                 .gym(gym)
-                .target_network(target.clone())
-                .predictor_network(predictor.clone())
-                .optimizer(AdamConfig::new().init())
                 .normalize_intrinsic_rewards(true)
                 .non_episodic_intrinsic_returns(non_episodic)
                 .gamma_intrinsic(0.99)
@@ -1066,10 +1160,24 @@ mod tests {
         let actions = Tensor::<2, Int>::zeros([2, 1], &device);
 
         // Step 1 initializes returns; step 2 sees terminated[0] == true.
-        non_episodic.step(actions.clone()).unwrap();
-        episodic.step(actions.clone()).unwrap();
-        non_episodic.step(actions.clone()).unwrap();
-        episodic.step(actions).unwrap();
+        let mut bound_non_ep = non_episodic.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor_non_ep)
+                .optimizer(&mut opt_non_ep)
+                .build(),
+        );
+        let mut bound_ep = episodic.bind(
+            RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor_ep)
+                .optimizer(&mut opt_ep)
+                .build(),
+        );
+        bound_non_ep.step(actions.clone()).unwrap();
+        bound_ep.step(actions.clone()).unwrap();
+        bound_non_ep.step(actions.clone()).unwrap();
+        bound_ep.step(actions).unwrap();
 
         let non_ep_ret = non_episodic
             .discounted_intrinsic_returns

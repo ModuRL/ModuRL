@@ -305,6 +305,10 @@ pub enum SACError<PE, GE, SE, CE = std::convert::Infallible> {
         critics: usize,
         optimizers: usize,
     },
+    #[error("automatic entropy requires both log_alpha and alpha_optimizer in SACModels")]
+    MissingAlphaModels,
+    #[error("fixed entropy does not accept log_alpha or alpha_optimizer in SACModels")]
+    UnexpectedAlphaModels,
     #[error("invalid SAC configuration: {0}")]
     ConfigurationError(#[from] SACConfigurationError),
     #[error("SAC {field} shape differs: expected {expected:?}, got {actual:?}")]
@@ -355,8 +359,6 @@ pub struct SACEntropyConfiguration {
 
 enum SACEntropyConfigurationKind {
     Automatic {
-        log_alpha: Param<Tensor<1>>,
-        optimizer: ModuleOptimizer,
         learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
         target_entropy_schedule: Option<Box<dyn ParameterSchedule>>,
     },
@@ -366,38 +368,26 @@ enum SACEntropyConfigurationKind {
 }
 
 impl SACEntropyConfiguration {
-    /// Owns Float log alpha `[1]` and its optimizer. Enables its gradients while preserving dtype and device.
-    /// Accepts a fixed or scheduled learning rate; rejects invalid initial values and nonscalar log alpha.
+    /// Configures automatic temperature tuning using a fixed or scheduled learning rate.
+    /// Supply `log_alpha` and `alpha_optimizer` per training call via [`SACModels`].
     pub fn automatic(
-        log_alpha: Param<Tensor<1>>,
-        optimizer: impl Into<ModuleOptimizer>,
         learning_rate: impl ParameterSchedule + Send + Sync + 'static,
     ) -> Result<Self, SACConfigurationError> {
-        if log_alpha.val().dims() != [1] {
-            return Err(SACConfigurationError::InvalidLogAlphaShape);
-        }
-        if !log_alpha.val().try_into_scalar::<f64>()?.is_finite() {
-            return Err(SACConfigurationError::InvalidLogAlpha);
-        }
         if checked_learning_rate(learning_rate.value(0.0)).is_none() {
             return Err(SACConfigurationError::InvalidLearningRate);
         }
 
         Ok(Self {
             kind: SACEntropyConfigurationKind::Automatic {
-                log_alpha: log_alpha.train(),
-                optimizer: optimizer.into(),
                 learning_rate: Arc::new(learning_rate),
                 target_entropy_schedule: None,
             },
         })
     }
 
-    /// Owns Float log alpha `[1]`, its optimizer, and a target-entropy schedule over collected transitions.
-    /// Preserves dtype and device; rejects invalid automatic settings or non-finite schedule endpoints.
+    /// Configures automatic temperature tuning with a target-entropy schedule over collected transitions.
+    /// Supply `log_alpha` and `alpha_optimizer` per training call via [`SACModels`].
     pub fn automatic_with_target_schedule(
-        log_alpha: Param<Tensor<1>>,
-        optimizer: impl Into<ModuleOptimizer>,
         learning_rate: impl ParameterSchedule + Send + Sync + 'static,
         target_entropy_schedule: impl ParameterSchedule + 'static,
     ) -> Result<Self, SACConfigurationError> {
@@ -407,7 +397,7 @@ impl SACEntropyConfiguration {
             return Err(SACConfigurationError::InvalidTargetEntropySchedule);
         }
 
-        let mut configuration = Self::automatic(log_alpha, optimizer, learning_rate)?;
+        let mut configuration = Self::automatic(learning_rate)?;
         if let SACEntropyConfigurationKind::Automatic {
             target_entropy_schedule: schedule,
             ..
@@ -432,16 +422,22 @@ impl SACEntropyConfiguration {
 
     /// Returns detached Float alpha `[1]` on the reference tensor's device and in its dtype.
     /// The rank-D reference keeps its layout; this scalar broadcasts over batch, candidate, and event axes.
-    fn alpha_tensor<const D: usize>(&self, like: &Tensor<D>) -> Tensor<1> {
+    fn alpha_tensor<const D: usize>(
+        &self,
+        log_alpha: Option<&Param<Tensor<1>>>,
+        like: &Tensor<D>,
+    ) -> Option<Tensor<1>> {
         match &self.kind {
-            SACEntropyConfigurationKind::Automatic { log_alpha, .. } => log_alpha
-                .val()
-                .detach()
-                .exp()
-                .to_device(&like.device())
-                .cast(like.dtype()),
+            SACEntropyConfigurationKind::Automatic { .. } => log_alpha.map(|log_alpha| {
+                log_alpha
+                    .val()
+                    .detach()
+                    .exp()
+                    .to_device(&like.device())
+                    .cast(like.dtype())
+            }),
             SACEntropyConfigurationKind::Fixed { alpha } => {
-                Tensor::full([1], *alpha, (&like.device(), like.dtype()))
+                Some(Tensor::full([1], *alpha, (&like.device(), like.dtype())))
             }
         }
     }
@@ -655,13 +651,15 @@ where
     type ModelGroup = SACModelGroup<P, N, O, Tensor<A, H>, Tensor<L>, Tensor<C, H>>;
 }
 
-/// Borrowed policy, critics, and optimizers passed into SAC `learn` / `learn_from_timesteps`.
+/// Borrowed policy, critics, optimizers, and optional automatic entropy temperature passed into SAC `learn` / `learn_from_timesteps`.
 #[derive(bon::Builder)]
 pub struct SACModels<'m, P, N: Module> {
     pub(crate) policy: &'m mut P,
     pub(crate) policy_optimizer: &'m mut ModuleOptimizer,
     pub(crate) critics: &'m mut [OnlineTarget<N>],
     pub(crate) critic_optimizers: &'m mut [ModuleOptimizer],
+    pub(crate) log_alpha: Option<&'m mut Param<Tensor<1>>>,
+    pub(crate) alpha_optimizer: Option<&'m mut ModuleOptimizer>,
 }
 
 /// SAC agent holding replay, entropy, and schedule state; models and optimizers are borrowed per call.
@@ -778,16 +776,6 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
         }
         let samples = NonZeroUsize::new(samples).ok_or(SACConfigurationError::ZeroSamples)?;
 
-        if let SACEntropyConfigurationKind::Automatic { log_alpha, .. } =
-            &entropy_configuration.kind
-            && log_alpha.val().dtype() != dtype
-        {
-            return Err(SACConfigurationError::LogAlphaDType {
-                expected: dtype,
-                actual: log_alpha.val().dtype(),
-            });
-        }
-
         validate_observation_shape(&observation_space.shape())?;
         space_storage_shape::<A>("action", action_space.shape(), replay_capacity)?;
         space_storage_shape::<L>(
@@ -874,15 +862,9 @@ where
         &mut self,
         devices: impl IntoIterator<Item = Device>,
     ) -> Result<(Device, Device), SACError<PE, GE, SE, CE>> {
-        let log_alpha_device = match &self.entropy_configuration.kind {
-            SACEntropyConfigurationKind::Automatic { log_alpha, .. } => {
-                Some(log_alpha.val().device())
-            }
-            SACEntropyConfigurationKind::Fixed { .. } => None,
-        };
         let config = self
             .replay_device_state
-            .resolve_from_models(devices.into_iter().chain(log_alpha_device))
+            .resolve_from_models(devices)
             .ok_or(SACError::ConfigurationError(
                 SACConfigurationError::ModelDevice,
             ))?;
@@ -891,7 +873,7 @@ where
 
     fn validate_train_models(
         &mut self,
-        models: &SACModels<'_, P, N>,
+        models: &mut SACModels<'_, P, N>,
     ) -> Result<(Device, Device), SACError<PE, GE, SE, CE>> {
         if models.critics.len() != self.critic_learning_rates.len()
             || models.critic_optimizers.len() != self.critic_learning_rates.len()
@@ -902,12 +884,43 @@ where
                 optimizers: models.critic_optimizers.len(),
             });
         }
+        let log_alpha_device = match &self.entropy_configuration.kind {
+            SACEntropyConfigurationKind::Automatic { .. } => {
+                let (Some(log_alpha), Some(_)) =
+                    (&mut models.log_alpha, &mut models.alpha_optimizer)
+                else {
+                    return Err(SACError::MissingAlphaModels);
+                };
+                if log_alpha.val().dims() != [1] {
+                    return Err(SACConfigurationError::InvalidLogAlphaShape.into());
+                }
+                if log_alpha.val().dtype() != self.dtype {
+                    return Err(SACConfigurationError::LogAlphaDType {
+                        expected: self.dtype,
+                        actual: log_alpha.val().dtype(),
+                    }
+                    .into());
+                }
+                if !log_alpha.val().try_into_scalar::<f64>()?.is_finite() {
+                    return Err(SACConfigurationError::InvalidLogAlpha.into());
+                }
+                **log_alpha = log_alpha.clone().train();
+                Some(log_alpha.val().device())
+            }
+            SACEntropyConfigurationKind::Fixed { .. } => {
+                if models.log_alpha.is_some() || models.alpha_optimizer.is_some() {
+                    return Err(SACError::UnexpectedAlphaModels);
+                }
+                None
+            }
+        };
         self.resolve_devices(
             models
                 .policy
                 .devices()
                 .into_iter()
-                .chain(models.critics.iter().flat_map(Module::devices)),
+                .chain(models.critics.iter().flat_map(Module::devices))
+                .chain(log_alpha_device),
         )
     }
 
@@ -1069,6 +1082,7 @@ where
         &self,
         policy: &P,
         critics: &[OnlineTarget<N>],
+        log_alpha: Option<&Param<Tensor<1>>>,
         batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
     ) -> Result<Tensor<2>, SACError<PE, GE, SE, CE>> {
         let terms = policy
@@ -1099,7 +1113,8 @@ where
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&logs)
+            .alpha_tensor(log_alpha, &logs)
+            .ok_or(SACError::MissingAlphaModels)?
             .reshape([1, 1, 1]);
         let next_values = ((values - logs * alpha) * weights)
             .sum_dim(1)
@@ -1187,6 +1202,7 @@ where
         policy: &mut P,
         policy_optimizer: &mut ModuleOptimizer,
         critics: &[OnlineTarget<N>],
+        log_alpha: Option<&Param<Tensor<1>>>,
         batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
         progress: &ScheduleProgress,
     ) -> Result<SACActorUpdate, SACError<PE, GE, SE, CE>> {
@@ -1220,7 +1236,8 @@ where
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&logs)
+            .alpha_tensor(log_alpha, &logs)
+            .ok_or(SACError::MissingAlphaModels)?
             .reshape([1, 1, 1]);
         let base_loss = ((logs.clone() * alpha - values.clone()) * weights.clone())
             .sum_dim(1)
@@ -1264,21 +1281,25 @@ where
     )]
     /// Optimizes log alpha `[1]` from detached candidate statistics `[batch_size, candidate_count, 1]` and native observations.
     /// Reduces candidates to the entropy constraint `[batch_size, 1]` and loss `[1]`; only log alpha receives gradients.
+    #[allow(clippy::too_many_arguments)]
     fn optimize_temperature(
         &mut self,
         policy: &P,
+        log_alpha: Option<&mut Param<Tensor<1>>>,
+        alpha_optimizer: Option<&mut ModuleOptimizer>,
         observations: &OS::Batch,
         log_probabilities: &Tensor<3>,
         weights: &Tensor<3>,
         progress: &ScheduleProgress,
     ) -> Result<SACTemperatureUpdate, SACError<PE, GE, SE, CE>> {
-        match &mut self.entropy_configuration.kind {
+        match &self.entropy_configuration.kind {
             SACEntropyConfigurationKind::Automatic {
-                log_alpha,
-                optimizer,
                 learning_rate,
                 target_entropy_schedule,
             } => {
+                let (Some(log_alpha), Some(optimizer)) = (log_alpha, alpha_optimizer) else {
+                    return Err(SACError::MissingAlphaModels);
+                };
                 let learning_rate =
                     checked_learning_rate(progress.parameter(learning_rate.as_ref()))
                         .ok_or(SACConfigurationError::InvalidLearningRate)?;
@@ -1352,7 +1373,12 @@ where
             .to_device(optimization_device);
         batch.entropy_change_weights = batch.entropy_change_weights.to_device(optimization_device);
 
-        let targets = self.compute_bellman_targets(models.policy, models.critics, &batch)?;
+        let targets = self.compute_bellman_targets(
+            models.policy,
+            models.critics,
+            models.log_alpha.as_deref(),
+            &batch,
+        )?;
         let mut progress = self.schedule_progress;
         progress.set_elapsed_steps(collection_timestep);
         let critic_losses = self.optimize_critics(
@@ -1366,11 +1392,14 @@ where
             models.policy,
             models.policy_optimizer,
             models.critics,
+            models.log_alpha.as_deref(),
             &batch,
             &progress,
         )?;
         let temperature = self.optimize_temperature(
             models.policy,
+            models.log_alpha.as_deref_mut(),
+            models.alpha_optimizer.as_deref_mut(),
             &batch.observations,
             &actor.log_probabilities,
             &actor.weights,
@@ -1383,7 +1412,8 @@ where
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&actor.log_probabilities);
+            .alpha_tensor(models.log_alpha.as_deref(), &actor.log_probabilities)
+            .ok_or(SACError::MissingAlphaModels)?;
 
         self.logger.log_update(&SACLogEntry {
             critic_losses,
@@ -1795,7 +1825,7 @@ where
     where
         Self: 'm,
     {
-        let (optimization_device, storage_device) = self.validate_train_models(&models)?;
+        let (optimization_device, storage_device) = self.validate_train_models(&mut models)?;
         self.timestep_episodes = None;
         let mut elapsed_timesteps = 0;
         let mut next_observations = self.prepare_replay_collection(env)?;
@@ -1837,7 +1867,7 @@ where
     where
         Self: 'm,
     {
-        let (optimization_device, storage_device) = self.validate_train_models(&models)?;
+        let (optimization_device, storage_device) = self.validate_train_models(&mut models)?;
         self.validate_replay_environment_count(observations.batch_size())?;
         let count = self.validate_timestep(observations, &actions, &step)?;
         let mut episodes = match self.timestep_episodes.take() {
