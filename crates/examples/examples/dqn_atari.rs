@@ -95,14 +95,7 @@ fn main() {
     device.seed(SEED as u64);
     let envs = VectorizedGymWrapper::new(
         (0..NUM_ENVS)
-            .map(|index| {
-                make_atari_env(
-                    rom_path.clone(),
-                    SEED + index as i32,
-                    MAX_EPISODE_FRAMES,
-                    false,
-                )
-            })
+            .map(|index| make_atari_env(rom_path.clone(), SEED + index as i32, MAX_EPISODE_FRAMES))
             .collect(),
     )
     .unwrap();

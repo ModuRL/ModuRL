@@ -16,3 +16,9 @@ pub use atari::{
     AtariGym, AtariGymError, AtariInfo, AtariObservationMode, AtariObservationSpace,
     GrayscaleScreen, Ram, RgbScreen,
 };
+#[cfg(feature = "rendering")]
+pub use renderer::{
+    CaptureEpisodeGym, CaptureEpisodeGymError, EpisodeCaptureHandle, EpisodeRenderer,
+    EpisodeRendererError, EpisodeViewerMultiGym, EpisodeViewerMultiGymError, LiveRenderGym,
+    LiveRenderGymError,
+};
