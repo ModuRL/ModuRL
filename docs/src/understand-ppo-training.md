@@ -5,6 +5,9 @@ record metrics. Add a `PPOLogger` when you need to compare runs or diagnose a
 configuration. `PPOLogger::log` receives update metrics, while
 `PPOLogger::log_collection` receives the newest environment rewards and any
 episodes completed during that vectorized step.
+`PPOLogger::log_collections(&self) -> bool` defaults to `true`. Return `false`
+to skip collection telemetry, episode tracking, and the associated device-to-host
+reward reads while still receiving update metrics through `PPOLogger::log`.
 
 Each `PPOLogEntry` contains tensors for one optimization minibatch. Aggregate
 them before graphing or comparing them across a run. The graphs are useful for

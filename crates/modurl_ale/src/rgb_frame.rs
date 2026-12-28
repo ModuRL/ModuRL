@@ -1,6 +1,4 @@
-use burn_std::{
-    AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes, Reader, Writer,
-};
+use burn_std::{AccessError, AccessPolicy, AllocationProperty, Bytes, MemoryFacts, MemoryProvider};
 use std::{
     mem::MaybeUninit,
     sync::{Arc, OnceLock},
@@ -9,53 +7,42 @@ use std::{
 struct RgbFrame {
     pixels: Vec<u8>,
     palette: Arc<[u32; 256]>,
-    rgb: OnceLock<Bytes>,
+    rgb: OnceLock<Vec<[MaybeUninit<u8>; 3]>>,
 }
 
 impl RgbFrame {
-    fn materialize(&self, policy: AccessPolicy) -> Result<&Bytes, AccessError> {
+    fn materialize(&self, policy: AccessPolicy) -> Result<&[[MaybeUninit<u8>; 3]], AccessError> {
         if self.rgb.get().is_none() && !policy.copy_allowed() {
             return Err(AccessError::WouldCopy);
         }
         Ok(self.rgb.get_or_init(|| {
-            let rgb = self
-                .pixels
+            self.pixels
                 .iter()
                 .map(|&index| {
                     let color = self.palette[usize::from(index)];
-                    [(color >> 16) as u8, (color >> 8) as u8, color as u8]
+                    [(color >> 16) as u8, (color >> 8) as u8, color as u8].map(MaybeUninit::new)
                 })
-                .collect::<Vec<_>>();
-            Bytes::from_elems(rgb)
+                .collect()
         }))
     }
 }
 
-impl AllocationController for RgbFrame {
-    fn alloc_align(&self) -> usize {
-        std::mem::align_of::<u8>()
+impl MemoryProvider for RgbFrame {
+    fn facts(&self) -> MemoryFacts {
+        MemoryFacts {
+            align_bytes: std::mem::align_of::<u8>(),
+            capacity_bytes: self.pixels.len() * 3,
+            property: AllocationProperty::Other,
+            may_alias_mutable_storage: false,
+            detach_align_bytes: None,
+        }
     }
 
-    fn property(&self) -> AllocationProperty {
-        AllocationProperty::Other
+    fn provide(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        Ok(self.materialize(policy)?.as_flattened())
     }
 
-    fn may_alias_mutable_storage(&self) -> bool {
-        false
-    }
-
-    fn capacity(&self) -> usize {
-        self.pixels.len() * 3
-    }
-
-    fn memory(&self, policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-        let bytes = self.materialize(policy)?.read(Reader::new().no_copy())?;
-        // SAFETY: The owned RGB buffer is fully initialized and stays live while self is borrowed.
-        // u8 and MaybeUninit<u8> have the same size and alignment.
-        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) })
-    }
-
-    unsafe fn memory_mut(
+    unsafe fn provide_mut(
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
@@ -63,10 +50,7 @@ impl AllocationController for RgbFrame {
         let Some(rgb) = self.rgb.get_mut() else {
             unreachable!("RGB data was initialized before mutable access");
         };
-        let bytes = rgb.write(Writer::new().no_copy())?;
-        // SAFETY: The buffer is fully initialized, its length does not change, and &mut self
-        // provides exclusive access. u8 and MaybeUninit<u8> have the same size and alignment.
-        Ok(unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len()) })
+        Ok(rgb.as_flattened_mut())
     }
 }
 
@@ -79,14 +63,15 @@ pub(crate) fn snapshot(pixels: Vec<u8>, palette: Arc<[u32; 256]>) -> Bytes {
         palette,
         rgb: OnceLock::new(),
     };
-    // SAFETY: Every successful access exposes exactly len initialized RGB bytes. The controller
-    // owns the indexed pixels, retains the palette, and keeps materialized storage live until drop.
-    unsafe { Bytes::from_controller(Box::new(frame), len) }
+    // SAFETY: Both accessors expose the same len initialized RGB bytes. The provider owns the
+    // buffer and never detaches, splits, or shares its storage.
+    unsafe { Bytes::from_provider(Box::new(frame), len) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn_std::{Reader, Writer};
 
     #[test]
     fn metadata_does_not_convert_pixels_and_reads_match_rgb_order() {

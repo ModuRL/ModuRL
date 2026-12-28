@@ -16,14 +16,14 @@ categories = ["artificial-intelligence", "science", "science::robotics", "simula
 [dependencies]
 modurl = { version = "0.1.0", path = "../.." }
 bon = "3.7.2"
-burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "flex"] }
 rand = "0.10.2"
 rand_distr = "0.6.0"
 thiserror = "2.0.20"
 mujoco-rs = { version = "7.2.0", features = ["download-static-mujoco"] }
 
 [dev-dependencies]
-burn = { version = "=0.23.0-pre.3", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "flex", "autodiff", "optim"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

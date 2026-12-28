@@ -114,6 +114,7 @@ fn ppo_cartpole() {
         agent.learn(models, &mut env, 20_000).unwrap();
         if get_average_steps(
             &mut agent,
+            #[allow(clippy::result_large_err)]
             |agent, obs| agent.act(&actor, obs, &mut ()),
             &device,
         ) >= 195.0
@@ -212,6 +213,7 @@ fn ppo_cartpole_shared() {
         agent.learn(models, &mut env, 20_000).unwrap();
         if get_average_steps(
             &mut agent,
+            #[allow(clippy::result_large_err)]
             |agent, obs| {
                 agent.act(
                     SharedPPOActModels::builder()
@@ -279,6 +281,7 @@ fn ppo_cartpole_shared_multithreaded() {
         agent.learn(models, &mut env, 20_000).unwrap();
         if get_average_steps(
             &mut agent,
+            #[allow(clippy::result_large_err)]
             |agent, obs| {
                 agent.act(
                     SharedPPOActModels::builder()

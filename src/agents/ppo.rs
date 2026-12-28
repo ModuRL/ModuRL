@@ -468,6 +468,11 @@ impl PPOEpisodeTracker {
 pub trait PPOLogger<I = ()> {
     fn log(&mut self, info: &PPOLogEntry);
 
+    /// Opt out of collection telemetry and its device-to-host reward reads.
+    fn log_collections(&self) -> bool {
+        true
+    }
+
     fn log_collection(&mut self, _info: &PPOCollectionLogEntry<I>) {}
 }
 
@@ -498,7 +503,7 @@ fn compute_explained_variance<const D: usize>(
     explained_variance.mask_fill(return_variance.equal_elem(0.0), f64::NAN)
 }
 
-/// PPO with owned Burn models and explicit action and observation spaces.
+/// PPO agent that borrows caller-owned Burn models and optimizers per call with explicit action and observation spaces.
 /// The model group contains native observation, latent, and policy-action tensor types, each including the batch axis.
 pub struct PPOAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2> {
     clipped: bool,
@@ -1203,6 +1208,9 @@ where
         let Some(logging_info) = &mut self.logging_info else {
             return Ok(());
         };
+        if !logging_info.logger.log_collections() {
+            return Ok(());
+        }
 
         let rewards_vec = rewards
             .clone()
@@ -1292,7 +1300,10 @@ where
 
     /// Resizes logged episode tracking to `environment_count` environments; keeps partial episodes when the count matches.
     fn prepare_episode_tracker(&mut self, environment_count: usize) {
-        if self.logging_info.is_some()
+        if self
+            .logging_info
+            .as_ref()
+            .is_some_and(|info| info.logger.log_collections())
             && self.episode_tracker.environment_count() != environment_count
         {
             self.episode_tracker = PPOEpisodeTracker::new(environment_count);

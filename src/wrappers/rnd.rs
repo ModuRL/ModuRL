@@ -400,6 +400,15 @@ where
         self.update_predictor(models)
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "rnd.update_predictor",
+            target = "modurl::performance",
+            level = "trace",
+            skip_all
+        )
+    )]
     fn update_predictor<GE, T, P>(
         &mut self,
         models: &mut RndModels<'_, T, P>,
@@ -495,6 +504,9 @@ where
 
         let next_observations = step.transition_next_observations()?.without_autodiff();
 
+        #[cfg(feature = "tracing")]
+        let _span =
+            tracing::trace_span!(target: "modurl::performance", "rnd.intrinsic_reward").entered();
         let target_valid = models.target_network.valid().no_grad();
         let target_features = target_valid
             .forward(next_observations.clone())

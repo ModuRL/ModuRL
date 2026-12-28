@@ -21,7 +21,7 @@ For an F64 Q-network, use an environment with F64 rewards or explicitly convert 
 
 ## Complete Program
 
-Enable Burn `0.23.0-pre.3` features `std`, `optim`, `flex`, and `autodiff` in the application.
+Enable Burn `0.23.0-pre.4` features `std`, `optim`, `flex`, and `autodiff` in the application.
 
 ```rust,ignore
 use burn::{optim::AdamWConfig, tensor::{DType, Device}};

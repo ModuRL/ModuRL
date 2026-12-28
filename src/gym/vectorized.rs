@@ -20,6 +20,12 @@ pub enum VectorizedGymError<E> {
     #[cfg(feature = "multithreading")]
     #[error("environment worker {environment_index} did not return the expected response")]
     WorkerDisconnected { environment_index: usize },
+    #[cfg(feature = "multithreading")]
+    #[error("at least one worker thread is required")]
+    InvalidThreadCount,
+    #[cfg(feature = "multithreading")]
+    #[error("failed to build worker thread pool: {0}")]
+    ThreadPoolBuild(#[from] rayon::ThreadPoolBuildError),
 }
 
 /// Batches independent Gym values by adding an observation batch axis and removing the action batch axis for each environment.

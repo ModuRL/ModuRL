@@ -589,11 +589,11 @@ impl SACEpisodeTracker {
     }
 }
 
-/// Owns a policy, independent critics, entropy tuning, and replay for Soft Actor-Critic.
+/// Groups the policy, critic model, native execution tensors, and replay type for Soft Actor-Critic.
 /// O and A include environment batch axes; L is the sampled policy rank and C is the candidate rank, with C = A + 1.
 /// Observations retain their native kind and dtype. Models perform input conversions; dtype configures floating-point training statistics.
 /// Replay storage is allocated for the first collected transition and retained across learn calls.
-/// Groups the owned policy, critic model, native execution tensors, and replay type without adding execution methods.
+/// Models and optimizers are caller-owned and borrowed per call via [`SACModels`].
 pub trait SACModelTypes {
     type Policy: Module;
     type Critic: Module;
@@ -604,7 +604,7 @@ pub trait SACModelTypes {
     type Replay;
 }
 
-/// Selects policy, critic, and native tensor types; the agent stores all actual models and tensors directly.
+/// Selects policy, critic, and native tensor types for [`SACAgent`]; models and optimizers are borrowed per call.
 pub struct SACModelGroup<P, N, O = Tensor<2>, A = Tensor<2>, L = Tensor<2>, C = Tensor<3>> {
     models: PhantomData<(P, N)>,
     tensors: PhantomData<(O, A, L, C)>,
@@ -938,6 +938,7 @@ where
             .map_err(SACError::SpaceError)?;
 
         let latent = policy
+            .valid()
             .mode(observations.clone().to_device(&optimization_device))
             .map_err(SACError::PolicyError)?;
 
@@ -1044,6 +1045,7 @@ where
             .map_err(SACError::SpaceError)?;
 
         let latent = policy
+            .valid()
             .sample(observations.clone().to_device(&optimization_device))
             .map_err(SACError::PolicyError)?;
 

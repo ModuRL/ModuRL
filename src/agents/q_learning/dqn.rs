@@ -65,7 +65,7 @@ impl QLearningTarget for DQNTarget {
     }
 }
 
-/// Deep Q-Network agent with an owned Burn model and optimizer.
+/// Deep Q-Network agent that borrows caller-owned models and optimizers per call via [`QModels`].
 /// Supports any [`ObservationBatch`](crate::observation_batch::ObservationBatch) (tensors, tuples, or custom batches).
 /// Native observation kinds and dtypes are preserved.
 /// The model returns Float Q values `[batch_size, action_count]`; selected Int actions use `[batch_size, 1]`.
