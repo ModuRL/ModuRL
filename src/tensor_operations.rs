@@ -56,6 +56,15 @@ pub fn clip_gradients<M: Module>(
     gradients: &mut GradientsParams,
     max_norm: f64,
 ) -> Result<(), ClipGradientsError> {
+    clip_gradients_with_order(model, gradients, max_norm, true)
+}
+
+pub(crate) fn clip_gradients_with_order<M: Module>(
+    model: &M,
+    gradients: &mut GradientsParams,
+    max_norm: f64,
+    sort_norms: bool,
+) -> Result<(), ClipGradientsError> {
     if !max_norm.is_finite() || max_norm < 0.0 {
         return Err(ClipGradientsError::InvalidMaxNorm);
     }
@@ -88,8 +97,13 @@ pub fn clip_gradients<M: Module>(
         .map(|group| Tensor::<1>::cat(group, 0).to_device(&device).cast(dtype))
         .collect();
 
-    // Sort contributions so parameter traversal order does not change the reduction.
-    let total_norm = Tensor::<1>::cat(contributions, 0).sort(0).sum().sqrt();
+    let contributions = Tensor::<1>::cat(contributions, 0);
+    let contributions = if sort_norms {
+        contributions.sort(0)
+    } else {
+        contributions
+    };
+    let total_norm = contributions.sum().sqrt();
     let scale = total_norm.ones_like();
     let clipped_scale = scale.clone() * max_norm / (total_norm.clone() + 1e-6);
     let scale = scale.mask_where(total_norm.greater_elem(max_norm), clipped_scale);

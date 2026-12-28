@@ -1,5 +1,5 @@
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, Param},
     nn::{Initializer, Relu, Tanh},
     optim::AdamWConfig,
     tensor::{DType, Device, Tensor},
@@ -11,6 +11,7 @@ use modurl_gym::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::convert::Infallible;
 use std::time::Instant;
 
 use crate::{
@@ -74,6 +75,94 @@ struct Timing {
     actor_updates: Option<usize>,
 }
 
+#[derive(Module, Debug)]
+struct PackedMlp {
+    parameters: Param<Tensor<1>>,
+    input: usize,
+    hidden: usize,
+    output: usize,
+}
+
+#[derive(Default)]
+struct FlattenParameters(Vec<Tensor<1>>);
+
+impl ModuleVisitor for FlattenParameters {
+    /// Collects each dense parameter with its native shape flattened to one axis.
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+        self.0.push(param.val().flatten::<1>(0, D - 1));
+    }
+}
+
+impl PackedMlp {
+    fn from_mlp(model: MLP, input: usize, hidden: usize, output: usize) -> Self {
+        let mut parameters = FlattenParameters::default();
+        model.visit(&mut parameters);
+        Self {
+            parameters: Param::from_tensor(Tensor::cat(parameters.0, 0).detach()),
+            input,
+            hidden,
+            output,
+        }
+    }
+}
+
+impl Forward for PackedMlp {
+    type Output = Tensor<2>;
+    type Error = Infallible;
+
+    /// Applies three dense layers to `[batch, input]`, yielding `[batch, output]`.
+    fn forward(&self, mut values: Tensor<2>) -> std::result::Result<Tensor<2>, Infallible> {
+        let parameters = self.parameters.val();
+        let mut offset = 0;
+        for (index, (input, output)) in [
+            (self.input, self.hidden),
+            (self.hidden, self.hidden),
+            (self.hidden, self.output),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bias_offset = offset + input * output;
+            let weight = parameters
+                .clone()
+                .slice_dim(0, offset..bias_offset)
+                .reshape([input, output]);
+            offset = bias_offset + output;
+            let bias = parameters.clone().slice_dim(0, bias_offset..offset);
+            values = burn::tensor::module::linear(values, weight, Some(bias));
+            if index < 2 {
+                values = values.tanh();
+            }
+        }
+        Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_mlp_preserves_dense_outputs() {
+        let device = Device::flex();
+        let model = MLP::builder()
+            .input_size(4)
+            .output_size(2)
+            .hidden_layer_sizes(vec![3; 2])
+            .activation(Tanh)
+            .options((&device, DType::F32))
+            .build()
+            .unwrap();
+        let inputs = Tensor::from_data([[1.0f32, 0.5, -0.5, 0.0], [0.0, 1.0, 2.0, -1.0]], &device);
+        let expected = model.forward(inputs.clone()).unwrap();
+        let packed = PackedMlp::from_mlp(model, 4, 3, 2);
+        let actual = packed.forward(inputs).unwrap();
+
+        let difference = (expected - actual).into_data().try_to_vec::<f32>().unwrap();
+        assert!(difference.iter().all(|&value| value.abs() < 1e-6));
+    }
+}
+
 fn ppo(
     config: &PpoConfig,
     run: &Workload,
@@ -82,13 +171,14 @@ fn ppo(
     profile: bool,
 ) -> Result<Timing> {
     let cfg = &config.common;
+    let rollout_device = Device::flex();
     let environments = (0..config.environments)
         .map(|index| CartPoleV1::builder().seed(cfg.seed + index as u64).build())
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut env = DeviceMultiGymWrapper::new(
         phases::Environment(VectorizedGymWrapper::new(environments)?, profile),
         Device::flex(),
-        device.clone(),
+        rollout_device.clone(),
     );
     let network = |outputs, gain| {
         MLP::builder()
@@ -103,8 +193,13 @@ fn ppo(
             .options((device, DType::F32))
             .build()
     };
-    let actor = network(cfg.actions, 0.01)?;
-    let critic = network(1, 1.0)?;
+    let packed = |outputs, gain| {
+        network(outputs, gain).map(|model| {
+            PackedMlp::from_mlp(model, cfg.observation_shape[0], cfg.hidden_width, outputs)
+        })
+    };
+    let actor = packed(cfg.actions, 0.01)?;
+    let critic = packed(1, 1.0)?;
     cfg.check_parameters(actor.num_params() + critic.num_params())?;
     let networks = SeparatePPONetwork::builder()
         .actor_network(ProbabilisticPolicyModel::new(
@@ -114,15 +209,19 @@ fn ppo(
         .critic_network(critic)
         .actor_optimizer(cfg.optimizer().init())
         .critic_optimizer(cfg.optimizer().init())
+        .combined_optimizer(cfg.optimizer().init())
         .actor_learning_rate(cfg.learning_rate)
         .critic_learning_rate(cfg.learning_rate)
         .combined_loss(true)
+        .deterministic_gradient_norm(false)
         .build()?;
     let mut logger = PpoUpdates::new(run.warmup_steps);
     let mut agent = PPOAgent::builder()
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .network_info(networks)
+        .rollout_device(rollout_device)
+        .advantage_device(device.clone().without_autodiff())
         .batch_size(config.rollout_size)
         .mini_batch_size(config.mini_batch_size)
         .num_epochs(config.ppo_epochs)

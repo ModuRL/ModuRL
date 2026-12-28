@@ -13,7 +13,7 @@ use crate::{
     models::{Forward, probabilistic_model::ProbabilisticPolicy},
     observation_batch::ObservationBatch,
     parameter_schedule::{ParameterSchedule, ScheduleProgress},
-    tensor_operations::clip_gradients,
+    tensor_operations::{clip_gradients, clip_gradients_with_order},
     tensor_rank::NextRank,
 };
 
@@ -132,6 +132,8 @@ impl<T: Module, A: Module, C: Module> SharedPPONetwork<T, A, C> {
 pub struct SeparatePPONetwork<A: Module, C: Module> {
     actor_optimizer: ModuleOptimizer,
     critic_optimizer: ModuleOptimizer,
+    combined_optimizer: Option<ModuleOptimizer>,
+    deterministic_gradient_norm: bool,
     actor_learning_rate: f64,
     critic_learning_rate: f64,
     actor_learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
@@ -200,6 +202,8 @@ impl<A: Module, C: Module> SeparatePPONetwork<A, C> {
     }
 
     /// Owns the models and optimizers, and enables training on both models.
+    /// An optional combined optimizer replaces both optimizers in combined-loss mode and uses the actor learning rate.
+    /// In combined-loss mode, `deterministic_gradient_norm` sorts norm contributions before reduction by default.
     /// Models must accept the same native observation kind and share a device. Critic outputs and PPO statistics must use the environment reward dtype.
     /// Learning rates are fixed `f64`s or schedules; rejects nonpositive or non-finite initial rates.
     #[builder]
@@ -213,10 +217,14 @@ impl<A: Module, C: Module> SeparatePPONetwork<A, C> {
         actor_network: A,
         critic_network: C,
         #[builder(default = false)] combined_loss: bool,
+        #[builder(into)] combined_optimizer: Option<ModuleOptimizer>,
+        #[builder(default = true)] deterministic_gradient_norm: bool,
     ) -> Result<Self, PPOConfigurationError> {
         Ok(Self {
             actor_optimizer,
             critic_optimizer,
+            combined_optimizer,
+            deterministic_gradient_norm,
             actor_learning_rate: initial_learning_rate(&*actor_learning_rate)?,
             critic_learning_rate: initial_learning_rate(&*critic_learning_rate)?,
             actor_learning_rate_schedule: actor_learning_rate,
@@ -434,7 +442,16 @@ where
                 let total_loss = actor_loss + critic_loss;
                 let models = self.model.clone();
                 let mut total_grad = GradientsParams::from_grads(total_loss.backward(), &models);
-                clip_gradients(&models, &mut total_grad, gradient_clip)?;
+                clip_gradients_with_order(
+                    &models,
+                    &mut total_grad,
+                    gradient_clip,
+                    self.deterministic_gradient_norm,
+                )?;
+                if let Some(optimizer) = &mut self.combined_optimizer {
+                    self.model = optimizer.step(self.actor_learning_rate, models, total_grad);
+                    return Ok(());
+                }
                 let mut actor_gradients = PPOGradientSelection {
                     gradients: &total_grad,
                     selected: GradientsParams::new(),
@@ -1026,6 +1043,54 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn combined_optimizer_uses_actor_rate_for_both_models() {
+        let device = Device::flex().autodiff();
+        let linear = |outputs| {
+            LinearConfig::new(4, outputs)
+                .with_initializer(Initializer::Constant { value: 0.0 })
+                .init(&device)
+        };
+        let mut network = SeparatePPONetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(
+                linear(2),
+                CategoricalDistribution,
+            ))
+            .critic_network(linear(1))
+            .actor_optimizer(SgdConfig::new().init())
+            .critic_optimizer(SgdConfig::new().init())
+            .combined_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(0.1)
+            .critic_learning_rate(0.01)
+            .combined_loss(true)
+            .deterministic_gradient_norm(false)
+            .build()
+            .unwrap();
+        let observation = Tensor::<2>::zeros([1, 4], &device);
+        let actor_prediction = network.model.0.module().forward(observation.clone());
+        let critic_prediction = network.model.1.forward(observation.clone());
+        network
+            .backpropagate_loss(actor_prediction.sum(), critic_prediction.sum(), 100.0)
+            .unwrap();
+        let actor = network
+            .model
+            .0
+            .module()
+            .forward(observation.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let critic = network
+            .model
+            .1
+            .forward(observation)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(actor, [-0.1; 2]);
+        assert_eq!(critic, [-0.1]);
     }
 
     #[test]
