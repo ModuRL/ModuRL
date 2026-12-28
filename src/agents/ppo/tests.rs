@@ -574,6 +574,55 @@ mod schedule_tests {
     }
 
     #[test]
+    fn explicit_rollout_device_supports_agent_and_caller_collection() {
+        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let learner = Device::flex().autodiff();
+        let rollout = Device::cpu();
+        let mut env = VectorizedGymWrapper::from(TwoStepTestGym::new(rollout.clone(), true));
+        let mut caller_env = VectorizedGymWrapper::from(TwoStepTestGym::new(learner.clone(), true));
+        let networks = SeparatePPONetwork::builder()
+            .actor_network(ProbabilisticPolicyModel::new(
+                mlp(4, 2, &learner),
+                CategoricalDistribution,
+            ))
+            .critic_network(mlp(4, 1, &learner))
+            .actor_optimizer(SgdConfig::new().init())
+            .critic_optimizer(SgdConfig::new().init())
+            .actor_learning_rate(1e-3)
+            .critic_learning_rate(1e-3)
+            .build()
+            .unwrap();
+        let mut agent = PPOAgent::builder()
+            .action_space(env.action_space())
+            .observation_space(env.observation_space())
+            .network_info(networks)
+            .rollout_device(rollout)
+            .advantage_device(learner.without_autodiff())
+            .batch_size(2)
+            .mini_batch_size(2)
+            .num_epochs(1)
+            .training_horizon(4)
+            .build()
+            .unwrap();
+        agent.learn(&mut env, 2).unwrap();
+        assert_eq!(agent.schedule_progress().elapsed_steps(), 2);
+
+        let mut observation = caller_env.reset().unwrap();
+        for _ in 0..2 {
+            let actions = agent.act_for_training(&observation, &mut ()).unwrap();
+            let step = caller_env
+                .step(actions.to_environment_actions().unwrap())
+                .unwrap();
+            let next = step.observations.clone();
+            agent
+                .learn_from_timesteps(&observation, actions, step)
+                .unwrap();
+            observation = next;
+        }
+        assert_eq!(agent.schedule_progress().elapsed_steps(), 4);
+    }
+
+    #[test]
     fn ppo_rejects_mismatched_advantage_estimate() {
         struct MismatchedEstimator;
 
