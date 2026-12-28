@@ -87,6 +87,13 @@ impl EpisodeCaptureHandle {
             state.slot = CaptureSlot::Idle;
         }
     }
+
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
+    }
 }
 
 /// Main-thread viewer that plays back complete episodes captured by [`CaptureEpisodeGym`].
@@ -94,14 +101,20 @@ impl EpisodeCaptureHandle {
 /// Owns the `!Send` `minifb::Window` so it works on macOS, Linux, and Windows while individual
 /// environments remain `Send` for work stealing.
 pub struct EpisodeRenderer {
+    // Field order matters: `window` must drop before `present_buffer` because minifb on macOS
+    // retains the last buffer pointer for Metal redraws until the next update or window drop.
     window: Option<Window>,
+    present_buffer: Vec<u32>,
     state: Arc<Mutex<CaptureState>>,
     frame_period: Duration,
     current_episode: Vec<Frame>,
     current_frame: usize,
     next_frame_at: Option<Instant>,
+    next_window_update_at: Option<Instant>,
     #[cfg(test)]
     presented_frames: Vec<Frame>,
+    #[cfg(test)]
+    window_pumps: usize,
 }
 
 impl EpisodeRenderer {
@@ -114,7 +127,9 @@ impl EpisodeRenderer {
     ) -> Result<(Self, EpisodeCaptureHandle), EpisodeRendererError> {
         validate_dimensions(width, height)?;
         let frame_period = validate_fps(fps)?;
-        let window = Window::new(title, width, height, WindowOptions::default())?;
+        let mut window = Window::new(title, width, height, WindowOptions::default())?;
+        // Disable minifb's default 250 Hz sleep limiter so polling never blocks training.
+        window.set_target_fps(0);
         Ok(Self::from_window(Some(window), frame_period))
     }
 
@@ -131,13 +146,17 @@ impl EpisodeRenderer {
         };
         let renderer = Self {
             window,
+            present_buffer: Vec::new(),
             state,
             frame_period,
             current_episode: Vec::new(),
             current_frame: 0,
             next_frame_at: None,
+            next_window_update_at: None,
             #[cfg(test)]
             presented_frames: Vec::new(),
+            #[cfg(test)]
+            window_pumps: 0,
         };
         (renderer, handle)
     }
@@ -166,9 +185,10 @@ impl EpisodeRenderer {
                 self.current_episode = episode;
                 self.current_frame = 0;
                 self.next_frame_at = Some(now + self.frame_period);
+                self.next_window_update_at = Some(now + self.frame_period);
                 self.present_current_frame()?;
-            } else if let Some(window) = &mut self.window {
-                window.update();
+            } else {
+                self.pump_window_if_due(now);
             }
             return Ok(());
         }
@@ -180,23 +200,37 @@ impl EpisodeRenderer {
                     self.current_episode = next_episode;
                     self.current_frame = 0;
                     self.next_frame_at = Some(now + self.frame_period);
+                    self.next_window_update_at = Some(now + self.frame_period);
                     self.present_current_frame()?;
                 } else {
                     self.current_episode.clear();
                     self.current_frame = 0;
                     self.next_frame_at = None;
-                    if let Some(window) = &mut self.window {
-                        window.update();
-                    }
+                    self.pump_window_if_due(now);
                 }
             } else {
                 self.next_frame_at = Some(now + self.frame_period);
+                self.next_window_update_at = Some(now + self.frame_period);
                 self.present_current_frame()?;
             }
-        } else if let Some(window) = &mut self.window {
-            window.update();
+        } else {
+            self.pump_window_if_due(now);
         }
         Ok(())
+    }
+
+    fn pump_window_if_due(&mut self, now: Instant) {
+        if self.next_window_update_at.is_some_and(|due| now < due) {
+            return;
+        }
+        self.next_window_update_at = Some(now + self.frame_period);
+        if let Some(window) = &mut self.window {
+            window.update();
+        }
+        #[cfg(test)]
+        {
+            self.window_pumps += 1;
+        }
     }
 
     fn take_queued(&self) -> Option<Vec<Frame>> {
@@ -221,8 +255,10 @@ impl EpisodeRenderer {
 
     fn present_current_frame(&mut self) -> Result<(), EpisodeRendererError> {
         let frame = &self.current_episode[self.current_frame];
+        self.present_buffer.resize(frame.pixels.len(), 0);
+        self.present_buffer.copy_from_slice(&frame.pixels);
         if let Some(window) = &mut self.window {
-            window.update_with_buffer(&frame.pixels, frame.width, frame.height)?;
+            window.update_with_buffer(&self.present_buffer, frame.width, frame.height)?;
         }
         #[cfg(test)]
         self.presented_frames.push(frame.clone());
@@ -306,7 +342,12 @@ where
     fn reset(&mut self) -> Result<ResetInfo<I, Tensor<3, Int>>, Self::Error> {
         let reset = self.gym.reset().map_err(CaptureEpisodeGymError::GymError)?;
         self.frames.clear();
-        if !self.recording {
+        if self.recording {
+            if self.handle.is_closed() {
+                self.recording = false;
+                self.handle.cancel();
+            }
+        } else {
             self.recording = self.handle.try_claim();
         }
         self.record_observation(&reset.observation)?;
@@ -324,6 +365,12 @@ where
             .step(action)
             .map_err(CaptureEpisodeGymError::GymError)?;
         if self.recording {
+            if self.handle.is_closed() {
+                self.recording = false;
+                self.frames.clear();
+                self.handle.cancel();
+                return Ok(step);
+            }
             self.record_observation(&step.observation)?;
             if step.terminated || step.truncated {
                 let episode = mem::take(&mut self.frames);
@@ -437,7 +484,10 @@ pub enum LiveRenderGymError<E> {
 /// Renders each `[height, width, 3]` CPU U8 observation live to a `minifb` window for single-gym playback.
 pub struct LiveRenderGym<G> {
     gym: G,
+    // Field order matters: `window` must drop before `present_buffer` because minifb on macOS
+    // retains the last buffer pointer for Metal redraws until the next update or window drop.
     window: Window,
+    present_buffer: Vec<u32>,
 }
 
 impl<G> LiveRenderGym<G> {
@@ -448,8 +498,13 @@ impl<G> LiveRenderGym<G> {
         height: usize,
     ) -> Result<Self, EpisodeRendererError> {
         validate_dimensions(width, height)?;
-        let window = Window::new(title, width, height, WindowOptions::default())?;
-        Ok(Self { gym, window })
+        let mut window = Window::new(title, width, height, WindowOptions::default())?;
+        window.set_target_fps(0);
+        Ok(Self {
+            gym,
+            window,
+            present_buffer: vec![0; width * height],
+        })
     }
 
     /// Presents one CPU Flex U8 RGB observation `[height, width, 3]` to the window.
@@ -467,8 +522,10 @@ impl<G> LiveRenderGym<G> {
                     CaptureEpisodeGymError::Device => LiveRenderGymError::Device,
                 }
             })?;
+        self.present_buffer.resize(frame.pixels.len(), 0);
+        self.present_buffer.copy_from_slice(&frame.pixels);
         self.window
-            .update_with_buffer(&frame.pixels, frame.width, frame.height)?;
+            .update_with_buffer(&self.present_buffer, frame.width, frame.height)?;
         Ok(())
     }
 }
@@ -728,6 +785,48 @@ mod tests {
         let mut env = CaptureEpisodeGym::new(CountingRgbGym::new(1, 2), closed_handle());
         env.reset().unwrap();
         assert!(!env.recording);
+    }
+
+    #[test]
+    fn closing_renderer_stops_active_capture_immediately() {
+        let (renderer, handle) = EpisodeRenderer::new_headless(60.0).unwrap();
+        let mut env = CaptureEpisodeGym::new(CountingRgbGym::new(1, 5), handle);
+        env.reset().unwrap();
+        assert!(env.recording);
+        assert_eq!(env.frames.len(), 1);
+
+        renderer.close_state();
+        let action = Tensor::from_data([0i32], &Device::flex());
+        env.step(action).unwrap();
+        assert!(!env.recording);
+        assert!(env.frames.is_empty());
+    }
+
+    #[test]
+    fn present_buffer_survives_episode_end_and_idle_pumps_are_rate_limited() {
+        let (mut renderer, handle) = EpisodeRenderer::new_headless(10.0).unwrap();
+        let mut env = CaptureEpisodeGym::new(CountingRgbGym::new(3, 1), handle);
+        env.reset().unwrap();
+        env.step(Tensor::from_data([0i32], &Device::flex()))
+            .unwrap();
+
+        let t0 = Instant::now();
+        renderer.poll_at(t0).unwrap();
+        renderer.poll_at(t0 + Duration::from_millis(100)).unwrap();
+        // Playback finishes with nothing queued; present_buffer keeps the last frame alive.
+        renderer.poll_at(t0 + Duration::from_millis(200)).unwrap();
+        assert!(renderer.current_episode.is_empty());
+        assert_eq!(renderer.present_buffer, vec![0x0003_0100; 4]);
+        assert_eq!(renderer.window_pumps, 1);
+
+        // Rapid polls inside frame_period do not pump the window again.
+        renderer.poll_at(t0 + Duration::from_millis(210)).unwrap();
+        renderer.poll_at(t0 + Duration::from_millis(250)).unwrap();
+        assert_eq!(renderer.window_pumps, 1);
+
+        // Once frame_period elapses, window events are pumped once more.
+        renderer.poll_at(t0 + Duration::from_millis(300)).unwrap();
+        assert_eq!(renderer.window_pumps, 2);
     }
 
     #[test]
