@@ -138,6 +138,11 @@ impl<M: Module> OnlineTarget<M> {
         self.target = self.online.clone().valid();
     }
 
+    /// Verifies that online and target float parameters have identical IDs, shapes, dtypes, and devices.
+    pub fn validate(&self) -> Result<(), OnlineTargetError> {
+        validate_online_target_pair(&self.online, &self.target)
+    }
+
     /// Updates target parameters to `tau * online + (1 - tau) * target` and detaches them.
     /// Rejects a non-finite `tau`, a `tau` outside `0..=1`, or mismatched online/target parameter layouts.
     pub fn polyak_update(&mut self, tau: f64) -> Result<(), OnlineTargetError> {

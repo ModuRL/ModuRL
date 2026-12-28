@@ -2092,3 +2092,142 @@ fn sac_validates_borrowed_log_alpha_and_alpha_optimizer() {
         Err(SACError::UnexpectedAlphaModels)
     ));
 }
+
+#[test]
+fn sac_rejects_mismatched_online_target_before_mutating_models() {
+    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let device = Device::flex().autodiff();
+    let mut env = VectorizedGymWrapper::from(EndingEnv {
+        device: Device::flex(),
+        terminated: false,
+        terminal_width: 1,
+    });
+    let mut policy =
+        ProbabilisticPolicyModel::new(linear_model(1, 2, 0.2, &device), CategoricalDistribution);
+    let mut policy_opt = sgd();
+    let mut critics = vec![
+        discrete_critic(&device, DType::F32),
+        discrete_critic(&device, DType::F32),
+    ];
+    let mut critic_opts = vec![sgd(), sgd()];
+    let mut log_alpha = Param::from_tensor(Tensor::zeros([1], &device));
+    let mut alpha_opt = sgd();
+
+    let mut agent = SACAgent::builder()
+        .policy_learning_rate(0.1)
+        .critic_learning_rates(vec![0.1, 0.1])
+        .entropy_configuration(SACEntropyConfiguration::automatic(0.1).unwrap())
+        .action_space(env.action_space())
+        .observation_space(env.observation_space())
+        .replay_capacity(16)
+        .batch_size(2)
+        .training_start(2)
+        .tau(0.05)
+        .build()
+        .unwrap();
+
+    // Warm up replay so the next learn call runs an optimization step.
+    agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            2,
+        )
+        .unwrap();
+
+    // Replace only the online critic with a fresh model (different ParamIds).
+    *critics[0].online_mut() = discrete_critic(&device, DType::F32).into_parts().0;
+
+    let obs_probe = Tensor::<2>::from_data([[0.5f32]], &device);
+    let action_probe = Tensor::<2, Int>::zeros([1, 1], &device);
+    let policy_before = policy
+        .module()
+        .valid()
+        .forward(obs_probe.clone())
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic0_before = critics[0]
+        .online()
+        .replay_values(&obs_probe, &action_probe)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic1_before = critics[1]
+        .online()
+        .replay_values(&obs_probe, &action_probe)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let log_alpha_before = log_alpha.val().into_data().try_to_vec::<f32>().unwrap();
+
+    let err = agent
+        .learn(
+            SACModels::builder()
+                .policy(&mut policy)
+                .policy_optimizer(&mut policy_opt)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_opts)
+                .log_alpha(&mut log_alpha)
+                .alpha_optimizer(&mut alpha_opt)
+                .build(),
+            &mut env,
+            2,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SACError::OnlineTargetError(OnlineTargetError::ParameterMismatch)
+    ));
+
+    let policy_after = policy
+        .module()
+        .valid()
+        .forward(obs_probe.clone())
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic0_after = critics[0]
+        .online()
+        .replay_values(&obs_probe, &action_probe)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic1_after = critics[1]
+        .online()
+        .replay_values(&obs_probe, &action_probe)
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let log_alpha_after = log_alpha.val().into_data().try_to_vec::<f32>().unwrap();
+
+    assert_eq!(
+        policy_before, policy_after,
+        "policy was mutated before rejection"
+    );
+    assert_eq!(
+        critic0_before, critic0_after,
+        "critic[0] was mutated before rejection"
+    );
+    assert_eq!(
+        critic1_before, critic1_after,
+        "critic[1] was mutated before rejection"
+    );
+    assert_eq!(
+        log_alpha_before, log_alpha_after,
+        "log_alpha was mutated before rejection"
+    );
+}

@@ -1774,3 +1774,123 @@ fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
         [2, 1]
     );
 }
+
+#[test]
+fn ddpg_rejects_mismatched_online_target_before_mutating_models() {
+    use crate::agents::Agent;
+    let device = Device::flex().autodiff();
+    let obs = Tensor::<2>::from_data([[1.0f32], [0.5]], &device);
+    let actions = Tensor::<2>::from_data([[0.25f32], [-0.25]], &device);
+    let rewards = Tensor::<2>::from_data([[1.0f32], [2.0]], &device);
+    let make_step = || MultiGymStepInfo {
+        observations: obs.clone(),
+        rewards: rewards.clone(),
+        terminated: vec![false, false],
+        truncated: vec![false, false],
+        infos: vec![(), ()],
+        terminal_observations: vec![None, None],
+    };
+
+    // DDPG: replace actor's online half with a fresh model (different ParamIds).
+    let mut actor = OnlineTarget::new(linear_model(&[0.25], &device, DType::F32));
+    let mut actor_opt = SgdConfig::new().init();
+    let mut critic = OnlineTarget::new(ScalarStateActionCritic::new(linear_model(
+        &[0.5, 0.5],
+        &device,
+        DType::F32,
+    )));
+    let mut critic_opt = SgdConfig::new().init();
+    let mut ddpg = super::ddpg::DDPGAgent::<_, BoxSpace<2>, BoxSpace<2>, Infallible, ()>::builder()
+        .actor_learning_rate(0.1)
+        .critic_learning_rate(0.1)
+        .action_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -1.0,
+            1.0,
+            &device,
+        ))
+        .observation_space(BoxSpace::new_with_universal_bounds(
+            [1, 1],
+            -2.0,
+            2.0,
+            &device,
+        ))
+        .exploration_noise(0.0)
+        .replay_capacity(8)
+        .batch_size(2)
+        .training_start(2)
+        .tau(0.05)
+        .build()
+        .unwrap();
+
+    ddpg.learn_from_timesteps(
+        super::ddpg::DDPGModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build(),
+        &obs,
+        actions.clone(),
+        make_step(),
+    )
+    .unwrap();
+
+    *actor.online_mut() = linear_model(&[0.25], &device, DType::F32);
+    let actor_before = actor
+        .online()
+        .valid()
+        .forward(obs.clone())
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic_before =
+        ActionValueCriticNetwork::<Tensor<2>, 2, 3>::replay_values(critic.online(), &obs, &actions)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
+    let err = ddpg
+        .learn_from_timesteps(
+            super::ddpg::DDPGModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_opt)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_opt)
+                .build(),
+            &obs,
+            actions.clone(),
+            make_step(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        DeterministicActorCriticError::OnlineTargetError(OnlineTargetError::ParameterMismatch)
+    ));
+
+    let actor_after = actor
+        .online()
+        .valid()
+        .forward(obs.clone())
+        .unwrap()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap();
+    let critic_after =
+        ActionValueCriticNetwork::<Tensor<2>, 2, 3>::replay_values(critic.online(), &obs, &actions)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
+    assert_eq!(
+        actor_before, actor_after,
+        "DDPG actor mutated before rejection"
+    );
+    assert_eq!(
+        critic_before, critic_after,
+        "DDPG critic mutated before rejection"
+    );
+}

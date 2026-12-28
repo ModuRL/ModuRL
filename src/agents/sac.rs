@@ -884,6 +884,9 @@ where
                 optimizers: models.critic_optimizers.len(),
             });
         }
+        for critic in models.critics.iter() {
+            critic.validate()?;
+        }
         let log_alpha_device = match &self.entropy_configuration.kind {
             SACEntropyConfigurationKind::Automatic { .. } => {
                 let (Some(log_alpha), Some(_)) =

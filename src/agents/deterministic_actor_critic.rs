@@ -725,6 +725,10 @@ where
                 optimizers: models.critic_optimizers.len(),
             });
         }
+        models.actor.validate()?;
+        for critic in models.critics.iter() {
+            critic.validate()?;
+        }
         self.resolve_devices(
             models
                 .actor
