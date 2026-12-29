@@ -192,13 +192,12 @@ let mut rnd = RndMultiGymWrapper::builder()
     .update_proportion(0.25)
     .build()?;
 
-let mut rnd_env = rnd.bind(
-    RndModels::builder()
-        .target_network(&target_network)
-        .predictor_network(&mut predictor_network)
-        .optimizer(&mut rnd_optimizer)
-        .build(),
-);
+let rnd_models = RndModels::builder()
+    .target_network(&target_network)
+    .predictor_network(&mut predictor_network)
+    .optimizer(&mut rnd_optimizer)
+    .build();
+let mut rnd_env = rnd.bind(rnd_models);
 agent.learn(models, &mut rnd_env, chunk)?;
 ```
 

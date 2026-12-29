@@ -312,30 +312,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let next = vec![ppo_step.observations.clone(), sac_step.observations.clone()];
-        ppo.learn_from_timesteps(
-            SeparatePPOModels::builder()
-                .actor(&mut ppo_actor)
-                .actor_optimizer(&mut ppo_actor_opt)
-                .critic(&mut ppo_critic)
-                .critic_optimizer(&mut ppo_critic_opt)
-                .build(),
-            &obs[0],
-            ppo_t,
-            ppo_step,
-        )?;
-        sac.learn_from_timesteps(
-            SACModels::builder()
-                .policy(&mut sac_policy)
-                .policy_optimizer(&mut sac_policy_opt)
-                .critics(&mut sac_critics)
-                .critic_optimizers(&mut sac_critic_opts)
-                .log_alpha(&mut sac_log_alpha)
-                .alpha_optimizer(&mut sac_alpha_opt)
-                .build(),
-            &obs[1],
-            sac_t,
-            sac_step,
-        )?;
+        let ppo_models = SeparatePPOModels::builder()
+            .actor(&mut ppo_actor)
+            .actor_optimizer(&mut ppo_actor_opt)
+            .critic(&mut ppo_critic)
+            .critic_optimizer(&mut ppo_critic_opt)
+            .build();
+        ppo.learn_from_timesteps(ppo_models, &obs[0], ppo_t, ppo_step)?;
+        let sac_models = SACModels::builder()
+            .policy(&mut sac_policy)
+            .policy_optimizer(&mut sac_policy_opt)
+            .critics(&mut sac_critics)
+            .critic_optimizers(&mut sac_critic_opts)
+            .log_alpha(&mut sac_log_alpha)
+            .alpha_optimizer(&mut sac_alpha_opt)
+            .build();
+        sac.learn_from_timesteps(sac_models, &obs[1], sac_t, sac_step)?;
         obs = next;
     }
     println!("Training elapsed: {:.2?}", started.elapsed());

@@ -180,13 +180,12 @@ fn ppo_cartpole_shared() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0.5);
     let (mut trunk, mut actor, mut critic, mut optimizer) = shared_models(&device);
+    let network_config = SharedPPOConfig::builder()
+        .learning_rate(3e-4)
+        .build()
+        .unwrap();
     let mut agent = PPOAgent::builder()
-        .network_config(
-            SharedPPOConfig::builder()
-                .learning_rate(3e-4)
-                .build()
-                .unwrap(),
-        )
+        .network_config(network_config)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(2048)
@@ -215,14 +214,11 @@ fn ppo_cartpole_shared() {
             &mut agent,
             #[allow(clippy::result_large_err)]
             |agent, obs| {
-                agent.act(
-                    SharedPPOActModels::builder()
-                        .shared(&trunk)
-                        .actor(&actor)
-                        .build(),
-                    obs,
-                    &mut (),
-                )
+                let act_models = SharedPPOActModels::builder()
+                    .shared(&trunk)
+                    .actor(&actor)
+                    .build();
+                agent.act(act_models, obs, &mut ())
             },
             &device,
         ) >= 195.0
@@ -249,13 +245,12 @@ fn ppo_cartpole_shared_multithreaded() {
             .unwrap();
     let mut env = DeviceMultiGymWrapper::new(env, Device::flex(), device.clone());
     let (mut trunk, mut actor, mut critic, mut optimizer) = shared_models(&device);
+    let network_config = SharedPPOConfig::builder()
+        .learning_rate(3e-4)
+        .build()
+        .unwrap();
     let mut agent = PPOAgent::builder()
-        .network_config(
-            SharedPPOConfig::builder()
-                .learning_rate(3e-4)
-                .build()
-                .unwrap(),
-        )
+        .network_config(network_config)
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .batch_size(2048)
@@ -283,14 +278,11 @@ fn ppo_cartpole_shared_multithreaded() {
             &mut agent,
             #[allow(clippy::result_large_err)]
             |agent, obs| {
-                agent.act(
-                    SharedPPOActModels::builder()
-                        .shared(&trunk)
-                        .actor(&actor)
-                        .build(),
-                    obs,
-                    &mut (),
-                )
+                let act_models = SharedPPOActModels::builder()
+                    .shared(&trunk)
+                    .actor(&actor)
+                    .build();
+                agent.act(act_models, obs, &mut ())
             },
             &device,
         ) >= 195.0

@@ -146,7 +146,7 @@ networks at every selected replay update.
 evaluation:
 
 ```rust,ignore
-let actions = agent.act_deterministic(&observations)?;
+let actions = agent.act_deterministic(actor.online(), &observations)?;
 ```
 
 The observations must match the configured observation space's item shape. The returned

@@ -213,17 +213,14 @@ fn sac_updates_f64_networks_from_native_f32_observations() {
         .training_horizon(4)
         .build()
         .unwrap();
+    let models = SACModels::builder()
+        .policy(&mut policy)
+        .policy_optimizer(&mut policy_optimizer)
+        .critics(&mut critics)
+        .critic_optimizers(&mut critic_optimizers)
+        .build();
     assert!(matches!(
-        agent.learn(
-            SACModels::builder()
-                .policy(&mut policy)
-                .policy_optimizer(&mut policy_optimizer)
-                .critics(&mut critics)
-                .critic_optimizers(&mut critic_optimizers)
-                .build(),
-            &mut env,
-            4,
-        ),
+        agent.learn(models, &mut env, 4),
         Err(SACError::ReplayStorageError(SACReplayError::Storage(
             modurl::buffers::experience_replay::ReplayStorageError::DTypeMismatch {
                 field: "rewards",
@@ -233,18 +230,13 @@ fn sac_updates_f64_networks_from_native_f32_observations() {
         )))
     ));
     cast_rewards.set(true);
-    agent
-        .learn(
-            SACModels::builder()
-                .policy(&mut policy)
-                .policy_optimizer(&mut policy_optimizer)
-                .critics(&mut critics)
-                .critic_optimizers(&mut critic_optimizers)
-                .build(),
-            &mut env,
-            4,
-        )
-        .unwrap();
+    let models = SACModels::builder()
+        .policy(&mut policy)
+        .policy_optimizer(&mut policy_optimizer)
+        .critics(&mut critics)
+        .critic_optimizers(&mut critic_optimizers)
+        .build();
+    agent.learn(models, &mut env, 4).unwrap();
     assert_eq!(env.reset().unwrap().dtype(), DType::F32);
 }
 
