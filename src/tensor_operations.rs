@@ -1,7 +1,7 @@
 use burn::{
     module::{Module, ModuleVisitor, Param, ParamId},
     optim::GradientsParams,
-    tensor::{Bool, DType, Device, Tensor},
+    tensor::{Bool, DType, Device, FloatDType, IntDType, Tensor},
 };
 use std::collections::HashSet;
 
@@ -88,8 +88,7 @@ pub fn clip_gradients<M: Module>(
         .map(|group| Tensor::<1>::cat(group, 0).to_device(&device).cast(dtype))
         .collect();
 
-    // Sort contributions so parameter traversal order does not change the reduction.
-    let total_norm = Tensor::<1>::cat(contributions, 0).sort(0).sum().sqrt();
+    let total_norm = deterministic_gradient_norm(Tensor::<1>::cat(contributions, 0));
     let scale = total_norm.ones_like();
     let clipped_scale = scale.clone() * max_norm / (total_norm.clone() + 1e-6);
     let scale = scale.mask_where(total_norm.greater_elem(max_norm), clipped_scale);
@@ -103,6 +102,42 @@ pub fn clip_gradients<M: Module>(
         scales,
     });
     Ok(())
+}
+
+/// Reduces squared norms `[parameter_count]` to a global norm `[1]` on the same device.
+fn deterministic_gradient_norm(contributions: Tensor<1>) -> Tensor<1> {
+    let [count] = contributions.dims();
+    let contributions = contributions.abs();
+    if count == 1 {
+        return contributions.sqrt();
+    }
+
+    let device = contributions.device();
+    let nan = contributions.clone().is_nan();
+    let contributions = contributions.mask_fill(nan.clone(), 0.0);
+    if !device.supports_dtype(DType::I64) || !device.supports_dtype(DType::F64) {
+        return contributions
+            .topk(count, 0)
+            .sum()
+            .sqrt()
+            .mask_fill(nan.any(), f64::NAN);
+    }
+
+    let dtype = contributions.dtype();
+    let contributions = contributions.cast(FloatDType::F64);
+    let infinite = contributions.clone().is_inf();
+    let finite = contributions.mask_fill(infinite.clone(), 0.0);
+    let peak = finite.clone().max();
+    let divisor = peak.clone().mask_fill(peak.clone().equal_elem(0.0), 1.0);
+    // Leave enough bits for the sum of all rounded contributions to fit in 52 bits.
+    let bins = 2.0f64.powi(52 - (count - 1).ilog2() as i32 - 1);
+    let units = ((finite / divisor) * bins).round().cast(IntDType::I64);
+    let normalized_sum = units.sum().cast(FloatDType::F64) * bins.recip();
+    (normalized_sum * peak)
+        .sqrt()
+        .cast(dtype)
+        .mask_fill(infinite.any(), f64::INFINITY)
+        .mask_fill(nan.any(), f64::NAN)
 }
 
 struct GradientNorms<'a> {
@@ -482,6 +517,24 @@ mod tests {
             (gradients.get::<2>(second.id).unwrap().into_scalar::<f64>() - 4.0 * scale).abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn deterministic_gradient_norm_handles_scaling_and_nonfinite_values() {
+        let device = Device::flex();
+        let norm = |values: [f64; 3]| {
+            deterministic_gradient_norm(Tensor::from_data(values, (&device, DType::F64)))
+                .into_scalar::<f64>()
+        };
+        assert_eq!(norm([9.0, 16.0, 0.0]).to_bits(), 5.0f64.to_bits());
+        assert_eq!(norm([-0.0, 0.0, -0.0]).to_bits(), 0.0f64.to_bits());
+        let smallest = f64::from_bits(1);
+        assert_eq!(
+            norm([smallest, 0.0, smallest]).to_bits(),
+            (2.0 * smallest).sqrt().to_bits()
+        );
+        assert_eq!(norm([f64::INFINITY, 1.0, 0.0]), f64::INFINITY);
+        assert!(norm([f64::INFINITY, f64::NAN, 0.0]).is_nan());
     }
 
     #[test]

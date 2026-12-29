@@ -7,7 +7,8 @@ pub use network::*;
 mod tests;
 
 use bon::bon;
-use burn::tensor::{DType, Int, Tensor, TensorData, TensorReadError};
+use burn::module::Module;
+use burn::tensor::{DType, Device, Int, Tensor, TensorData, TensorReadError};
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
@@ -518,6 +519,8 @@ pub struct PPOAgent<'a, G: PPOModelTypes, OS, AS, GE, I = (), const A: usize = 2
     action_space: AS,
     observation_space: OS,
     network_config: G::Network,
+    rollout_device: Option<Device>,
+    advantage_device: Option<Device>,
     rollout_buffer: Vec<PPOExperience<G::Observation, G::Action>>,
     mini_batch_size: usize,
     num_epochs: usize,
@@ -560,6 +563,8 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
     /// Builds PPO for observation batches from `OS` and rank-A environment-action batches.
     /// Preserves observation kind and dtype. Policy actions have rank L.
     /// Models own input conversions and must share a device. Critic outputs must match reward dtype; tensor kinds must agree at compile time.
+    /// With `rollout_device`, `learn` uses a validation model on that device and expects the environment to return tensors there.
+    /// With `advantage_device`, the advantage estimator runs on that device instead of the collection device.
     #[builder]
     pub fn new<N, const L: usize>(
         action_space: AS,
@@ -590,6 +595,8 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
         #[builder(default = 4)] num_epochs: usize,
         #[builder(default = 0.5)] gradient_clip: f64,
         training_horizon: Option<usize>,
+        rollout_device: Option<Device>,
+        advantage_device: Option<Device>,
         logger: Option<&'a mut dyn PPOLogger<I>>,
     ) -> Result<Self, PPOConfigurationError>
     where
@@ -640,6 +647,8 @@ impl<'a, G: PPOModelTypes, OS, AS, GE, I, const A: usize> PPOAgent<'a, G, OS, AS
             vf_coef,
             ent_coef,
             network_config,
+            rollout_device,
+            advantage_device,
             action_space,
             observation_space,
             rollout_buffer: Vec::new(),
@@ -687,19 +696,50 @@ where
     {
         self.network_config.ensure_train(models);
         let batch = PPOExperience::<OS::Batch, Tensor<L>>::batch(&self.rollout_buffer)?;
-        let all_observations = batch.observations;
+        let device = self
+            .rollout_device
+            .as_ref()
+            .and_then(|_| {
+                self.network_config
+                    .train_model_devices(models)
+                    .into_iter()
+                    .next()
+            })
+            .unwrap_or_else(|| batch.observations.device());
+        let on_learner = |tensor: Tensor<2>| {
+            if tensor.device() == device {
+                tensor
+            } else {
+                tensor.to_device(&device)
+            }
+        };
+        let all_observations =
+            if self.rollout_device.is_some() && !batch.observations.is_on_device(&device) {
+                batch.observations.to_device(&device)
+            } else {
+                batch.observations
+            };
         let all_actions = batch.actions.flatten::<L>(0, 1);
-        let all_log_probs = batch.log_probs.flatten::<2>(0, 1);
+        let all_actions = if self.rollout_device.is_some() && all_actions.device() != device {
+            all_actions.to_device(&device)
+        } else {
+            all_actions
+        };
+        let all_log_probs = on_learner(batch.log_probs.flatten::<2>(0, 1));
         let prepared = batch.prepared.ok_or(PPOError::MissingPreparedRollout)?;
-        let all_advantages = prepared.advantages.flatten::<2>(0, 1);
-        let all_returns = prepared.returns.flatten::<2>(0, 1);
-        let all_rewards = batch.rewards.flatten::<2>(0, 1);
+        let all_advantages = on_learner(prepared.advantages.flatten::<2>(0, 1));
+        let all_returns = on_learner(prepared.returns.flatten::<2>(0, 1));
+        let all_rewards = on_learner(batch.rewards.flatten::<2>(0, 1));
         let all_old_values = prepared
             .old_values
-            .map(|old_values| old_values.flatten::<2>(0, 1));
+            .map(|old_values| on_learner(old_values.flatten::<2>(0, 1)));
+        let rollout_explained_variance = if rollout_explained_variance.device() == device {
+            rollout_explained_variance
+        } else {
+            rollout_explained_variance.to_device(&device)
+        };
 
         let total_samples = all_observations.batch_size();
-        let device = all_observations.device();
         let clip_range = self.schedule_progress.parameter(&*self.clip_range);
 
         for epoch in 0..self.num_epochs {
@@ -789,6 +829,16 @@ where
         let training_rewards = experience::stack_tensor_field(experiences, |experience| {
             experience.training_rewards.clone()
         })?;
+        let (training_rewards, values_tensor, bootstrapped_values) =
+            if let Some(device) = &self.advantage_device {
+                (
+                    training_rewards.to_device(device),
+                    values_tensor.to_device(device),
+                    bootstrapped_values.to_device(device),
+                )
+            } else {
+                (training_rewards, values_tensor, bootstrapped_values)
+            };
         let next_terminated = experience::stack_bool_field(
             experiences,
             |experience| &experience.next_terminated,
@@ -1363,6 +1413,7 @@ where
         &mut self,
         models: &mut N::TrainModels<'m>,
         environment_count: usize,
+        validation: N::ValidModels,
     ) -> Result<(), PPOError<N::Error, GE, AS::Error>>
     where
         N: 'm,
@@ -1373,14 +1424,24 @@ where
             return Ok(());
         }
         let result = (|| {
-            let valid = self.network_config.valid_models(models);
-            let explained_variance = self.add_advantages_and_returns(&valid)?;
+            let explained_variance = self.add_advantages_and_returns(&validation)?;
             self.train_on_collected_rollout(models, collected, explained_variance)
         })();
         if result.is_err() {
             self.rollout_buffer.clear();
         }
         result
+    }
+
+    fn rollout_models<'m>(&self, models: &N::TrainModels<'m>) -> N::ValidModels
+    where
+        N: 'm,
+    {
+        let valid = self.network_config.valid_models(models);
+        match &self.rollout_device {
+            Some(device) => valid.to_device(device),
+            None => valid,
+        }
     }
 
     /// Checks leading environment batch shape across observations, actions, and step values.
@@ -1568,9 +1629,10 @@ where
 
         let result: Result<(), PPOError<N::Error, GE, AS::Error>> = (|| {
             while elapsed_timesteps < num_timesteps {
-                let valid = self.network_config.valid_models(&models);
-                elapsed_timesteps += self.collect_rollout(&valid, env, &mut next_observations)?;
-                self.train_if_rollout_full(&mut models, environment_count)?;
+                let validation = self.rollout_models(&models);
+                elapsed_timesteps +=
+                    self.collect_rollout(&validation, env, &mut next_observations)?;
+                self.train_if_rollout_full(&mut models, environment_count, validation)?;
             }
             Ok(())
         })();
@@ -1621,7 +1683,7 @@ where
             environment_actions,
         )?;
         self.store_timestep(&valid, observations, collection_action, step)?;
-        self.train_if_rollout_full(&mut models, environment_count)?;
+        self.train_if_rollout_full(&mut models, environment_count, valid)?;
         Ok(())
     }
 }

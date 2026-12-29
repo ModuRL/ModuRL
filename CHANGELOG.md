@@ -136,6 +136,14 @@ The workspace has fully migrated from Candle to Burn: the core crate, every agen
 - Added `PPOLogger::log_collections(&self) -> bool`, which defaults to `true`.
   Return `false` to skip collection telemetry, episode tracking, and the associated
   device-to-host reward reads without disabling update logging.
+- Added optional `PPOAgent` builder settings `.rollout_device(...)` for environment
+  collection through `learn` and `.advantage_device(...)` for advantage estimation.
+  Both default to unset, preserving device placement.
+- Added `SeparatePPONetwork` builder settings `.combined_optimizer(...)` to
+  update both models at the actor learning rate in combined-loss mode (unset by
+  default).
+- Gradient clipping now uses a deterministic fixed-point reduction on devices
+  that support F64 and I64.
 - All agent optimizers accept constant `f64` learning rates or a `ParameterSchedule`.
   Off-policy updates evaluate the rate at their collection timestep; invalid rates return an error.
   The DDPG/TD3 log entry's `actor_learning_rate` is now optional and is `None` when the actor does not update.

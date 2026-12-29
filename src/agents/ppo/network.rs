@@ -57,12 +57,14 @@ pub struct SharedPPOModels<'m, T, A, C> {
 }
 
 /// Borrowed separate actor, critic, and optimizers passed into PPO/A2C `learn` / `learn_from_timesteps`.
+/// An optional `combined_optimizer` replaces both optimizers in `combined_loss` mode and uses the actor learning rate.
 #[derive(bon::Builder)]
 pub struct SeparatePPOModels<'m, A, C> {
     pub(crate) actor: &'m mut A,
     pub(crate) actor_optimizer: &'m mut ModuleOptimizer,
     pub(crate) critic: &'m mut C,
     pub(crate) critic_optimizer: &'m mut ModuleOptimizer,
+    pub(crate) combined_optimizer: Option<&'m mut ModuleOptimizer>,
 }
 
 /// Configuration for a shared-backbone PPO/A2C network whose models and optimizer are borrowed per call.
@@ -190,13 +192,18 @@ pub trait PPONetwork<O: ObservationBatch, const L: usize> {
         Self: 'm;
 
     /// Validation-mode snapshot of the borrowed models used during rollout collection and bootstrapping.
-    type ValidModels;
+    type ValidModels: Module;
 
     /// Supplies the network configuration and native execution types used to construct an agent.
     type ModelGroup: PPOModelTypes<Network = Self, Observation = O, Error = Self::Error>;
 
     /// Creates a validation-mode snapshot of the borrowed training models.
     fn valid_models<'m>(&self, models: &Self::TrainModels<'m>) -> Self::ValidModels
+    where
+        Self: 'm;
+
+    /// Returns devices owned by the borrowed training models.
+    fn train_model_devices<'m>(&self, models: &Self::TrainModels<'m>) -> Vec<burn::tensor::Device>
     where
         Self: 'm;
 
@@ -342,6 +349,15 @@ where
             models.actor.valid(),
             models.critic.valid(),
         )
+    }
+
+    fn train_model_devices<'m>(&self, models: &Self::TrainModels<'m>) -> Vec<burn::tensor::Device>
+    where
+        Self: 'm,
+    {
+        let devices = models.shared.collect_devices(Vec::new());
+        let devices = models.actor.collect_devices(devices);
+        models.critic.collect_devices(devices)
     }
 
     fn ensure_train<'m>(&self, models: &mut Self::TrainModels<'m>)
@@ -559,6 +575,14 @@ where
         (models.actor.valid(), models.critic.valid())
     }
 
+    fn train_model_devices<'m>(&self, models: &Self::TrainModels<'m>) -> Vec<burn::tensor::Device>
+    where
+        Self: 'm,
+    {
+        let devices = models.actor.collect_devices(Vec::new());
+        models.critic.collect_devices(devices)
+    }
+
     fn ensure_train<'m>(&self, models: &mut Self::TrainModels<'m>)
     where
         Self: 'm,
@@ -708,6 +732,13 @@ where
                 let mut total_grad =
                     GradientsParams::from_grads(total_loss.backward(), &tuple_model);
                 clip_gradients(&tuple_model, &mut total_grad, gradient_clip)?;
+                if let Some(optimizer) = models.combined_optimizer.as_deref_mut() {
+                    let (actor, critic) =
+                        optimizer.step(self.actor_learning_rate, tuple_model, total_grad);
+                    *models.actor = actor;
+                    *models.critic = critic;
+                    return Ok(());
+                }
                 let mut actor_gradients = PPOGradientSelection {
                     gradients: &total_grad,
                     selected: GradientsParams::new(),
@@ -1010,6 +1041,58 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn combined_optimizer_uses_actor_rate_for_both_models() {
+        let device = Device::flex().autodiff();
+        let linear = |outputs| {
+            LinearConfig::new(4, outputs)
+                .with_initializer(Initializer::Constant { value: 0.0 })
+                .init(&device)
+        };
+        let mut actor = ProbabilisticPolicyModel::new(linear(2), CategoricalDistribution);
+        let mut critic = linear(1);
+        let mut actor_optimizer = SgdConfig::new().init();
+        let mut critic_optimizer = SgdConfig::new().init();
+        let mut combined_optimizer = SgdConfig::new().init();
+        let mut network = SeparatePPOConfig::builder()
+            .actor_learning_rate(0.1)
+            .critic_learning_rate(0.01)
+            .combined_loss(true)
+            .build()
+            .unwrap();
+        let observation = Tensor::<2>::zeros([1, 4], &device);
+        let actor_prediction = actor.module().forward(observation.clone());
+        let critic_prediction = critic.forward(observation.clone());
+        let mut models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .combined_optimizer(&mut combined_optimizer)
+            .build();
+        network
+            .backpropagate_loss(
+                &mut models,
+                actor_prediction.sum(),
+                critic_prediction.sum(),
+                100.0,
+            )
+            .unwrap();
+        let actor_values = actor
+            .module()
+            .forward(observation.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let critic_values = critic
+            .forward(observation)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(actor_values, [-0.1; 2]);
+        assert_eq!(critic_values, [-0.1]);
     }
 
     #[test]
