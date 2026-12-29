@@ -174,17 +174,13 @@ fn ppo(
         })
     };
     let actor = packed(cfg.actions, 0.01)?;
-    let critic = packed(1, 1.0)?;
+    let mut critic = packed(1, 1.0)?;
     cfg.check_parameters(actor.num_params() + critic.num_params())?;
-    let networks = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .critic_network(critic)
-        .actor_optimizer(cfg.optimizer().init())
-        .critic_optimizer(cfg.optimizer().init())
-        .combined_optimizer(cfg.optimizer().init())
+    let mut actor = ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
+    let mut actor_optimizer = cfg.optimizer().init();
+    let mut critic_optimizer = cfg.optimizer().init();
+    let mut combined_optimizer = cfg.optimizer().init();
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(cfg.learning_rate)
         .critic_learning_rate(cfg.learning_rate)
         .combined_loss(true)
@@ -193,7 +189,7 @@ fn ppo(
     let mut agent = PPOAgent::builder()
         .action_space(env.action_space())
         .observation_space(env.observation_space())
-        .network_info(networks)
+        .network_config(network_config)
         .rollout_device(rollout_device)
         .advantage_device(device.clone().without_autodiff())
         .batch_size(config.rollout_size)
@@ -211,8 +207,15 @@ fn ppo(
         .logger(&mut logger)
         .build()
         .map_err(debug_error)?;
+    let warmup_models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .combined_optimizer(&mut combined_optimizer)
+        .build();
     agent
-        .learn(&mut env, run.warmup_steps)
+        .learn(warmup_models, &mut env, run.warmup_steps)
         .map_err(debug_error)?;
     if agent.schedule_progress().elapsed_steps() != run.warmup_steps {
         return Err("PPO did not collect the intended warmup transitions".into());
@@ -220,7 +223,16 @@ fn ppo(
     device.sync()?;
     phases::start();
     let start = Instant::now();
-    agent.learn(&mut env, steps).map_err(debug_error)?;
+    let train_models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .combined_optimizer(&mut combined_optimizer)
+        .build();
+    agent
+        .learn(train_models, &mut env, steps)
+        .map_err(debug_error)?;
     device.sync()?;
     let seconds = start.elapsed().as_secs_f64();
     if agent.schedule_progress().elapsed_steps() != run.warmup_steps + steps {
@@ -342,6 +354,7 @@ fn td3(
         .build()?;
     let mut critic_params = 0;
     let mut critics = Vec::new();
+    let mut critic_optimizers = Vec::new();
     for _ in 0..2 {
         let critic = MLP::builder()
             .input_size(cfg.observation_shape[0] + cfg.actions)
@@ -351,15 +364,12 @@ fn td3(
             .options((device, DType::F32))
             .build()?;
         critic_params += critic.num_params();
-        critics.push(
-            ActionValueCritic::builder()
-                .online_network(ScalarStateActionCritic::new(critic))
-                .optimizer(cfg.optimizer().init())
-                .learning_rate(cfg.learning_rate)
-                .build()?,
-        );
+        critics.push(OnlineTarget::new(ScalarStateActionCritic::new(critic)));
+        critic_optimizers.push(cfg.optimizer().init());
     }
     cfg.check_parameters(actor.num_params() + critic_params)?;
+    let mut actor = OnlineTarget::new(actor);
+    let mut actor_optimizer = cfg.optimizer().init();
     let mut timing = Td3Timing {
         device,
         warmup: run.warmup_steps,
@@ -368,10 +378,8 @@ fn td3(
         actor_updates: 0,
     };
     let mut agent = TD3Agent::builder()
-        .online_actor(actor)
-        .actor_optimizer(cfg.optimizer().init())
         .actor_learning_rate(cfg.learning_rate)
-        .critics(critics)
+        .critic_learning_rates(vec![cfg.learning_rate, cfg.learning_rate])
         .action_space(env.action_space())
         .observation_space(env.observation_space())
         .replay_device(Device::flex())
@@ -389,7 +397,16 @@ fn td3(
         .logger(&mut timing)
         .build()?;
     agent
-        .learn(&mut env, run.warmup_steps + steps)
+        .learn(
+            TD3Models::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_optimizer)
+                .critics(&mut critics)
+                .critic_optimizers(&mut critic_optimizers)
+                .build(),
+            &mut env,
+            run.warmup_steps + steps,
+        )
         .map_err(debug_error)?;
     device.sync()?;
     let collected = agent.schedule_progress().elapsed_steps();

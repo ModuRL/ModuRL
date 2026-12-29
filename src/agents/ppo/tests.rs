@@ -250,7 +250,7 @@ mod schedule_tests {
     use burn::{
         module::ParamId,
         nn::{Dropout, DropoutConfig, Initializer, LinearConfig},
-        optim::SgdConfig,
+        optim::{ModuleOptimizer, SgdConfig},
         tensor::kind::Kind,
     };
     use std::convert::Infallible;
@@ -264,6 +264,10 @@ mod schedule_tests {
         models::{MLP, probabilistic_model::ProbabilisticPolicyModel},
         spaces::{ActionMap, BoxSpace, Discrete, Shape},
     };
+
+    fn sgd() -> ModuleOptimizer {
+        SgdConfig::new().init()
+    }
 
     #[derive(Module, Debug)]
     struct DropoutTrunk {
@@ -317,24 +321,28 @@ mod schedule_tests {
     fn act_for_training_samples_in_validation_mode() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let network = SharedPPONetwork::builder()
-            .shared_network(DropoutTrunk {
-                dropout: DropoutConfig::new(0.5).init(),
-            })
-            .actor_head(ProbabilisticPolicyModel::new(
-                mlp(64, 16, &device),
-                GaussianDistribution::default(),
-            ))
-            .critic_head(
-                LinearConfig::new(64, 1)
-                    .with_initializer(Initializer::Constant { value: 0.5 })
-                    .init(&device)
-                    .no_grad(),
-            )
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let mut shared = DropoutTrunk {
+            dropout: DropoutConfig::new(0.5).init(),
+        };
+        let mut actor =
+            ProbabilisticPolicyModel::new(mlp(64, 16, &device), GaussianDistribution::default());
+        let mut critic = LinearConfig::new(64, 1)
+            .with_initializer(Initializer::Constant { value: 0.5 })
+            .init(&device)
+            .no_grad();
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::<
+            DropoutTrunk,
+            ProbabilisticPolicyModel<(
+                MLP,
+                GaussianDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            burn::nn::Linear,
+        >::builder()
+        .learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::<_, _, _, Infallible>::builder()
             .action_space(BoxSpace::new_with_universal_bounds(
                 [1, 8],
@@ -343,7 +351,7 @@ mod schedule_tests {
                 &device,
             ))
             .observation_space(BoxSpace::new_unbounded([1, 64], &device))
-            .network_info(network)
+            .network_config(config)
             .batch_size(1)
             .mini_batch_size(1)
             .num_epochs(1)
@@ -354,12 +362,25 @@ mod schedule_tests {
 
         device.seed(153);
         let training_actions = agent
-            .act_for_training(&observations, &mut ())
+            .act_for_training(
+                SharedPPOActModels::builder()
+                    .shared(&shared)
+                    .actor(&actor)
+                    .build(),
+                &observations,
+                &mut (),
+            )
             .unwrap()
             .neurons()
             .clone();
         device.seed(153);
-        let validation = agent.network_info.valid();
+        let models = SharedPPOModels::builder()
+            .shared(&mut shared)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
+        let validation = agent.network_config.valid_models(&models);
         let collection_actions = agent
             .sample_collection_action(&validation, &observations)
             .unwrap()
@@ -372,24 +393,23 @@ mod schedule_tests {
     fn act_deterministic_ignores_dropout() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
-        let network = SharedPPONetwork::builder()
-            .shared_network(DropoutTrunk {
-                dropout: DropoutConfig::new(0.5).init(),
-            })
-            .actor_head(ProbabilisticPolicyModel::new(
-                mlp(64, 16, &device),
-                GaussianDistribution::default(),
-            ))
-            .critic_head(
-                LinearConfig::new(64, 1)
-                    .with_initializer(Initializer::Constant { value: 0.5 })
-                    .init(&device)
-                    .no_grad(),
-            )
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let shared = DropoutTrunk {
+            dropout: DropoutConfig::new(0.5).init(),
+        };
+        let actor =
+            ProbabilisticPolicyModel::new(mlp(64, 16, &device), GaussianDistribution::default());
+        let config = SharedPPOConfig::<
+            DropoutTrunk,
+            ProbabilisticPolicyModel<(
+                MLP,
+                GaussianDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            burn::nn::Linear,
+        >::builder()
+        .learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::<_, _, _, Infallible>::builder()
             .action_space(BoxSpace::new_with_universal_bounds(
                 [1, 8],
@@ -398,7 +418,7 @@ mod schedule_tests {
                 &device,
             ))
             .observation_space(BoxSpace::new_unbounded([1, 64], &device))
-            .network_info(network)
+            .network_config(config)
             .batch_size(1)
             .mini_batch_size(1)
             .num_epochs(1)
@@ -407,17 +427,46 @@ mod schedule_tests {
             .unwrap();
         let observations = Tensor::<2>::ones([1, 64], &device);
 
+        let act_models = SharedPPOActModels::builder()
+            .shared(&shared)
+            .actor(&actor)
+            .build();
         device.seed(1);
-        let first_actions = agent.act_deterministic(&observations).unwrap();
+        let first_actions = agent.act_deterministic(act_models, &observations).unwrap();
         device.seed(2);
-        let second_actions = agent.act_deterministic(&observations).unwrap();
-        let validation = agent.network_info.valid();
-        let latent = validation
-            .forward_observations(observations.clone().without_autodiff())
+        let second_actions = agent
+            .act_deterministic(
+                SharedPPOActModels::builder()
+                    .shared(&shared)
+                    .actor(&actor)
+                    .build(),
+                &observations,
+            )
+            .unwrap();
+        let latent = agent
+            .network_config
+            .forward_observations_act(
+                &SharedPPOActModels::builder()
+                    .shared(&shared)
+                    .actor(&actor)
+                    .build(),
+                observations.clone().without_autodiff(),
+            )
             .unwrap();
         let expected_actions = agent
             .action_space
-            .tensor_from_neurons(validation.mode(latent).unwrap())
+            .tensor_from_neurons(
+                agent
+                    .network_config
+                    .mode_act(
+                        &SharedPPOActModels::builder()
+                            .shared(&shared)
+                            .actor(&actor)
+                            .build(),
+                        latent,
+                    )
+                    .unwrap(),
+            )
             .unwrap();
 
         assert_eq!(first_actions.to_data(), second_actions.to_data());
@@ -472,25 +521,30 @@ mod schedule_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> =
             TwoStepTestGym::new(device.clone(), false).into();
-        let network = SharedPPONetwork::builder()
-            .shared_network(CountingTrunk {
-                calls: calls.clone(),
-            })
-            .actor_head(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
+        let mut shared = CountingTrunk {
+            calls: calls.clone(),
+        };
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = ConstantCritic {
+            value: Param::from_tensor(Tensor::ones([1], &device)),
+        };
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::<
+            CountingTrunk,
+            ProbabilisticPolicyModel<(
+                MLP,
                 CategoricalDistribution,
-            ))
-            .critic_head(ConstantCritic {
-                value: Param::from_tensor(Tensor::ones([1], &device)),
-            })
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(1e-3)
-            .build()
-            .unwrap();
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            ConstantCritic,
+        >::builder()
+        .learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(network)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .clip_value_loss(true)
@@ -498,7 +552,13 @@ mod schedule_tests {
             .build()
             .unwrap();
         let mut observations = agent.prepare_rollout_collection(&mut env).unwrap();
-        let validation = agent.network_info.valid();
+        let models = SharedPPOModels::builder()
+            .shared(&mut shared)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
+        let validation = agent.network_config.valid_models(&models);
         agent
             .collect_rollout(&validation, &mut env, &mut observations)
             .unwrap();
@@ -548,12 +608,11 @@ mod schedule_tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -561,7 +620,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(6)
             .mini_batch_size(6)
             .num_epochs(1)
@@ -570,7 +629,18 @@ mod schedule_tests {
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 6).unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                6,
+            )
+            .unwrap();
     }
 
     #[test]
@@ -580,14 +650,11 @@ mod schedule_tests {
         let rollout = Device::cpu();
         let mut env = VectorizedGymWrapper::from(TwoStepTestGym::new(rollout.clone(), true));
         let mut caller_env = VectorizedGymWrapper::from(TwoStepTestGym::new(learner.clone(), true));
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &learner),
-                CategoricalDistribution,
-            ))
-            .critic_network(mlp(4, 1, &learner))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &learner), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &learner);
+        let mut actor_optimizer = SgdConfig::new().init();
+        let mut critic_optimizer = SgdConfig::new().init();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -595,7 +662,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .rollout_device(rollout)
             .advantage_device(learner.without_autodiff())
             .batch_size(2)
@@ -604,18 +671,32 @@ mod schedule_tests {
             .training_horizon(4)
             .build()
             .unwrap();
-        agent.learn(&mut env, 2).unwrap();
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .build();
+        agent.learn(models, &mut env, 2).unwrap();
         assert_eq!(agent.schedule_progress().elapsed_steps(), 2);
 
         let mut observation = caller_env.reset().unwrap();
         for _ in 0..2 {
-            let actions = agent.act_for_training(&observation, &mut ()).unwrap();
+            let actions = agent
+                .act_for_training(&actor, &observation, &mut ())
+                .unwrap();
             let step = caller_env
                 .step(actions.to_environment_actions().unwrap())
                 .unwrap();
             let next = step.observations.clone();
+            let models = SeparatePPOModels::builder()
+                .actor(&mut actor)
+                .actor_optimizer(&mut actor_optimizer)
+                .critic(&mut critic)
+                .critic_optimizer(&mut critic_optimizer)
+                .build();
             agent
-                .learn_from_timesteps(&observation, actions, step)
+                .learn_from_timesteps(models, &observation, actions, step)
                 .unwrap();
             observation = next;
         }
@@ -652,12 +733,11 @@ mod schedule_tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -665,7 +745,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(6)
             .mini_batch_size(6)
             .num_epochs(1)
@@ -675,7 +755,16 @@ mod schedule_tests {
             .unwrap();
 
         assert!(matches!(
-            agent.learn(&mut env, 6),
+            agent.learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                6,
+            ),
             Err(PPOError::AdvantageEstimateMismatch { .. })
         ));
     }
@@ -742,12 +831,11 @@ mod schedule_tests {
             device: device.clone(),
         }
         .into();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SharedPPONetwork::builder()
-            .shared_network(FlattenModel)
-            .actor_head(actor)
-            .critic_head(mlp(4, 1, &device))
-            .optimizer(SgdConfig::new().init())
+        let mut shared = FlattenModel;
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::builder()
             .learning_rate(1e-3)
             .build()
             .unwrap();
@@ -755,7 +843,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -763,14 +851,31 @@ mod schedule_tests {
             .logger(&mut logger)
             .build()
             .unwrap();
-        agent.learn(&mut env, 2).unwrap();
+        agent
+            .learn(
+                SharedPPOModels::builder()
+                    .shared(&mut shared)
+                    .actor(&mut actor)
+                    .critic(&mut critic)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
         assert_eq!(
             agent.current_observations.as_ref().unwrap().dims(),
             [1, 2, 2]
         );
         assert_eq!(
             agent
-                .act_deterministic(&Tensor::ones([1, 2, 2], (&device, DType::F32)))
+                .act_deterministic(
+                    SharedPPOActModels::builder()
+                        .shared(&shared)
+                        .actor(&actor)
+                        .build(),
+                    &Tensor::ones([1, 2, 2], (&device, DType::F32)),
+                )
                 .unwrap()
                 .dims(),
             [1, 1]
@@ -803,29 +908,28 @@ mod schedule_tests {
             },
             CategoricalDistribution,
         );
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(ObservationModel::<Bool> {
-                model: mlp(1, 1, &device),
-                double_precision: false,
-                kind: PhantomData,
-            })
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(1e-3)
-            .critic_learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let config = SeparatePPOConfig::<
+            ProbabilisticPolicyModel<(
+                ObservationModel<Bool>,
+                CategoricalDistribution,
+                (Tensor<2, Bool>, Tensor<2>, Tensor<2>),
+            )>,
+            ObservationModel<Bool>,
+        >::builder()
+        .actor_learning_rate(1e-3)
+        .critic_learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut boolean_agent = PPOAgent::<_, _, _, Infallible>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(BoolSpace)
-            .network_info(networks)
+            .network_config(config)
             .training_horizon(1)
             .build()
             .unwrap();
         assert_eq!(
             boolean_agent
-                .act_deterministic(&Tensor::from_data([[false], [true]], &device))
+                .act_deterministic(&actor, &Tensor::from_data([[false], [true]], &device))
                 .unwrap()
                 .dims(),
             [2, 1]
@@ -839,29 +943,31 @@ mod schedule_tests {
             },
             CategoricalDistribution,
         );
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(ObservationModel::<Int> {
-                model: mlp(1, 1, &device),
-                double_precision: false,
-                kind: PhantomData,
-            })
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(1e-3)
-            .critic_learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let config = SeparatePPOConfig::<
+            ProbabilisticPolicyModel<(
+                ObservationModel<Int>,
+                CategoricalDistribution,
+                (Tensor<2, Int>, Tensor<2>, Tensor<2>),
+            )>,
+            ObservationModel<Int>,
+        >::builder()
+        .actor_learning_rate(1e-3)
+        .critic_learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut integer_agent = PPOAgent::<_, _, _, Infallible>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(Discrete::new(2).unwrap())
-            .network_info(networks)
+            .network_config(config)
             .training_horizon(1)
             .build()
             .unwrap();
         assert_eq!(
             integer_agent
-                .act_deterministic(&Tensor::from_data([[0i64], [1]], (&device, DType::I64)))
+                .act_deterministic(
+                    &actor,
+                    &Tensor::from_data([[0i64], [1]], (&device, DType::I64)),
+                )
                 .unwrap()
                 .dims(),
             [2, 1]
@@ -968,7 +1074,8 @@ mod schedule_tests {
                 }
                 Ok::<_, Infallible>(step)
             });
-        let actor = ProbabilisticPolicyModel::new(
+        let mut shared = BooleanTrunk;
+        let mut actor = ProbabilisticPolicyModel::new(
             FloatHead {
                 weight: Param::from_tensor(Tensor::from_data(
                     [[0.1f64, 0.2]],
@@ -977,23 +1084,29 @@ mod schedule_tests {
             },
             CategoricalDistribution,
         );
-        let network = SharedPPONetwork::builder()
-            .shared_network(BooleanTrunk)
-            .actor_head(actor)
-            .critic_head(FloatHead {
-                weight: Param::from_tensor(Tensor::from_data(
-                    [[1.0000000001f64]],
-                    (&device, DType::F64),
-                )),
-            })
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let mut critic = FloatHead {
+            weight: Param::from_tensor(Tensor::from_data(
+                [[1.0000000001f64]],
+                (&device, DType::F64),
+            )),
+        };
+        let mut optimizer = sgd();
+        let config = SharedPPOConfig::<
+            BooleanTrunk,
+            ProbabilisticPolicyModel<(
+                FloatHead,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            FloatHead,
+        >::builder()
+        .learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(network)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1001,8 +1114,15 @@ mod schedule_tests {
             .build()
             .unwrap();
         let mut observations = agent.prepare_rollout_collection(&mut env).unwrap();
+        let mut models = SharedPPOModels::builder()
+            .shared(&mut shared)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
+        let validation = agent.network_config.valid_models(&models);
         assert!(matches!(
-            agent.collect_rollout(&agent.network_info.valid(), &mut env, &mut observations),
+            agent.collect_rollout(&validation, &mut env, &mut observations),
             Err(PPOError::CriticRewardDTypeMismatch {
                 critic: DType::F64,
                 reward: DType::F32,
@@ -1011,7 +1131,7 @@ mod schedule_tests {
         assert_eq!(agent.rollout_buffer.len(), 0);
         use_f64_rewards.set(true);
         agent
-            .collect_rollout(&agent.network_info.valid(), &mut env, &mut observations)
+            .collect_rollout(&validation, &mut env, &mut observations)
             .unwrap();
         let transition = &agent.rollout_buffer[0];
         assert!(matches!(transition.observations.dtype(), DType::Bool(_)));
@@ -1030,15 +1150,22 @@ mod schedule_tests {
         assert!(
             (transition.training_rewards.clone().into_scalar::<f64>() - expected).abs() < 1e-12
         );
-        let explained_variance = agent
-            .add_advantages_and_returns(&agent.network_info.valid())
-            .unwrap();
+        let explained_variance = agent.add_advantages_and_returns(&validation).unwrap();
         let prepared = agent.rollout_buffer[0].prepared.as_ref().unwrap();
         assert_eq!(prepared.returns.dtype(), DType::F64);
         assert!((prepared.returns.clone().into_scalar::<f64>() - expected).abs() < 1e-12);
-        agent.optimize(explained_variance).unwrap();
+        agent.optimize(&mut models, explained_variance).unwrap();
         assert_eq!(
-            agent.act_deterministic(&observations).unwrap().dims(),
+            agent
+                .act_deterministic(
+                    SharedPPOActModels::builder()
+                        .shared(&shared)
+                        .actor(&actor)
+                        .build(),
+                    &observations,
+                )
+                .unwrap()
+                .dims(),
             [1, 1]
         );
     }
@@ -1069,7 +1196,7 @@ mod schedule_tests {
                 .build()
                 .unwrap()
         };
-        let actor = ProbabilisticPolicyModel::new(
+        let mut actor = ProbabilisticPolicyModel::new(
             ObservationModel::<Float> {
                 model: model(2),
                 double_precision: true,
@@ -1077,15 +1204,14 @@ mod schedule_tests {
             },
             CategoricalDistribution,
         );
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(ObservationModel::<Float> {
-                model: model(1),
-                double_precision: true,
-                kind: PhantomData,
-            })
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut critic = ObservationModel::<Float> {
+            model: model(1),
+            double_precision: true,
+            kind: PhantomData,
+        };
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -1114,7 +1240,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1123,7 +1249,16 @@ mod schedule_tests {
             .build()
             .unwrap();
         assert!(matches!(
-            agent.learn(&mut env, 2),
+            agent.learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                2,
+            ),
             Err(PPOError::CriticRewardDTypeMismatch {
                 critic: DType::F64,
                 reward: DType::F32,
@@ -1131,7 +1266,18 @@ mod schedule_tests {
         ));
         use_f64_rewards.set(true);
         agent.reset_current_observations();
-        agent.learn(&mut env, 2).unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
         assert_eq!(
             agent.current_observations.as_ref().unwrap().dtype(),
             DType::F32
@@ -1168,7 +1314,7 @@ mod schedule_tests {
                         .build()
                         .unwrap()
                 };
-                let actor = ProbabilisticPolicyModel::new(
+                let mut actor = ProbabilisticPolicyModel::new(
                     ObservationModel::<Float> {
                         model: model(2, actor_dtype),
                         double_precision: actor_dtype == DType::F64,
@@ -1176,16 +1322,14 @@ mod schedule_tests {
                     },
                     CategoricalDistribution,
                 );
-                let critic = ObservationModel::<Float> {
+                let mut critic = ObservationModel::<Float> {
                     model: model(1, reward_dtype),
                     double_precision: reward_dtype == DType::F64,
                     kind: PhantomData,
                 };
-                let networks = SeparatePPONetwork::builder()
-                    .actor_network(actor)
-                    .critic_network(critic)
-                    .actor_optimizer(SgdConfig::new().init())
-                    .critic_optimizer(SgdConfig::new().init())
+                let mut actor_opt = sgd();
+                let mut critic_opt = sgd();
+                let config = SeparatePPOConfig::builder()
                     .actor_learning_rate(1e-3)
                     .critic_learning_rate(1e-3)
                     .build()
@@ -1213,7 +1357,7 @@ mod schedule_tests {
                 let mut agent = PPOAgent::builder()
                     .action_space(env.action_space())
                     .observation_space(env.observation_space())
-                    .network_info(networks)
+                    .network_config(config)
                     .clipped(clipped)
                     .normalize_advantage(false)
                     .batch_size(2)
@@ -1224,7 +1368,18 @@ mod schedule_tests {
                     .build()
                     .unwrap();
 
-                agent.learn(&mut env, 2).unwrap();
+                agent
+                    .learn(
+                        SeparatePPOModels::builder()
+                            .actor(&mut actor)
+                            .actor_optimizer(&mut actor_opt)
+                            .critic(&mut critic)
+                            .critic_optimizer(&mut critic_opt)
+                            .build(),
+                        &mut env,
+                        2,
+                    )
+                    .unwrap();
                 assert_eq!(logger.updates, 1);
             }
         }
@@ -1238,12 +1393,12 @@ mod schedule_tests {
         for _ in 0..2 {
             let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> =
                 TwoStepTestGym::new(device.clone(), false).into();
-            let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-            let networks = SeparatePPONetwork::builder()
-                .actor_network(actor)
-                .critic_network(mlp(4, 1, &device))
-                .actor_optimizer(SgdConfig::new().init())
-                .critic_optimizer(SgdConfig::new().init())
+            let mut actor =
+                ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+            let mut critic = mlp(4, 1, &device);
+            let mut actor_opt = sgd();
+            let mut critic_opt = sgd();
+            let config = SeparatePPOConfig::builder()
                 .actor_learning_rate(1e-3)
                 .critic_learning_rate(1e-3)
                 .build()
@@ -1262,7 +1417,7 @@ mod schedule_tests {
             let mut agent = PPOAgent::builder()
                 .action_space(env.action_space())
                 .observation_space(env.observation_space())
-                .network_info(networks)
+                .network_config(config)
                 .batch_size(4)
                 .mini_batch_size(2)
                 .num_epochs(2)
@@ -1271,9 +1426,20 @@ mod schedule_tests {
                 .build()
                 .unwrap();
             device.seed(42);
-            agent.learn(&mut env, 8).unwrap();
+            agent
+                .learn(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &mut env,
+                    8,
+                )
+                .unwrap();
             let evaluation = agent
-                .act_deterministic(&Tensor::zeros([2, 4], (&device, DType::F32)))
+                .act_deterministic(&actor, &Tensor::zeros([2, 4], (&device, DType::F32)))
                 .unwrap()
                 .into_data()
                 .try_to_vec::<i32>()
@@ -1342,23 +1508,28 @@ mod schedule_tests {
             device: device.clone(),
         }
         .into();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let critic = ObservationCritic {
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = ObservationCritic {
             weight: Param::from_tensor(Tensor::ones([1], (&device, DType::F32))),
         };
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(critic)
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(1e-3)
-            .critic_learning_rate(1e-3)
-            .build()
-            .unwrap();
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::<
+            ProbabilisticPolicyModel<(
+                MLP,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            ObservationCritic,
+        >::builder()
+        .actor_learning_rate(1e-3)
+        .critic_learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(1)
             .mini_batch_size(1)
             .num_epochs(1)
@@ -1367,12 +1538,15 @@ mod schedule_tests {
             .build()
             .unwrap();
         let mut next_observations = agent.prepare_rollout_collection(&mut env).unwrap();
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build();
+        let validation = agent.network_config.valid_models(&models);
         agent
-            .collect_rollout(
-                &agent.network_info.valid(),
-                &mut env,
-                &mut next_observations,
-            )
+            .collect_rollout(&validation, &mut env, &mut next_observations)
             .unwrap();
         assert_eq!(
             next_observations.into_data().try_to_vec::<f32>().unwrap(),
@@ -1406,9 +1580,7 @@ mod schedule_tests {
                 .abs()
                 < 1e-6
         );
-        agent
-            .add_advantages_and_returns(&agent.network_info.valid())
-            .unwrap();
+        agent.add_advantages_and_returns(&validation).unwrap();
         let returns = agent.rollout_buffer[0]
             .prepared
             .as_ref()
@@ -1529,29 +1701,42 @@ mod schedule_tests {
             }
         }
         let device = Device::flex().autodiff();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SeparatePPONetwork::builder()
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
-            .actor_learning_rate(1e-3)
-            .critic_learning_rate(1e-3)
-            .actor_network(actor)
-            .critic_network(UnitCritic)
-            .build()
-            .unwrap();
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = UnitCritic;
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::<
+            ProbabilisticPolicyModel<(
+                MLP,
+                CategoricalDistribution,
+                (Tensor<2>, Tensor<2>, Tensor<2>),
+            )>,
+            UnitCritic,
+        >::builder()
+        .actor_learning_rate(1e-3)
+        .critic_learning_rate(1e-3)
+        .build()
+        .unwrap();
         let mut agent = PPOAgent::<_, _, _, Infallible>::builder()
             .action_space(Discrete::new(2).unwrap())
             .observation_space(BoxSpace::new_unbounded([1, 4], &device))
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .training_horizon(2)
             .build()
             .unwrap();
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build();
+        let validation = agent.network_config.valid_models(&models);
         let observations = Tensor::zeros([2, 4], (&device, DType::F32));
         let actual = agent
             .bootstrap_truncated_rewards(
-                &agent.network_info.valid(),
+                &validation,
                 Tensor::zeros([2, 1], (&device, DType::F32)),
                 &observations,
                 &[true, false],
@@ -1561,7 +1746,7 @@ mod schedule_tests {
         assert_eq!(actual.into_data().try_to_vec::<f32>().unwrap(), [0.0, 0.99]);
         assert!(matches!(
             agent.bootstrap_truncated_rewards(
-                &agent.network_info.valid(),
+                &validation,
                 Tensor::zeros([2, 1], (&device, DType::F64)),
                 &observations,
                 &[true, false],
@@ -1584,14 +1769,13 @@ mod schedule_tests {
         ]
         .try_into()
         .unwrap();
-        let actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
-        let networks = SeparatePPONetwork::builder()
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
-            .actor_network(actor)
-            .critic_network(mlp(4, 1, &device))
             .build()
             .unwrap();
         struct CollectionLogger {
@@ -1644,7 +1828,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(2)
             .mini_batch_size(2)
             .num_epochs(1)
@@ -1652,8 +1836,30 @@ mod schedule_tests {
             .logger(&mut logger)
             .build()
             .unwrap();
-        agent.learn(&mut env, 2).unwrap();
-        agent.learn(&mut env, 2).unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                2,
+            )
+            .unwrap();
         assert_eq!(logger.collection_rewards, [vec![1.0, 1.0], vec![1.0, 1.0]]);
         assert_eq!(
             logger.optimization_rewards,
@@ -1687,14 +1893,11 @@ mod schedule_tests {
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::from(TwoStepTestGym::new(device.clone(), false));
         let mut logger = EpisodeLogger(Vec::new());
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
-                CategoricalDistribution,
-            ))
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -1702,7 +1905,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::<_, _, _, VectorizedGymError<Infallible>, usize>::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(8)
             .mini_batch_size(8)
             .num_epochs(1)
@@ -1712,19 +1915,43 @@ mod schedule_tests {
             .unwrap();
 
         let observations = env.reset().unwrap();
-        let actions = agent.act_for_training(&observations, &mut ()).unwrap();
+        let actions = agent
+            .act_for_training(&actor, &observations, &mut ())
+            .unwrap();
         let step = env.step(actions.to_environment_actions().unwrap()).unwrap();
         let next_observations = step.observations.clone();
         agent
-            .learn_from_timesteps(&observations, actions, step)
+            .learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &observations,
+                actions,
+                step,
+            )
             .unwrap();
 
         agent.reset_current_observations();
 
-        let actions = agent.act_for_training(&next_observations, &mut ()).unwrap();
+        let actions = agent
+            .act_for_training(&actor, &next_observations, &mut ())
+            .unwrap();
         let step = env.step(actions.to_environment_actions().unwrap()).unwrap();
         agent
-            .learn_from_timesteps(&next_observations, actions, step)
+            .learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &next_observations,
+                actions,
+                step,
+            )
             .unwrap();
 
         assert_eq!(logger.0, [(1.0, 1)]);
@@ -1808,14 +2035,11 @@ mod schedule_tests {
             steps: 0,
         });
         let mut logger = EpisodeLogger(Vec::new());
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
-                CategoricalDistribution,
-            ))
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -1823,7 +2047,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::<_, _, _, VectorizedGymError<ScriptedGymError>, usize>::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(8)
             .mini_batch_size(8)
             .num_epochs(1)
@@ -1832,8 +2056,34 @@ mod schedule_tests {
             .build()
             .unwrap();
 
-        assert!(agent.learn(&mut env, 2).is_err());
-        assert!(agent.learn(&mut env, 1).is_err());
+        assert!(
+            agent
+                .learn(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &mut env,
+                    2,
+                )
+                .is_err()
+        );
+        assert!(
+            agent
+                .learn(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &mut env,
+                    1,
+                )
+                .is_err()
+        );
         assert_eq!(logger.0, [(2.0, 1)]);
     }
 
@@ -1858,15 +2108,16 @@ mod schedule_tests {
             ])
             .unwrap()
         };
+        let build_models = || {
+            (
+                ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution),
+                mlp(4, 1, &device),
+                sgd(),
+                sgd(),
+            )
+        };
         let build_agent = |action_space, observation_space| {
-            let networks = SeparatePPONetwork::builder()
-                .actor_network(ProbabilisticPolicyModel::new(
-                    mlp(4, 2, &device),
-                    CategoricalDistribution,
-                ))
-                .critic_network(mlp(4, 1, &device))
-                .actor_optimizer(SgdConfig::new().init())
-                .critic_optimizer(SgdConfig::new().init())
+            let config = SeparatePPOConfig::builder()
                 .actor_learning_rate(1e-3)
                 .critic_learning_rate(1e-3)
                 .build()
@@ -1874,7 +2125,7 @@ mod schedule_tests {
             PPOAgent::<_, _, _, VectorizedGymError<Infallible>, usize>::builder()
                 .action_space(action_space)
                 .observation_space(observation_space)
-                .network_info(networks)
+                .network_config(config)
                 .batch_size(4)
                 .mini_batch_size(4)
                 .num_epochs(1)
@@ -1885,32 +2136,57 @@ mod schedule_tests {
 
         device.seed(153);
         let mut learned_env = build_env();
+        let (mut l_actor, mut l_critic, mut l_aopt, mut l_copt) = build_models();
         let mut learned_agent =
             build_agent(learned_env.action_space(), learned_env.observation_space());
-        learned_agent.learn(&mut learned_env, 4).unwrap();
+        learned_agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut l_actor)
+                    .actor_optimizer(&mut l_aopt)
+                    .critic(&mut l_critic)
+                    .critic_optimizer(&mut l_copt)
+                    .build(),
+                &mut learned_env,
+                4,
+            )
+            .unwrap();
         let mut learned_parameters = Parameters(Vec::new());
-        learned_agent.network().visit(&mut learned_parameters);
+        l_actor.visit(&mut learned_parameters);
+        l_critic.visit(&mut learned_parameters);
 
         device.seed(153);
         let mut caller_env = build_env();
+        let (mut c_actor, mut c_critic, mut c_aopt, mut c_copt) = build_models();
         let mut caller_agent =
             build_agent(caller_env.action_space(), caller_env.observation_space());
         let mut observations = caller_env.reset().unwrap();
         for _ in 0..2 {
             let training_actions = caller_agent
-                .act_for_training(&observations, &mut ())
+                .act_for_training(&c_actor, &observations, &mut ())
                 .unwrap();
             let step = caller_env
                 .step(training_actions.to_environment_actions().unwrap())
                 .unwrap();
             let next_observations = step.observations.clone();
             caller_agent
-                .learn_from_timesteps(&observations, training_actions, step)
+                .learn_from_timesteps(
+                    SeparatePPOModels::builder()
+                        .actor(&mut c_actor)
+                        .actor_optimizer(&mut c_aopt)
+                        .critic(&mut c_critic)
+                        .critic_optimizer(&mut c_copt)
+                        .build(),
+                    &observations,
+                    training_actions,
+                    step,
+                )
                 .unwrap();
             observations = next_observations;
         }
         let mut caller_parameters = Parameters(Vec::new());
-        caller_agent.network().visit(&mut caller_parameters);
+        c_actor.visit(&mut caller_parameters);
+        c_critic.visit(&mut caller_parameters);
         assert_eq!(learned_parameters.0, caller_parameters.0);
     }
 
@@ -1957,14 +2233,11 @@ mod schedule_tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
-                CategoricalDistribution,
-            ))
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -1972,7 +2245,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::<_, _, _, VectorizedGymError<Infallible>, usize>::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(6)
             .mini_batch_size(6)
             .num_epochs(1)
@@ -1986,12 +2259,24 @@ mod schedule_tests {
 
         let mut observations = env.reset().unwrap();
         for step_index in 0..4 {
-            let training_actions = agent.act_for_training(&observations, &mut ()).unwrap();
+            let training_actions = agent
+                .act_for_training(&actor, &observations, &mut ())
+                .unwrap();
             let step = env
                 .step(training_actions.to_environment_actions().unwrap())
                 .unwrap();
             let next_observations = step.observations.clone();
-            let result = agent.learn_from_timesteps(&observations, training_actions, step);
+            let result = agent.learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &observations,
+                training_actions,
+                step,
+            );
             if step_index == 1 {
                 assert!(result.is_err());
             } else {
@@ -2014,14 +2299,11 @@ mod schedule_tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
-                CategoricalDistribution,
-            ))
-            .critic_network(mlp(4, 1, &device))
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-3)
             .critic_learning_rate(1e-3)
             .build()
@@ -2029,7 +2311,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::<_, _, _, VectorizedGymError<Infallible>, usize>::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(networks)
+            .network_config(config)
             .batch_size(6)
             .mini_batch_size(6)
             .num_epochs(1)
@@ -2041,16 +2323,41 @@ mod schedule_tests {
             .build()
             .unwrap();
 
-        assert!(agent.learn(&mut env, 6).is_err());
+        assert!(
+            agent
+                .learn(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &mut env,
+                    6,
+                )
+                .is_err()
+        );
         let mut observations = env.reset().unwrap();
         for _ in 0..2 {
-            let training_actions = agent.act_for_training(&observations, &mut ()).unwrap();
+            let training_actions = agent
+                .act_for_training(&actor, &observations, &mut ())
+                .unwrap();
             let step = env
                 .step(training_actions.to_environment_actions().unwrap())
                 .unwrap();
             let next_observations = step.observations.clone();
             agent
-                .learn_from_timesteps(&observations, training_actions, step)
+                .learn_from_timesteps(
+                    SeparatePPOModels::builder()
+                        .actor(&mut actor)
+                        .actor_optimizer(&mut actor_opt)
+                        .critic(&mut critic)
+                        .critic_optimizer(&mut critic_opt)
+                        .build(),
+                    &observations,
+                    training_actions,
+                    step,
+                )
                 .unwrap();
             observations = next_observations;
         }
@@ -2068,18 +2375,15 @@ mod schedule_tests {
         ]
         .try_into()
         .unwrap();
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
         let mut agent = PPOAgent::<_, _, _, VectorizedGymError<Infallible>, usize>::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(
-                SeparatePPONetwork::builder()
-                    .actor_network(ProbabilisticPolicyModel::new(
-                        mlp(4, 2, &device),
-                        CategoricalDistribution,
-                    ))
-                    .critic_network(mlp(4, 1, &device))
-                    .actor_optimizer(SgdConfig::new().init())
-                    .critic_optimizer(SgdConfig::new().init())
+            .network_config(
+                SeparatePPOConfig::builder()
                     .actor_learning_rate(1e-3)
                     .critic_learning_rate(1e-3)
                     .build()
@@ -2093,25 +2397,47 @@ mod schedule_tests {
             .unwrap();
 
         let observations = env.reset().unwrap();
-        let training_actions = agent.act_for_training(&observations, &mut ()).unwrap();
+        let training_actions = agent
+            .act_for_training(&actor, &observations, &mut ())
+            .unwrap();
         let step = env
             .step(training_actions.to_environment_actions().unwrap())
             .unwrap();
         let next_observations = step.observations.clone();
         agent
-            .learn_from_timesteps(&observations, training_actions, step)
+            .learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &observations,
+                training_actions,
+                step,
+            )
             .unwrap();
 
         let mut single_env = VectorizedGymWrapper::from(TwoStepTestGym::new(device.clone(), false));
         let single_observations = single_env.reset().unwrap();
         let single_actions = agent
-            .act_for_training(&single_observations, &mut ())
+            .act_for_training(&actor, &single_observations, &mut ())
             .unwrap();
         let single_step = single_env
             .step(single_actions.to_environment_actions().unwrap())
             .unwrap();
         assert!(matches!(
-            agent.learn_from_timesteps(&single_observations, single_actions, single_step),
+            agent.learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &single_observations,
+                single_actions,
+                single_step,
+            ),
             Err(PPOError::BatchLengthMismatch {
                 field: "environment count",
                 expected: 2,
@@ -2119,12 +2445,24 @@ mod schedule_tests {
             })
         ));
 
-        let training_actions = agent.act_for_training(&next_observations, &mut ()).unwrap();
+        let training_actions = agent
+            .act_for_training(&actor, &next_observations, &mut ())
+            .unwrap();
         let step = env
             .step(training_actions.to_environment_actions().unwrap())
             .unwrap();
         agent
-            .learn_from_timesteps(&next_observations, training_actions, step)
+            .learn_from_timesteps(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &next_observations,
+                training_actions,
+                step,
+            )
             .unwrap();
     }
 
@@ -2152,19 +2490,17 @@ mod schedule_tests {
             }
         }
         let device = Device::flex().autodiff();
-        let actor =
+        let mut actor =
             ProbabilisticPolicyModel::new(mlp(4, 6, &device), GaussianDistribution::default());
-        let critic = mlp(4, 1, &device);
+        let mut critic = mlp(4, 1, &device);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
         let mut actor_ids = ParameterIds(HashSet::new());
         let mut critic_ids = ParameterIds(HashSet::new());
         actor.visit(&mut actor_ids);
         critic.visit(&mut critic_ids);
         let models = (actor.clone(), critic.clone());
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(actor)
-            .critic_network(critic)
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(3e-4)
             .critic_learning_rate(3e-4)
             .combined_loss(true)
@@ -2178,7 +2514,7 @@ mod schedule_tests {
                 &device,
             ))
             .observation_space(BoxSpace::new_unbounded([1, 4], &device))
-            .network_info(networks)
+            .network_config(config)
             .batch_size(4)
             .mini_batch_size(4)
             .ent_coef(0.001)
@@ -2205,19 +2541,26 @@ mod schedule_tests {
             Tensor::<2>::from_floats([[1.0], [2.0], [3.0], [4.0]], &device).require_grad();
         let rewards = Tensor::<2>::full([4, 1], 0.1, (&device, DType::F32)).require_grad();
         let old_values = Tensor::<2>::zeros([4, 1], (&device, DType::F32)).require_grad();
+        let train_models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_opt)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_opt)
+            .build();
         for branch in 0..3 {
             let losses = agent
-                .compute_loss()
-                .observations(observations.clone().detach())
-                .actions(actions.clone().detach())
-                .old_log_probs(log_probs.clone().detach())
-                .advantages(advantages.clone().detach())
-                .returns(returns.clone().detach())
-                .rewards(rewards.clone().detach())
-                .old_values(old_values.clone().detach())
-                .explained_variance(Tensor::zeros([1], (&device, DType::F32)))
-                .clip_range(0.2)
-                .call()
+                .compute_loss(
+                    &train_models,
+                    observations.clone().detach(),
+                    actions.clone().detach(),
+                    log_probs.clone().detach(),
+                    advantages.clone().detach(),
+                    returns.clone().detach(),
+                    rewards.clone().detach(),
+                    Some(old_values.clone().detach()),
+                    Tensor::zeros([1], (&device, DType::F32)),
+                    0.2,
+                )
                 .unwrap();
             let gradients = match branch {
                 0 => losses.actor_loss.backward(),
@@ -2414,16 +2757,12 @@ mod schedule_tests {
         ])
         .unwrap();
 
-        let trunk = ImageAndLivesModel::new(4, &device);
+        let mut trunk = ImageAndLivesModel::new(4, &device);
+        let mut actor = ProbabilisticPolicyModel::new(mlp(4, 2, &device), CategoricalDistribution);
+        let mut critic = mlp(4, 1, &device);
+        let mut optimizer = sgd();
         let initial_trunk = trunk.layer.weight.val().into_data();
-        let network = SharedPPONetwork::builder()
-            .shared_network(trunk)
-            .actor_head(ProbabilisticPolicyModel::new(
-                mlp(4, 2, &device),
-                CategoricalDistribution,
-            ))
-            .critic_head(mlp(4, 1, &device))
-            .optimizer(SgdConfig::new().init())
+        let config = SharedPPOConfig::builder()
             .learning_rate(1e-2)
             .build()
             .unwrap();
@@ -2431,7 +2770,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(network)
+            .network_config(config)
             .batch_size(8)
             .mini_batch_size(4)
             .num_epochs(2)
@@ -2439,13 +2778,32 @@ mod schedule_tests {
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 16).unwrap();
+        agent
+            .learn(
+                SharedPPOModels::builder()
+                    .shared(&mut trunk)
+                    .actor(&mut actor)
+                    .critic(&mut critic)
+                    .optimizer(&mut optimizer)
+                    .build(),
+                &mut env,
+                16,
+            )
+            .unwrap();
 
-        let updated_trunk = agent.network_info.models().0.layer.weight.val().into_data();
+        let updated_trunk = trunk.layer.weight.val().into_data();
         assert_ne!(initial_trunk, updated_trunk);
 
         let reset = env.reset().unwrap();
-        let deterministic = agent.act_deterministic(&reset).unwrap();
+        let deterministic = agent
+            .act_deterministic(
+                SharedPPOActModels::builder()
+                    .shared(&trunk)
+                    .actor(&actor)
+                    .build(),
+                &reset,
+            )
+            .unwrap();
         assert_eq!(deterministic.dims(), [2, 1]);
     }
 
@@ -2462,18 +2820,14 @@ mod schedule_tests {
         .unwrap();
 
         let actor_model = ImageAndLivesModel::new(2, &device);
-        let critic_model = ImageAndLivesModel::new(1, &device);
+        let mut critic = ImageAndLivesModel::new(1, &device);
         let initial_actor = actor_model.layer.weight.val().into_data();
-        let initial_critic = critic_model.layer.weight.val().into_data();
+        let initial_critic = critic.layer.weight.val().into_data();
+        let mut actor = ProbabilisticPolicyModel::new(actor_model, CategoricalDistribution);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
 
-        let network = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                actor_model,
-                CategoricalDistribution,
-            ))
-            .critic_network(critic_model)
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-2)
             .critic_learning_rate(1e-2)
             .build()
@@ -2482,7 +2836,7 @@ mod schedule_tests {
         let mut agent = PPOAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(network)
+            .network_config(config)
             .batch_size(8)
             .mini_batch_size(4)
             .num_epochs(2)
@@ -2490,22 +2844,26 @@ mod schedule_tests {
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 16).unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                16,
+            )
+            .unwrap();
 
-        let (updated_actor_policy, updated_critic) = agent.network_info.models();
-        assert_ne!(
-            initial_actor,
-            updated_actor_policy.module().layer.weight.val().into_data()
-        );
-        assert_ne!(
-            initial_critic,
-            updated_critic.layer.weight.val().into_data()
-        );
+        assert_ne!(initial_actor, actor.module().layer.weight.val().into_data());
+        assert_ne!(initial_critic, critic.layer.weight.val().into_data());
     }
 
     #[test]
     fn a2c_trains_on_mixed_dtype_tuple_observations() {
-        use crate::agents::a2c::{A2CAgent, SeparateA2CNetwork};
+        use crate::agents::a2c::A2CAgent;
 
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
         let device = Device::flex().autodiff();
@@ -2518,18 +2876,14 @@ mod schedule_tests {
         .unwrap();
 
         let actor_model = ImageAndLivesModel::new(2, &device);
-        let critic_model = ImageAndLivesModel::new(1, &device);
+        let mut critic = ImageAndLivesModel::new(1, &device);
         let initial_actor = actor_model.layer.weight.val().into_data();
-        let initial_critic = critic_model.layer.weight.val().into_data();
+        let initial_critic = critic.layer.weight.val().into_data();
+        let mut actor = ProbabilisticPolicyModel::new(actor_model, CategoricalDistribution);
+        let mut actor_opt = sgd();
+        let mut critic_opt = sgd();
 
-        let network = SeparateA2CNetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                actor_model,
-                CategoricalDistribution,
-            ))
-            .critic_network(critic_model)
-            .actor_optimizer(SgdConfig::new().init())
-            .critic_optimizer(SgdConfig::new().init())
+        let config = SeparatePPOConfig::builder()
             .actor_learning_rate(1e-2)
             .critic_learning_rate(1e-2)
             .build()
@@ -2538,26 +2892,30 @@ mod schedule_tests {
         let mut agent = A2CAgent::builder()
             .action_space(env.action_space())
             .observation_space(env.observation_space())
-            .network_info(network.into())
+            .network_config(config)
             .batch_size(8)
             .training_horizon(16)
             .build()
             .unwrap();
 
-        agent.learn(&mut env, 16).unwrap();
+        agent
+            .learn(
+                SeparatePPOModels::builder()
+                    .actor(&mut actor)
+                    .actor_optimizer(&mut actor_opt)
+                    .critic(&mut critic)
+                    .critic_optimizer(&mut critic_opt)
+                    .build(),
+                &mut env,
+                16,
+            )
+            .unwrap();
 
-        let (updated_actor_policy, updated_critic) = agent.inner.network_info.models();
-        assert_ne!(
-            initial_actor,
-            updated_actor_policy.module().layer.weight.val().into_data()
-        );
-        assert_ne!(
-            initial_critic,
-            updated_critic.layer.weight.val().into_data()
-        );
+        assert_ne!(initial_actor, actor.module().layer.weight.val().into_data());
+        assert_ne!(initial_critic, critic.layer.weight.val().into_data());
 
         let reset = env.reset().unwrap();
-        let deterministic = agent.act_deterministic(&reset).unwrap();
+        let deterministic = agent.act_deterministic(&actor, &reset).unwrap();
         assert_eq!(deterministic.dims(), [2, 1]);
     }
 }

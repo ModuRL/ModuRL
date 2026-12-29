@@ -11,17 +11,17 @@ normalized, `vf_coef` is `0.5`, `ent_coef` is `0.0`, and gradient clipping is
 `0.5`. The application supplies Burn models, optimizers, and explicit learning
 rates as part of its network configuration.
 
-Use `SharedA2CNetwork` when the actor and critic share a model, or
-`SeparateA2CNetwork` when they have independent models and optimizers. Wrap the
-successful build result with `A2CNetworkInfo::shared` or `A2CNetworkInfo::separate` before
-building the agent. A2C also provides typed errors, log entries, and the
-`A2CLogger` trait. Pass an A2C logger directly to the agent's `logger`
-builder field.
+Use `SharedPPOConfig` (with `SharedPPOModels` / `SharedPPOActModels`) when the
+actor and critic share a model, or `SeparatePPOConfig` (with `SeparatePPOModels`)
+when they have independent models and optimizers. Pass the configuration to
+`.network_config(...)` when building `A2CAgent`. A2C also provides typed errors,
+log entries, and the `A2CLogger` trait. Pass an A2C logger directly to the
+agent's `logger` builder field.
 
-The agent and network builders and `set_learning_rate` return `A2CConfigurationError`
+The agent and network config builders return `A2CConfigurationError`
 on invalid configuration. During training, invalid environment counts are reported as
 `A2CError::ConfigurationError`.
-Both network builders own concrete Burn models.
+The caller owns the Burn models and `ModuleOptimizer`s and borrows them per call.
 The separate builder requires `actor_learning_rate` and `critic_learning_rate`;
 the shared builder requires `learning_rate`.
 Learning-rate schedules must implement `Send + Sync`.

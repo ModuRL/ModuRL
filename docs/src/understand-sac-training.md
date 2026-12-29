@@ -68,7 +68,7 @@ let mut agent = SACAgent::builder()
     .logger(&mut logger)
     .build()?;
 
-agent.learn(&mut env, total_timesteps)?;
+agent.learn(models, &mut env, total_timesteps)?;
 ```
 
 The repository's `sac_mujoco` example uses `SACGrapher` to aggregate these

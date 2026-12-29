@@ -109,8 +109,9 @@ Jacobian correction in action log probabilities.
 
 ## Build Two Critics
 
-Each `ActionValueCritic` owns an online Burn model, a detached target snapshot, and an optimizer.
-The constructor clones the online model to initialize the target. Each critic has its own explicit learning rate.
+Each critic is wrapped in `OnlineTarget<N>`, which owns the online Burn model and
+a detached target snapshot initialized by cloning the online model. Optimizers
+are caller-owned `ModuleOptimizer` values paired per call in `SACModels`.
 
 A continuous critic receives observations and actions and returns one Q-value per batch item.
 `ScalarStateActionCritic` concatenates flattened observation/action pairs before calling the model.
@@ -119,19 +120,14 @@ It accepts Float `[batch_size, observation_size + action_size]` and returns `[ba
 Observations and actions must share dtype and device; the adapter does not cast them.
 
 ```rust,ignore
-let critic = ActionValueCritic::builder()
-    .online_network(ScalarStateActionCritic::new(online_network))
-    .optimizer(critic_optimizer)
-    .learning_rate(3e-4)
-    .build()?;
+let critic = OnlineTarget::new(ScalarStateActionCritic::new(online_network));
+let critic_optimizer = AdamWConfig::new().init();
 ```
 
 Create each critic with its own online model and optimizer. Separate target models and parameter maps are unnecessary.
-`backward_step(&loss, &progress)` optimizes the online model from a Float loss `[1]`
-at the current schedule progress and leaves its target unchanged.
 `hard_update()` copies the online model into a detached target snapshot.
 `polyak_update(tau)` blends each floating-point target parameter with its matching online parameter.
-Both target-evaluation methods detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
+Target evaluations detach their results. Actor evaluation retains action gradients while excluding critic-parameter gradients.
 
 `ActionValueCriticNetwork<O, A, C>` describes native `O: ObservationBatch` inputs and rank-`A` action kinds.
 Rank `A` includes batch and event axes; rank `C` adds a candidate axis to rank `A`.
@@ -164,14 +160,16 @@ action distribution stochastic. Use automatic entropy tuning for the standard
 SAC workflow:
 
 ```rust,ignore
-let log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
-let alpha_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
-let entropy = SACEntropyConfiguration::automatic(log_alpha, alpha_optimizer, 3e-4)?;
+let mut log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
+let mut alpha_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
+let entropy = SACEntropyConfiguration::automatic(3e-4)?;
 ```
 
 `automatic` asks the policy for its default target entropy. The built-in
 Gaussian policy uses the negative action-component count. An affine
-distribution transform adjusts that default for its scale.
+distribution transform adjusts that default for its scale. Pass `log_alpha`
+and `alpha_optimizer` per training call via `SACModels` so all trainable state
+stays caller-owned.
 
 Pass a `ParameterSchedule` when the desired entropy should change during the
 run:
@@ -179,8 +177,6 @@ run:
 ```rust,ignore
 let target_entropy = LinearSchedule::new(-2.0, -1.0);
 let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-    log_alpha,
-    alpha_optimizer,
     3e-4,
     target_entropy,
 )?;
@@ -191,14 +187,15 @@ appropriate for the environment's action dimension rather than copying these
 illustrative values.
 
 Use a fixed coefficient when you need a known constant or want to reproduce a
-configuration without an entropy optimizer:
+configuration without an entropy optimizer (omit `.log_alpha` and
+`.alpha_optimizer` from `SACModels`):
 
 ```rust,ignore
 let entropy = SACEntropyConfiguration::fixed(0.2)?;
 ```
 
 Entropy configuration constructors return a typed error for invalid parameters.
-A fixed coefficient must be finite and nonnegative. Automatic tuning requires an explicit learning rate and Float log alpha `[1]`.
+A fixed coefficient must be finite and nonnegative. Automatic tuning requires an explicit learning rate and Float log alpha `[1]` passed through `SACModels`.
 
 ## Assemble the Agent
 
@@ -206,10 +203,8 @@ The continuous example assembles the pieces as follows:
 
 ```rust,ignore
 let mut agent = SACAgent::builder()
-    .policy(policy)
-    .actor_optimizer(actor_optimizer)
-    .actor_learning_rate(3e-4)
-    .critics(vec![critic_1, critic_2])
+    .policy_learning_rate(3e-4)
+    .critic_learning_rates(vec![3e-4, 3e-4])
     .entropy_configuration(entropy)
     .action_space(action_space)
     .observation_space(observation_space)
@@ -217,7 +212,15 @@ let mut agent = SACAgent::builder()
     .training_horizon(total_timesteps)
     .build()?;
 
-agent.learn(&mut env, total_timesteps)?;
+let models = SACModels::builder()
+    .policy(&mut policy)
+    .policy_optimizer(&mut policy_optimizer)
+    .critics(&mut critics)
+    .critic_optimizers(&mut critic_optimizers)
+    .log_alpha(&mut log_alpha)
+    .alpha_optimizer(&mut alpha_optimizer)
+    .build();
+agent.learn(models, &mut env, total_timesteps)?;
 ```
 
 `training_horizon` defines how many collected transitions parameter schedules

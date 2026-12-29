@@ -37,15 +37,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .product();
     let action_size = action_space.shape().as_leaf().unwrap().iter().product();
-    let online_actor = MLP::builder()
-        .input_size(observation_size)
-        .output_size(action_size)
-        .hidden_layer_sizes(vec![64, 64])
-        .activation(Relu)
-        .output_activation(Tanh)
-        .options((&device, DTYPE))
-        .build()?;
+    let mut actor = OnlineTarget::new(
+        MLP::builder()
+            .input_size(observation_size)
+            .output_size(action_size)
+            .hidden_layer_sizes(vec![64, 64])
+            .activation(Relu)
+            .output_activation(Tanh)
+            .options((&device, DTYPE))
+            .build()?,
+    );
+    let mut actor_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
     let mut critics = Vec::new();
+    let mut critic_optimizers = Vec::new();
     for _ in 0..2 {
         let online_critic = MLP::builder()
             .input_size(observation_size + action_size)
@@ -54,21 +58,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .activation(Relu)
             .options((&device, DTYPE))
             .build()?;
-        critics.push(
-            ActionValueCritic::builder()
-                .online_network(ScalarStateActionCritic::new(online_critic))
-                .optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-                .learning_rate(1e-3)
-                .build()?,
-        );
+        critics.push(OnlineTarget::new(ScalarStateActionCritic::new(
+            online_critic,
+        )));
+        critic_optimizers.push(AdamWConfig::new().with_weight_decay(0.0).init());
     }
     let mut grapher = DeterministicActorCriticGrapher::new();
     let mut agent = TD3Agent::builder()
         .dtype(DTYPE)
-        .online_actor(online_actor)
-        .actor_optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
         .actor_learning_rate(1e-3)
-        .critics(critics)
+        .critic_learning_rates(vec![1e-3, 1e-3])
         .action_space(action_space)
         .observation_space(observation_space)
         .gamma(0.99)
@@ -83,7 +82,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .training_horizon(TOTAL_TIMESTEPS)
         .logger(&mut grapher)
         .build()?;
-    agent.learn(&mut env, TOTAL_TIMESTEPS)?;
+    let models = TD3Models::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critics(&mut critics)
+        .critic_optimizers(&mut critic_optimizers)
+        .build();
+    agent.learn(models, &mut env, TOTAL_TIMESTEPS)?;
     grapher.display();
     Ok(())
 }

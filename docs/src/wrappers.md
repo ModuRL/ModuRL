@@ -151,11 +151,15 @@ follow the underlying space.
 
 ### Random Network Distillation
 
-`RndMultiGymWrapper<G, T, P, B = Tensor<2>>` wraps any `MultiGym` whose
+`RndMultiGymWrapper<G, B = Tensor<2>>` wraps any `MultiGym` whose
 observations implement `ObservationBatch` and adds intrinsic novelty rewards
 computed as the per-environment MSE between a frozen random target network
 (`.valid().no_grad()`) and a trained predictor network:
-`extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`. Place it outside
+`extrinsic_coef * extrinsic + intrinsic_coef * intrinsic`. Like ModuRL's
+agents, `RndMultiGymWrapper` does not own its networks or optimizer—callers
+own `target_network`, `predictor_network`, and `optimizer` and borrow them via
+`RndModels` and `wrapper.bind(models)` (which returns a short-lived
+`BoundRndMultiGym` implementing `MultiGym`). Place it outside
 `DeviceMultiGymWrapper` on the agent's autodiff device, and keep
 `RecordEpisodeStatisticsGym` and `RecordRawRewardGym` inside it so logged
 metrics track unmodified extrinsic returns. Observations should be normalized
@@ -172,24 +176,29 @@ default) and added to extrinsic rewards.
 
 Detached observations and cached target features are buffered for the next
 predictor update every `update_interval` steps while training. Call
-`flush_predictor_updates()` to run a pending partial-buffer update, or
-`set_training(false)` during evaluation to freeze predictor weights and running
-statistics. Invalid builder or setter parameters return
-`RndMultiGymConfigurationError`; runtime, shape-mismatch, and network failures
-return `RndMultiGymError`.
+`flush_predictor_updates(&mut rnd_models)` (or `bound.flush_predictor_updates()`)
+to run a pending partial-buffer update, or `set_training(false)` during
+evaluation to freeze predictor weights and running statistics. Invalid builder
+or setter parameters return `RndMultiGymConfigurationError`; runtime,
+shape-mismatch, and network failures return `RndMultiGymError`.
 
 ```rust,ignore
-let mut envs = RndMultiGymWrapper::builder()
+let mut rnd = RndMultiGymWrapper::builder()
     .gym(envs)
-    .target_network(target_network)
-    .predictor_network(predictor_network)
-    .optimizer(AdamWConfig::new().init())
     .learning_rate(1e-4)
     .extrinsic_coef(2.0)
     .intrinsic_coef(1.0)
     .update_interval(128)
     .update_proportion(0.25)
     .build()?;
+
+let rnd_models = RndModels::builder()
+    .target_network(&target_network)
+    .predictor_network(&mut predictor_network)
+    .optimizer(&mut rnd_optimizer)
+    .build();
+let mut rnd_env = rnd.bind(rnd_models);
+agent.learn(models, &mut rnd_env, chunk)?;
 ```
 
 ## Atari Wrappers

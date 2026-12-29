@@ -104,14 +104,20 @@ impl RunningMeanStd {
         variance: Tensor<1>,
         count: f64,
     ) -> Result<Self, RunningMeanStdError> {
+        let statistics = Self::from_raw_tensors(mean, variance, count);
+        statistics.validate()?;
+        Ok(statistics)
+    }
+
+    /// Builds statistics from `[size]` per-component means and variances without validating values,
+    /// for internal snapshots whose callers validate before saving.
+    pub(crate) fn from_raw_tensors(mean: Tensor<1>, variance: Tensor<1>, count: f64) -> Self {
         let count = Tensor::full([1], count, (&mean.device(), mean.dtype()));
-        let statistics = Self {
+        Self {
             mean: fixed(mean),
             variance: fixed(variance),
             count: fixed(count),
-        };
-        statistics.validate()?;
-        Ok(statistics)
+        }
     }
 
     /// Checks the invariants [`from_tensors`](Self::from_tensors) enforces, including that all
@@ -191,7 +197,7 @@ impl RunningMeanStd {
 
     /// Casts half-precision `[size]` statistics to F32, where the stabilizing epsilon and
     /// squared deviations stay representable; wider dtypes are unchanged.
-    fn promoted(self) -> Self {
+    pub(crate) fn promoted(self) -> Self {
         if !matches!(self.mean.val().dtype(), DType::F16 | DType::BF16) {
             return self;
         }
@@ -201,6 +207,10 @@ impl RunningMeanStd {
             variance: cast(self.variance),
             count: cast(self.count),
         }
+    }
+
+    pub(crate) fn into_parts(self) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+        (self.mean.val(), self.variance.val(), self.count.val())
     }
 
     /// Single-component statistics holding `moments` on `device`, in `f64` where supported.

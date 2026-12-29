@@ -108,16 +108,19 @@ fn main() {
     let mut envs = DeviceMultiGymWrapper::new(envs, environment_device, device.clone());
     let action_space = envs.action_space();
     let observation_space = envs.observation_space();
-    let cnn = NatureCnn::new(&device, true).expect("failed to build Nature CNN");
-    let actor = MLP::builder()
-        .input_size(512)
-        .output_size(action_space.get_possible_values())
-        .hidden_layer_sizes(vec![])
-        .output_initializer(Initializer::Orthogonal { gain: 0.01 })
-        .options((&device, DType::F32))
-        .build()
-        .unwrap();
-    let critic = MLP::builder()
+    let mut cnn = NatureCnn::new(&device, true).expect("failed to build Nature CNN");
+    let mut actor = ProbabilisticPolicyModel::new(
+        MLP::builder()
+            .input_size(512)
+            .output_size(action_space.get_possible_values())
+            .hidden_layer_sizes(vec![])
+            .output_initializer(Initializer::Orthogonal { gain: 0.01 })
+            .options((&device, DType::F32))
+            .build()
+            .unwrap(),
+        CategoricalDistribution,
+    );
+    let mut critic = MLP::builder()
         .input_size(512)
         .output_size(1)
         .hidden_layer_sizes(vec![])
@@ -125,7 +128,7 @@ fn main() {
         .options((&device, DType::F32))
         .build()
         .unwrap();
-    let optimizer = AdamWConfig::new()
+    let mut optimizer = AdamWConfig::new()
         .with_beta_1(ADAM_BETA1 as f32)
         .with_beta_2(ADAM_BETA2 as f32)
         .with_epsilon(ADAM_EPSILON as f32)
@@ -141,14 +144,7 @@ fn main() {
         LEARNING_RATE * fraction
     };
 
-    let networks = SharedPPONetwork::builder()
-        .shared_network(cnn)
-        .actor_head(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .critic_head(critic)
-        .optimizer(optimizer)
+    let network_config = SharedPPOConfig::builder()
         .learning_rate(learning_rate)
         .build()
         .unwrap();
@@ -166,7 +162,7 @@ fn main() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(networks)
+        .network_config(network_config)
         .clipped(true)
         .batch_size(BATCH_SIZE)
         .mini_batch_size(BATCH_SIZE / NUM_MINIBATCHES)
@@ -195,15 +191,19 @@ fn main() {
         // PPO can only stop after a complete rollout. Save the first fully
         // trained model at or beyond each nominal checkpoint boundary.
         let trained_checkpoint = checkpoint_timestep.div_ceil(BATCH_SIZE) * BATCH_SIZE;
+        let models = SharedPPOModels::builder()
+            .shared(&mut cnn)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
         agent
-            .learn(&mut envs, trained_checkpoint - trained_timesteps)
+            .learn(models, &mut envs, trained_checkpoint - trained_timesteps)
             .expect("PPO training failed");
         trained_timesteps = trained_checkpoint;
 
         let checkpoint_path = checkpoint_dir.join(format!("{game_name}-{checkpoint_timestep}.bpk"));
-        agent
-            .network()
-            .models()
+        (cnn.clone(), actor.clone(), critic.clone())
             .save_file(&checkpoint_path)
             .expect("failed to save Atari checkpoint");
         println!(
@@ -213,15 +213,19 @@ fn main() {
         );
     }
 
+    let models = SharedPPOModels::builder()
+        .shared(&mut cnn)
+        .actor(&mut actor)
+        .critic(&mut critic)
+        .optimizer(&mut optimizer)
+        .build();
     agent
-        .learn(&mut envs, TRAINING_TIMESTEPS - trained_timesteps)
+        .learn(models, &mut envs, TRAINING_TIMESTEPS - trained_timesteps)
         .expect("PPO training failed");
 
     let final_checkpoint_path =
         checkpoint_dir.join(format!("{game_name}-{REQUESTED_TIMESTEPS}.bpk"));
-    agent
-        .network()
-        .models()
+    (cnn, actor, critic)
         .save_file(&final_checkpoint_path)
         .expect("failed to save final Atari checkpoint");
     println!(

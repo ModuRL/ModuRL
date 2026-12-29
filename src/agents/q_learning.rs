@@ -10,7 +10,7 @@ use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use std::{marker::PhantomData, sync::Arc};
 
 use crate::{
-    agents::{ReplayStorageConfig, checked_learning_rate},
+    agents::{ReplayDeviceState, checked_learning_rate, online_target::OnlineTarget},
     buffers::experience_replay::{
         AlignedObservationReplay, ExperienceReplay, ExperienceReplayError, ReplayStorage,
         ReplayStorageError, TensorReplayColumn, replay_index_tensor, validate_replay_alignment,
@@ -27,6 +27,13 @@ use crate::{
 
 pub mod ddqn;
 pub mod dqn;
+
+/// Borrowed Q-network pair and optimizer passed into `learn` / `learn_from_timesteps`.
+#[derive(bon::Builder)]
+pub struct QModels<'m, M: Module> {
+    pub(crate) network: &'m mut OnlineTarget<M>,
+    pub(crate) optimizer: &'m mut ModuleOptimizer,
+}
 
 /// Q-network mapping observation batches `O` to per-action Q-values `[batch_size, action_count]`
 /// and supplying random exploration actions during epsilon-greedy selection.
@@ -491,25 +498,24 @@ pub(crate) struct QLearningAgent<M, S, GE, T>
 where
     S: ObservationSpace,
 {
-    online_q_network: M,
-    target_q_network: M,
     target_update_interval: usize,
-    optimizer: ModuleOptimizer,
     learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
     current_epsilon: f64,
     epsilon_schedule: Box<dyn ParameterSchedule>,
     schedule_progress: ScheduleProgress,
     action_space: Discrete,
     observation_space: S,
-    experience_replay: QLearningReplay<S>,
+    experience_replay: Option<QLearningReplay<S>>,
+    replay_capacity: usize,
+    batch_size: usize,
     gamma: f64,
     update_frequency: usize,
     training_start: usize,
-    replay_storage_config: ReplayStorageConfig,
+    replay_device_state: ReplayDeviceState,
     optimization_steps: usize,
-    action_rng: StdRng,
+    action_rng: Option<StdRng>,
     timestep_episodes: Option<QEpisodeTracker>,
-    _phantom: PhantomData<(GE, T)>,
+    _phantom: PhantomData<(M, GE, T)>,
 }
 
 #[bon]
@@ -520,17 +526,14 @@ where
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
-    /// Creates a trainable Q model for observation batches `[batch_size, ...observation_shape]` and Q outputs `[batch_size, action_count]`.
-    /// The target starts from the online model and remains detached between hard updates.
+    /// Creates a Q-learning agent for observation batches `[batch_size, ...observation_shape]` and Q outputs `[batch_size, action_count]`.
+    /// Models and optimizers are borrowed per `act` / `learn` call.
     /// Observations retain native kind and dtype. Model Q outputs must match the environment reward dtype.
-    /// Model parameters must use the optimization device. Replay preserves observation and reward dtypes.
-    /// Replay storage configuration selects the storage and optimization devices.
+    /// Model parameters must share one optimization device. Replay preserves observation and reward dtypes.
     #[builder]
     pub(crate) fn new(
         action_space: Discrete,
         observation_space: S,
-        online_q_network: M,
-        #[builder(into)] optimizer: ModuleOptimizer,
         learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
         #[builder(default = 1000)] target_update_interval: usize,
         #[builder(default = Box::new(LinearSchedule::new(1.0, 0.1)), with = |schedule: impl ParameterSchedule + 'static| Box::new(schedule))]
@@ -546,7 +549,6 @@ where
         if checked_learning_rate(learning_rate.value(0.0)).is_none() {
             return Err(QLearningConfigurationError::InvalidLearningRate);
         }
-        let observation_shape = observation_space.shape();
         let initial_epsilon = epsilon_schedule.value(0.0);
         QLearningConfigurationValidator::validate_configuration()
             .replay_capacity(replay_capacity)
@@ -559,30 +561,8 @@ where
             .maybe_training_horizon(training_horizon)
             .call()?;
 
-        let replay_storage_config =
-            ReplayStorageConfig::from_models(online_q_network.devices(), replay_device)
-                .ok_or(QLearningConfigurationError::ModelDevice)?;
-        let replay_storage = QLearningReplayStorage::<S::Batch>::new(
-            replay_capacity,
-            observation_shape,
-            replay_storage_config.storage_device(),
-        );
-        let optimization_device = replay_storage_config.optimization_device();
-        // Seed the owned exploration RNG once from the configured device RNG; action selection needs no later RNG host reads.
-        let action_seed = Tensor::<1>::random(
-            [1],
-            burn::tensor::Distribution::Uniform(0.0, u32::MAX as f64),
-            (&optimization_device, DType::F64),
-        )
-        .cast(IntDType::U32)
-        .try_into_scalar::<u32>()?;
-        let online_q_network = online_q_network.train();
-        let target_q_network = online_q_network.clone().valid();
         Ok(Self {
-            online_q_network,
-            target_q_network,
             target_update_interval,
-            optimizer,
             learning_rate,
             current_epsilon: initial_epsilon,
             epsilon_schedule,
@@ -593,13 +573,15 @@ where
             )?,
             action_space,
             observation_space,
-            experience_replay: ExperienceReplay::with_storage(replay_storage, batch_size),
+            experience_replay: None,
+            replay_capacity,
+            batch_size,
             gamma,
             update_frequency,
             training_start,
-            replay_storage_config,
+            replay_device_state: ReplayDeviceState::new(replay_device),
             optimization_steps: 0,
-            action_rng: StdRng::seed_from_u64(u64::from(action_seed)),
+            action_rng: None,
             timestep_episodes: None,
             _phantom: PhantomData,
         })
@@ -613,10 +595,6 @@ where
     GE: std::fmt::Debug,
     T: QLearningTarget,
 {
-    pub(crate) fn network(&self) -> &M {
-        &self.online_q_network
-    }
-
     fn schedule_progress(&self) -> ScheduleProgress {
         self.schedule_progress
     }
@@ -639,33 +617,71 @@ where
         &self.observation_space
     }
 
-    /// Moves observations `[batch_size, ...item_shape]` to the optimization device.
-    /// Preserves every axis, native kind, dtype, and gradient path. The model must accept the observation dtype.
-    fn model_observations(&self, observations: S::Batch) -> S::Batch {
-        observations.to_device(&self.replay_storage_config.optimization_device())
+    fn resolve_devices(
+        &mut self,
+        devices: impl IntoIterator<Item = Device>,
+    ) -> Result<(Device, Device), QAgentError<GE, ME>> {
+        let config = self
+            .replay_device_state
+            .resolve_from_models(devices)
+            .ok_or(QAgentError::ConfigurationError(
+                QLearningConfigurationError::ModelDevice,
+            ))?;
+        Ok((config.optimization_device(), config.storage_device()))
+    }
+
+    fn ensure_action_rng(
+        &mut self,
+        optimization_device: &Device,
+    ) -> Result<&mut StdRng, QAgentError<GE, ME>> {
+        if self.action_rng.is_none() {
+            let action_seed = Tensor::<1>::random(
+                [1],
+                burn::tensor::Distribution::Uniform(0.0, u32::MAX as f64),
+                (optimization_device, DType::F64),
+            )
+            .cast(IntDType::U32)
+            .try_into_scalar::<u32>()?;
+            self.action_rng = Some(StdRng::seed_from_u64(u64::from(action_seed)));
+        }
+        Ok(self.action_rng.as_mut().expect("action_rng initialized"))
+    }
+
+    fn ensure_replay(&mut self, storage_device: &Device) -> &mut QLearningReplay<S> {
+        let observation_shape = self.observation_space.shape();
+        let replay_capacity = self.replay_capacity;
+        let batch_size = self.batch_size;
+        self.experience_replay.get_or_insert_with(|| {
+            let replay_storage = QLearningReplayStorage::<S::Batch>::new(
+                replay_capacity,
+                observation_shape,
+                storage_device.clone(),
+            );
+            ExperienceReplay::with_storage(replay_storage, batch_size)
+        })
     }
 
     /// Selects U32 Int actions `[batch_size, 1]` from observations `[batch_size, ...item_shape]`.
     /// Selection uses the optimization device and the observations' native kinds and dtypes.
     pub(crate) fn act(
         &mut self,
+        q_network: &M,
         observations: &S::Batch,
     ) -> Result<Tensor<2, Int>, QAgentError<GE, ME>> {
-        let observations = self.model_observations(observations.clone());
-        epsilon_greedy_actions(
-            &observations,
-            self.current_epsilon,
-            &self.action_space,
-            &mut self.action_rng,
-            &self.online_q_network,
+        let (optimization_device, _) = self.resolve_devices(q_network.devices())?;
+        let observations = observations.clone().to_device(&optimization_device);
+        let epsilon = self.current_epsilon;
+        let action_space = self.action_space.clone();
+        let rng = self.ensure_action_rng(&optimization_device)?;
+        epsilon_greedy_actions(&observations, epsilon, &action_space, rng, q_network).map_err(
+            |error| match error {
+                EpsilonGreedyError::ModelError(error) => QAgentError::ModelError(error),
+                EpsilonGreedyError::SpaceError(error) => QAgentError::SpaceError(error),
+                EpsilonGreedyError::ObservationBatch(error) => {
+                    QAgentError::ObservationBatchError(error)
+                }
+            },
         )
-        .map_err(|error| match error {
-            EpsilonGreedyError::ModelError(error) => QAgentError::ModelError(error),
-            EpsilonGreedyError::SpaceError(error) => QAgentError::SpaceError(error),
-            EpsilonGreedyError::ObservationBatch(error) => {
-                QAgentError::ObservationBatchError(error)
-            }
-        })
     }
 
     /// Samples detached observations `[batch_size, ...observation_shape]`, Int actions `[batch_size, 1]`, and statistics `[batch_size, 1]`.
@@ -681,31 +697,37 @@ where
     )]
     fn optimize<I>(
         &mut self,
+        models: &mut QModels<'_, M>,
+        optimization_device: &Device,
         collection_timestep: usize,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>> {
-        if self.experience_replay.len() < self.experience_replay.get_batch_size() {
+        let Some(experience_replay) = &mut self.experience_replay else {
+            return Ok(());
+        };
+        if experience_replay.len() < experience_replay.get_batch_size() {
             return Ok(());
         }
         let mut progress = self.schedule_progress;
         progress.set_elapsed_steps(collection_timestep);
         let learning_rate = checked_learning_rate(progress.parameter(self.learning_rate.as_ref()))
             .ok_or(QLearningConfigurationError::InvalidLearningRate)?;
-        let optimization_device = self.replay_storage_config.optimization_device();
-        let batch = self.experience_replay.sample()?;
-        let observations = self.model_observations(batch.observations);
-        let next_observations = self.model_observations(batch.next_observations);
-        let actions = batch.actions.to_device(&optimization_device);
-        let rewards = batch.rewards.to_device(&optimization_device);
+        let batch = experience_replay.sample()?;
+        let observations = batch.observations.to_device(optimization_device);
+        let next_observations = batch.next_observations.to_device(optimization_device);
+        let actions = batch.actions.to_device(optimization_device);
+        let rewards = batch.rewards.to_device(optimization_device);
         let reward_dtype = rewards.dtype();
-        let next_terminated = transfer_bool_tensor(batch.next_terminated, &optimization_device);
-        let target_next_q_values = self
-            .target_q_network
+        let next_terminated = transfer_bool_tensor(batch.next_terminated, optimization_device);
+        let target_next_q_values = models
+            .network
+            .target()
             .forward(next_observations.clone())
             .map_err(QAgentError::ModelError)?;
         Self::check_q_dtype(&target_next_q_values, reward_dtype)?;
+        models.network.ensure_train();
         let online_next_q_values = T::requires_online_next_q_values()
-            .then(|| self.online_q_network.forward(next_observations))
+            .then(|| models.network.online().forward(next_observations))
             .transpose()
             .map_err(QAgentError::ModelError)?;
         if let Some(values) = &online_next_q_values {
@@ -719,8 +741,9 @@ where
             self.gamma,
         )
         .detach();
-        let q_values = self
-            .online_q_network
+        let q_values = models
+            .network
+            .online()
             .forward(observations)
             .map_err(QAgentError::ModelError)?;
         Self::check_q_dtype(&q_values, reward_dtype)?;
@@ -738,10 +761,10 @@ where
             collection_timestep,
         });
         self.optimization_steps += 1;
-        let gradients = GradientsParams::from_grads(loss.backward(), &self.online_q_network);
-        self.online_q_network =
-            self.optimizer
-                .step(learning_rate, self.online_q_network.clone(), gradients);
+        let gradients = GradientsParams::from_grads(loss.backward(), models.network.online());
+        models
+            .network
+            .step_optimizer(models.optimizer, learning_rate, gradients);
         Ok(())
     }
 
@@ -754,14 +777,11 @@ where
         Ok(())
     }
 
-    fn update_target_network(&mut self) {
-        self.target_q_network = self.online_q_network.clone().valid();
-    }
-
     /// Stores native observations and next observations `[num_envs, ...observation_shape]` with actions `[num_envs, 1]`.
     /// Rewards [num_envs, 1] feed episode metrics. Only termination blocks bootstrapping; truncation retains terminal observations.
     fn store_vectorized_transitions(
         &mut self,
+        storage_device: &Device,
         transitions: QCollectedTransitions<'_, S::Batch>,
         episodes: &mut QEpisodeTracker,
     ) -> Result<Vec<QEpisodeLogEntry>, QAgentError<GE, ME>> {
@@ -774,9 +794,9 @@ where
             .map_err(TensorReadError::from)?;
         let next_terminated = Tensor::<2, Bool>::from_data(
             TensorData::new(transitions.terminated.to_vec(), [environment_count, 1]),
-            &self.replay_storage_config.storage_device(),
+            storage_device,
         );
-        self.experience_replay.add(QLearningInsert {
+        self.ensure_replay(storage_device).add(QLearningInsert {
             observations: transitions.observations.clone(),
             next_observations: transitions.next_observations.clone(),
             actions: transitions.actions.clone(),
@@ -784,7 +804,7 @@ where
             next_terminated,
             next_truncated: Tensor::from_data(
                 TensorData::new(transitions.truncated.to_vec(), [environment_count, 1]),
-                &self.replay_storage_config.storage_device(),
+                storage_device,
             ),
         })?;
         let mut completed_episodes = Vec::new();
@@ -835,8 +855,12 @@ where
     }
 
     /// Stores one already-validated transition with batch shape `[num_envs, ...]`.
+    #[allow(clippy::too_many_arguments)]
     fn collect_timestep<I>(
         &mut self,
+        models: &mut QModels<'_, M>,
+        optimization_device: &Device,
+        storage_device: &Device,
         observations: &S::Batch,
         actions: Tensor<2, Int>,
         step: MultiGymStepInfo<I, S::Batch>,
@@ -848,6 +872,7 @@ where
         let transition_next_observations = step.transition_next_observations()?;
         let collection_rewards = step.rewards.clone();
         let completed_episodes = self.store_vectorized_transitions(
+            storage_device,
             QCollectedTransitions {
                 observations,
                 next_observations: &transition_next_observations,
@@ -866,7 +891,8 @@ where
             collection_timestep: first_timestep.saturating_add(count),
             completed_episodes,
         };
-        let update_result = self.run_scheduled_updates(first_timestep, count, logger);
+        let update_result =
+            self.run_scheduled_updates(models, optimization_device, first_timestep, count, logger);
         if update_result.is_ok() {
             logger.log_collection(&entry);
         }
@@ -881,6 +907,8 @@ where
     /// Skips remaining updates after a failure but still runs scheduled target syncs.
     fn run_scheduled_updates<I>(
         &mut self,
+        models: &mut QModels<'_, M>,
+        optimization_device: &Device,
         first_timestep: usize,
         environment_count: usize,
         logger: &mut dyn QLearningLogger<I>,
@@ -892,10 +920,10 @@ where
                 && timestep.is_multiple_of(self.update_frequency)
                 && timestep >= self.training_start
             {
-                result = self.optimize(timestep, logger);
+                result = self.optimize(models, optimization_device, timestep, logger);
             }
             if timestep.is_multiple_of(self.target_update_interval) {
-                self.update_target_network();
+                models.network.hard_update();
             }
         }
         result
@@ -915,14 +943,17 @@ where
     /// Each call resets environments; schedule and replay progress persist.
     pub(crate) fn learn<I>(
         &mut self,
+        mut models: QModels<'_, M>,
         env: &mut dyn MultiGym<I, 2, Error = GE, ActionSpace = Discrete, ObservationSpace = S>,
         num_timesteps: usize,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>> {
+        let (optimization_device, storage_device) =
+            self.resolve_devices(models.network.devices())?;
         let mut elapsed_timesteps = 0;
         let environment_count = env.num_envs();
         self.timestep_episodes = None;
-        self.experience_replay
+        self.ensure_replay(&storage_device)
             .storage_mut()
             .validate_environment_count(environment_count)?;
         let mut observations = env.reset().map_err(QAgentError::GymError)?;
@@ -933,7 +964,7 @@ where
                 self.schedule_progress
                     .parameter(self.epsilon_schedule.as_ref()),
             )?;
-            let actions = self.act(&observations)?;
+            let actions = self.act(models.network.online(), &observations)?;
             let step_info = env.step(actions.clone()).map_err(QAgentError::GymError)?;
             let observations_before = observations.clone();
             let collected_count =
@@ -941,6 +972,9 @@ where
             observations = step_info.observations.clone();
             elapsed_timesteps += collected_count;
             self.collect_timestep(
+                &mut models,
+                &optimization_device,
+                &storage_device,
                 &observations_before,
                 actions,
                 step_info,
@@ -954,20 +988,32 @@ where
     /// Processes a caller-collected transition with matching environment batch shapes.
     pub(crate) fn learn_from_timesteps<I>(
         &mut self,
+        mut models: QModels<'_, M>,
         observations: &S::Batch,
         actions: Tensor<2, Int>,
         step: MultiGymStepInfo<I, S::Batch>,
         logger: &mut dyn QLearningLogger<I>,
     ) -> Result<(), QAgentError<GE, ME>> {
+        let (optimization_device, storage_device) =
+            self.resolve_devices(models.network.devices())?;
         let count = self.validate_timestep(observations, &actions, &step)?;
-        self.experience_replay
+        self.ensure_replay(&storage_device)
             .storage_mut()
             .validate_environment_count(count)?;
         let mut episodes = match self.timestep_episodes.take() {
             Some(episodes) if episodes.returns.len() == count => episodes,
             _ => QEpisodeTracker::new(count),
         };
-        let result = self.collect_timestep(observations, actions, step, &mut episodes, logger);
+        let result = self.collect_timestep(
+            &mut models,
+            &optimization_device,
+            &storage_device,
+            observations,
+            actions,
+            step,
+            &mut episodes,
+            logger,
+        );
         self.timestep_episodes = Some(episodes);
         result
     }

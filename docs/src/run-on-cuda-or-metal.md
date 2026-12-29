@@ -75,16 +75,24 @@ let mut envs = DeviceMultiGymWrapper::new(
 );
 
 let mut agent = SACAgent::builder()
-    .policy(policy)
-    .actor_optimizer(actor_optimizer)
-    .actor_learning_rate(3e-4)
-    .critics(critics)
+    .policy_learning_rate(3e-4)
+    .critic_learning_rates(vec![3e-4, 3e-4])
     .entropy_configuration(entropy)
     .action_space(envs.action_space())
     .observation_space(envs.observation_space())
     .training_horizon(total_timesteps)
     .replay_device(storage_device)
     .build()?;
+
+let models = SACModels::builder()
+    .policy(&mut policy)
+    .policy_optimizer(&mut policy_optimizer)
+    .critics(&mut critics)
+    .critic_optimizers(&mut critic_optimizers)
+    .log_alpha(&mut log_alpha)
+    .alpha_optimizer(&mut alpha_optimizer)
+    .build();
+agent.learn(models, &mut envs, total_timesteps)?;
 ```
 
 `.replay_device(..)` selects the replay storage device; optimization runs on the device of the model parameters. SAC stores each observation field's native kind and dtype from the first successful insert. It does not

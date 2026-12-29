@@ -15,12 +15,13 @@ use std::{fmt::Debug, marker::PhantomData, num::NonZeroUsize, sync::Arc};
 
 use self::replay::{SACOptimizationBatch, SACReplay, SACReplayInsert, SACReplayStorage};
 use super::{
-    Agent, ReplayStorageConfig,
+    Agent, ReplayDeviceState,
     action_value_critic::{
-        ActionValueCritic, ActionValueCriticAggregationMode, ActionValueCriticError,
-        ActionValueCriticNetwork, aggregate_critic_values,
+        ActionValueCriticAggregationMode, ActionValueCriticError, ActionValueCriticNetwork,
+        aggregate_critic_values,
     },
     checked_learning_rate,
+    online_target::{OnlineTarget, OnlineTargetError},
 };
 use crate::{
     buffers::experience_replay::{
@@ -294,6 +295,20 @@ pub enum SACError<PE, GE, SE, CE = std::convert::Infallible> {
     CriticError(#[source] CE),
     #[error("critic operation failed: {0}")]
     CriticOperationError(#[from] ActionValueCriticError),
+    #[error("target network operation failed: {0}")]
+    OnlineTargetError(#[from] OnlineTargetError),
+    #[error(
+        "critic count mismatch: expected {expected}, got {critics} critics and {optimizers} critic optimizers"
+    )]
+    CriticCountMismatch {
+        expected: usize,
+        critics: usize,
+        optimizers: usize,
+    },
+    #[error("automatic entropy requires both log_alpha and alpha_optimizer in SACModels")]
+    MissingAlphaModels,
+    #[error("fixed entropy does not accept log_alpha or alpha_optimizer in SACModels")]
+    UnexpectedAlphaModels,
     #[error("invalid SAC configuration: {0}")]
     ConfigurationError(#[from] SACConfigurationError),
     #[error("SAC {field} shape differs: expected {expected:?}, got {actual:?}")]
@@ -344,8 +359,6 @@ pub struct SACEntropyConfiguration {
 
 enum SACEntropyConfigurationKind {
     Automatic {
-        log_alpha: Param<Tensor<1>>,
-        optimizer: ModuleOptimizer,
         learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
         target_entropy_schedule: Option<Box<dyn ParameterSchedule>>,
     },
@@ -355,38 +368,26 @@ enum SACEntropyConfigurationKind {
 }
 
 impl SACEntropyConfiguration {
-    /// Owns Float log alpha `[1]` and its optimizer. Enables its gradients while preserving dtype and device.
-    /// Accepts a fixed or scheduled learning rate; rejects invalid initial values and nonscalar log alpha.
+    /// Configures automatic temperature tuning using a fixed or scheduled learning rate.
+    /// Supply `log_alpha` and `alpha_optimizer` per training call via [`SACModels`].
     pub fn automatic(
-        log_alpha: Param<Tensor<1>>,
-        optimizer: impl Into<ModuleOptimizer>,
         learning_rate: impl ParameterSchedule + Send + Sync + 'static,
     ) -> Result<Self, SACConfigurationError> {
-        if log_alpha.val().dims() != [1] {
-            return Err(SACConfigurationError::InvalidLogAlphaShape);
-        }
-        if !log_alpha.val().try_into_scalar::<f64>()?.is_finite() {
-            return Err(SACConfigurationError::InvalidLogAlpha);
-        }
         if checked_learning_rate(learning_rate.value(0.0)).is_none() {
             return Err(SACConfigurationError::InvalidLearningRate);
         }
 
         Ok(Self {
             kind: SACEntropyConfigurationKind::Automatic {
-                log_alpha: log_alpha.train(),
-                optimizer: optimizer.into(),
                 learning_rate: Arc::new(learning_rate),
                 target_entropy_schedule: None,
             },
         })
     }
 
-    /// Owns Float log alpha `[1]`, its optimizer, and a target-entropy schedule over collected transitions.
-    /// Preserves dtype and device; rejects invalid automatic settings or non-finite schedule endpoints.
+    /// Configures automatic temperature tuning with a target-entropy schedule over collected transitions.
+    /// Supply `log_alpha` and `alpha_optimizer` per training call via [`SACModels`].
     pub fn automatic_with_target_schedule(
-        log_alpha: Param<Tensor<1>>,
-        optimizer: impl Into<ModuleOptimizer>,
         learning_rate: impl ParameterSchedule + Send + Sync + 'static,
         target_entropy_schedule: impl ParameterSchedule + 'static,
     ) -> Result<Self, SACConfigurationError> {
@@ -396,7 +397,7 @@ impl SACEntropyConfiguration {
             return Err(SACConfigurationError::InvalidTargetEntropySchedule);
         }
 
-        let mut configuration = Self::automatic(log_alpha, optimizer, learning_rate)?;
+        let mut configuration = Self::automatic(learning_rate)?;
         if let SACEntropyConfigurationKind::Automatic {
             target_entropy_schedule: schedule,
             ..
@@ -421,16 +422,22 @@ impl SACEntropyConfiguration {
 
     /// Returns detached Float alpha `[1]` on the reference tensor's device and in its dtype.
     /// The rank-D reference keeps its layout; this scalar broadcasts over batch, candidate, and event axes.
-    fn alpha_tensor<const D: usize>(&self, like: &Tensor<D>) -> Tensor<1> {
+    fn alpha_tensor<const D: usize>(
+        &self,
+        log_alpha: Option<&Param<Tensor<1>>>,
+        like: &Tensor<D>,
+    ) -> Option<Tensor<1>> {
         match &self.kind {
-            SACEntropyConfigurationKind::Automatic { log_alpha, .. } => log_alpha
-                .val()
-                .detach()
-                .exp()
-                .to_device(&like.device())
-                .cast(like.dtype()),
+            SACEntropyConfigurationKind::Automatic { .. } => log_alpha.map(|log_alpha| {
+                log_alpha
+                    .val()
+                    .detach()
+                    .exp()
+                    .to_device(&like.device())
+                    .cast(like.dtype())
+            }),
             SACEntropyConfigurationKind::Fixed { alpha } => {
-                Tensor::full([1], *alpha, (&like.device(), like.dtype()))
+                Some(Tensor::full([1], *alpha, (&like.device(), like.dtype())))
             }
         }
     }
@@ -582,11 +589,11 @@ impl SACEpisodeTracker {
     }
 }
 
-/// Owns a policy, independent critics, entropy tuning, and replay for Soft Actor-Critic.
+/// Groups the policy, critic model, native execution tensors, and replay type for Soft Actor-Critic.
 /// O and A include environment batch axes; L is the sampled policy rank and C is the candidate rank, with C = A + 1.
 /// Observations retain their native kind and dtype. Models perform input conversions; dtype configures floating-point training statistics.
 /// Replay storage is allocated for the first collected transition and retained across learn calls.
-/// Groups the owned policy, critic model, native execution tensors, and replay type without adding execution methods.
+/// Models and optimizers are caller-owned and borrowed per call via [`SACModels`].
 pub trait SACModelTypes {
     type Policy: Module;
     type Critic: Module;
@@ -597,7 +604,7 @@ pub trait SACModelTypes {
     type Replay;
 }
 
-/// Selects policy, critic, and native tensor types; the agent stores all actual models and tensors directly.
+/// Selects policy, critic, and native tensor types for [`SACAgent`]; models and optimizers are borrowed per call.
 pub struct SACModelGroup<P, N, O = Tensor<2>, A = Tensor<2>, L = Tensor<2>, C = Tensor<3>> {
     models: PhantomData<(P, N)>,
     tensors: PhantomData<(O, A, L, C)>,
@@ -644,13 +651,22 @@ where
     type ModelGroup = SACModelGroup<P, N, O, Tensor<A, H>, Tensor<L>, Tensor<C, H>>;
 }
 
-/// Owns SAC models through an associated-type group; environment spaces and action rank remain explicit.
+/// Borrowed policy, critics, optimizers, and optional automatic entropy temperature passed into SAC `learn` / `learn_from_timesteps`.
+#[derive(bon::Builder)]
+pub struct SACModels<'m, P, N: Module> {
+    pub(crate) policy: &'m mut P,
+    pub(crate) policy_optimizer: &'m mut ModuleOptimizer,
+    pub(crate) critics: &'m mut [OnlineTarget<N>],
+    pub(crate) critic_optimizers: &'m mut [ModuleOptimizer],
+    pub(crate) log_alpha: Option<&'m mut Param<Tensor<1>>>,
+    pub(crate) alpha_optimizer: Option<&'m mut ModuleOptimizer>,
+}
+
+/// SAC agent holding replay, entropy, and schedule state; models and optimizers are borrowed per call.
 /// Observation, policy-action, and candidate ranks are inferred by the implementation from the native tensor types.
 pub struct SACAgent<'a, G: SACModelTypes, OS, AS, GE, I = (), const A: usize = 2> {
-    policy: G::Policy,
-    actor_optimizer: ModuleOptimizer,
-    actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-    critics: Vec<ActionValueCritic<G::Critic>>,
+    policy_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
+    critic_learning_rates: Vec<Arc<dyn ParameterSchedule + Send + Sync>>,
     entropy_configuration: SACEntropyConfiguration,
     aggregation_mode: ActionValueCriticAggregationMode,
     action_space: AS,
@@ -665,7 +681,7 @@ pub struct SACAgent<'a, G: SACModelTypes, OS, AS, GE, I = (), const A: usize = 2
     entropy_change_penalty: Option<f64>,
     q_value_clip: Option<f64>,
     schedule_progress: ScheduleProgress,
-    replay_storage_config: ReplayStorageConfig,
+    replay_device_state: ReplayDeviceState,
     optimization_steps: usize,
     logger: Option<&'a mut dyn SACLogger<I>>,
     dtype: DType,
@@ -686,16 +702,16 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
     }
 
     /// Builds SAC for observations `[batch_size, ...observation_shape]` and environment actions `[batch_size, ...action_shape]`.
+    /// Models and optimizers are borrowed per `act` / `learn` call.
     /// Preserves observation kind and dtype; policy and critic models own input conversions. Candidate actions add one axis after batch.
-    /// Models and automatic log alpha must use the optimization device. Critic outputs and environment rewards must use dtype.
-    /// Rejects invalid sizes, ranks, dtypes, devices, learning rates, and parameter ranges.
+    /// Models and automatic log alpha must share one optimization device. Critic outputs and environment rewards must use dtype.
+    /// Rejects invalid sizes, ranks, dtypes, learning rates, and parameter ranges.
     #[builder]
     pub fn new<P, N, PE: Debug, CE: Debug, SE: Debug, const L: usize, const C: usize>(
-        policy: P,
-        #[builder(into)] actor_optimizer: ModuleOptimizer,
         #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
-        actor_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-        critics: Vec<ActionValueCritic<N>>,
+        policy_learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
+        #[builder(with = |schedules: impl IntoIterator<Item = impl ParameterSchedule + Send + Sync + 'static>| schedules.into_iter().map(|schedule| Arc::new(schedule) as Arc<dyn ParameterSchedule + Send + Sync>).collect())]
+        critic_learning_rates: Vec<Arc<dyn ParameterSchedule + Send + Sync>>,
         entropy_configuration: SACEntropyConfiguration,
         action_space: AS,
         observation_space: OS,
@@ -741,44 +757,24 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
         }
 
         validate_sac_configuration()
-            .critic_count(critics.len())
+            .critic_count(critic_learning_rates.len())
             .replay_capacity(replay_capacity)
             .batch_size(batch_size)
             .samples(samples)
             .gamma(gamma)
             .tau(tau)
-            .actor_learning_rate(actor_learning_rate.value(0.0))
+            .actor_learning_rate(policy_learning_rate.value(0.0))
             .dtype(dtype)
             .maybe_entropy_change_penalty(entropy_change_penalty)
             .maybe_q_value_clip(q_value_clip)
             .maybe_training_horizon(training_horizon)
             .call()?;
-        let samples = NonZeroUsize::new(samples).ok_or(SACConfigurationError::ZeroSamples)?;
-
-        let replay_storage_config = ReplayStorageConfig::from_models(
-            policy.devices().into_iter().chain(
-                critics
-                    .iter()
-                    .flat_map(|critic| critic.online_network().devices()),
-            ),
-            replay_device,
-        )
-        .ok_or(SACConfigurationError::ModelDevice)?;
-        let optimization_device = replay_storage_config.optimization_device();
-
-        if let SACEntropyConfigurationKind::Automatic { log_alpha, .. } =
-            &entropy_configuration.kind
-        {
-            if log_alpha.val().device() != optimization_device {
-                return Err(SACConfigurationError::ModelDevice);
-            }
-            if log_alpha.val().dtype() != dtype {
-                return Err(SACConfigurationError::LogAlphaDType {
-                    expected: dtype,
-                    actual: log_alpha.val().dtype(),
-                });
+        for schedule in &critic_learning_rates {
+            if checked_learning_rate(schedule.value(0.0)).is_none() {
+                return Err(SACConfigurationError::InvalidLearningRate);
             }
         }
+        let samples = NonZeroUsize::new(samples).ok_or(SACConfigurationError::ZeroSamples)?;
 
         validate_observation_shape(&observation_space.shape())?;
         space_storage_shape::<A>("action", action_space.shape(), replay_capacity)?;
@@ -789,10 +785,8 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
         )?;
 
         Ok(Self {
-            policy: policy.train(),
-            actor_optimizer,
-            actor_learning_rate,
-            critics,
+            policy_learning_rate,
+            critic_learning_rates,
             entropy_configuration,
             aggregation_mode: aggregation_mode.unwrap_or(ActionValueCriticAggregationMode::Min),
             action_space,
@@ -811,7 +805,7 @@ impl<'a, G: SACModelTypes, OS, AS, GE, I, const A: usize> SACAgent<'a, G, OS, AS
                     SACConfigurationError::ZeroTrainingHorizon
                 },
             )?,
-            replay_storage_config,
+            replay_device_state: ReplayDeviceState::new(replay_device),
             optimization_steps: 0,
             logger,
             dtype,
@@ -864,37 +858,94 @@ where
         &self.observation_space
     }
 
-    /// Returns the owned policy for parameter inspection and checkpoint snapshots.
-    pub fn policy(&self) -> &P {
-        &self.policy
+    fn resolve_devices(
+        &mut self,
+        devices: impl IntoIterator<Item = Device>,
+    ) -> Result<(Device, Device), SACError<PE, GE, SE, CE>> {
+        let config = self
+            .replay_device_state
+            .resolve_from_models(devices)
+            .ok_or(SACError::ConfigurationError(
+                SACConfigurationError::ModelDevice,
+            ))?;
+        Ok((config.optimization_device(), config.storage_device()))
     }
 
-    /// Returns the independently optimized critic ensemble.
-    pub fn critics(&self) -> &[ActionValueCritic<N>] {
-        &self.critics
+    fn validate_train_models(
+        &mut self,
+        models: &mut SACModels<'_, P, N>,
+    ) -> Result<(Device, Device), SACError<PE, GE, SE, CE>> {
+        if models.critics.len() != self.critic_learning_rates.len()
+            || models.critic_optimizers.len() != self.critic_learning_rates.len()
+        {
+            return Err(SACError::CriticCountMismatch {
+                expected: self.critic_learning_rates.len(),
+                critics: models.critics.len(),
+                optimizers: models.critic_optimizers.len(),
+            });
+        }
+        for critic in models.critics.iter() {
+            critic.validate()?;
+        }
+        let log_alpha_device = match &self.entropy_configuration.kind {
+            SACEntropyConfigurationKind::Automatic { .. } => {
+                let (Some(log_alpha), Some(_)) =
+                    (&mut models.log_alpha, &mut models.alpha_optimizer)
+                else {
+                    return Err(SACError::MissingAlphaModels);
+                };
+                if log_alpha.val().dims() != [1] {
+                    return Err(SACConfigurationError::InvalidLogAlphaShape.into());
+                }
+                if log_alpha.val().dtype() != self.dtype {
+                    return Err(SACConfigurationError::LogAlphaDType {
+                        expected: self.dtype,
+                        actual: log_alpha.val().dtype(),
+                    }
+                    .into());
+                }
+                if !log_alpha.val().try_into_scalar::<f64>()?.is_finite() {
+                    return Err(SACConfigurationError::InvalidLogAlpha.into());
+                }
+                **log_alpha = log_alpha.clone().train();
+                Some(log_alpha.val().device())
+            }
+            SACEntropyConfigurationKind::Fixed { .. } => {
+                if models.log_alpha.is_some() || models.alpha_optimizer.is_some() {
+                    return Err(SACError::UnexpectedAlphaModels);
+                }
+                None
+            }
+        };
+        self.resolve_devices(
+            models
+                .policy
+                .devices()
+                .into_iter()
+                .chain(models.critics.iter().flat_map(Module::devices))
+                .chain(log_alpha_device),
+        )
     }
 
     /// Selects modal environment actions `[batch_size, ...action_shape]` from observations.
     /// Preserves observation structure and dtypes, transfers to the optimization device, and detaches returned actions. Models perform conversions.
     pub fn act_deterministic(
         &mut self,
+        policy: &P,
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
+        let (optimization_device, _) = self.resolve_devices(policy.devices())?;
         self.validate_observations(observations)?;
-        self.policy
+        policy
             .validate_action_selection(observations)
             .map_err(SACError::SpaceError)?;
 
-        let latent = self
-            .policy
-            .mode(
-                observations
-                    .clone()
-                    .to_device(&self.replay_storage_config.optimization_device()),
-            )
+        let latent = policy
+            .valid()
+            .mode(observations.clone().to_device(&optimization_device))
             .map_err(SACError::PolicyError)?;
 
-        self.decode_actions(latent, observations.batch_size())
+        self.decode_actions(latent, observations.batch_size(), &optimization_device)
     }
 
     /// Validates observations against the observation space shape, preserving native dtypes and devices.
@@ -946,6 +997,7 @@ where
         &self,
         latent: Tensor<L>,
         batch_size: usize,
+        optimization_device: &Device,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         let mut policy_shape = vec![batch_size];
         policy_shape.extend(self.action_space.policy_shape());
@@ -975,7 +1027,7 @@ where
                 actual: actions.dims().to_vec(),
             });
         }
-        if actions.device() != self.replay_storage_config.optimization_device() {
+        if actions.device() != *optimization_device {
             return Err(SACError::Device { field: "actions" });
         }
 
@@ -985,42 +1037,37 @@ where
     /// Samples detached environment actions `[batch_size, ...action_shape]` from observations.
     /// Preserves observation structure and dtypes while transferring to the optimization device; models perform input conversions.
     fn stochastic_action(
-        &self,
+        &mut self,
+        policy: &P,
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
+        let (optimization_device, _) = self.resolve_devices(policy.devices())?;
         self.validate_observations(observations)?;
-        self.policy
+        policy
             .validate_action_selection(observations)
             .map_err(SACError::SpaceError)?;
 
-        let latent = self
-            .policy
-            .sample(
-                observations
-                    .clone()
-                    .to_device(&self.replay_storage_config.optimization_device()),
-            )
+        let latent = policy
+            .valid()
+            .sample(observations.clone().to_device(&optimization_device))
             .map_err(SACError::PolicyError)?;
 
-        self.decode_actions(latent, observations.batch_size())
+        self.decode_actions(latent, observations.batch_size(), &optimization_device)
     }
 
     /// Selects collection actions `[batch_size, ...action_shape]`: uniform random (or masked
     /// uniform random for policies such as `MaskedLogits`) before `training_start`, otherwise
     /// policy samples.
     fn training_actions(
-        &self,
+        &mut self,
+        policy: &P,
         observations: &OS::Batch,
     ) -> Result<Tensor<A, AS::Kind>, SACError<PE, GE, SE, CE>> {
         if self.schedule_progress.elapsed_steps() < self.training_start {
+            let (optimization_device, _) = self.resolve_devices(policy.devices())?;
             self.validate_observations(observations)?;
-            let actions = self
-                .policy
-                .sample_warmup_actions(
-                    observations,
-                    &self.action_space,
-                    &self.replay_storage_config.optimization_device(),
-                )
+            let actions = policy
+                .sample_warmup_actions(observations, &self.action_space, &optimization_device)
                 .map_err(SACError::SpaceError)?;
             Ok(
                 if const { matches!(AS::Kind::KIND, burn::tensor::kind::Kind::Float) } {
@@ -1030,7 +1077,7 @@ where
                 },
             )
         } else {
-            self.stochastic_action(observations)
+            self.stochastic_action(policy, observations)
         }
     }
 
@@ -1038,14 +1085,15 @@ where
     /// Reduces policy candidates after critic aggregation; truncation alone retains bootstrapping. All statistics use dtype and the optimization device.
     fn compute_bellman_targets(
         &self,
+        policy: &P,
+        critics: &[OnlineTarget<N>],
+        log_alpha: Option<&Param<Tensor<1>>>,
         batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
     ) -> Result<Tensor<2>, SACError<PE, GE, SE, CE>> {
-        let terms = self
-            .policy
+        let terms = policy
             .expectation(batch.next_observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
-        let illegal = self
-            .policy
+        let illegal = policy
             .candidate_mask(&batch.next_observations)
             .map(Tensor::bool_not);
         let actions = terms.actions().clone().without_autodiff();
@@ -1055,13 +1103,13 @@ where
         let weights = mask_illegal_candidates(terms.weights().clone().detach(), illegal.as_ref())
             .cast(self.dtype);
 
-        let values = self
-            .critics
+        let values = critics
             .iter()
             .map(|critic| {
                 critic
-                    .target_policy_values::<OS::Batch, A, C>(&batch.next_observations, &actions)
-                    .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
+                    .target()
+                    .policy_values(&batch.next_observations, &actions)
+                    .map(|v| mask_illegal_candidates(v.detach(), illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1070,7 +1118,8 @@ where
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&logs)
+            .alpha_tensor(log_alpha, &logs)
+            .ok_or(SACError::MissingAlphaModels)?
             .reshape([1, 1, 1]);
         let next_values = ((values - logs * alpha) * weights)
             .sum_dim(1)
@@ -1099,38 +1148,43 @@ where
     /// Preserves half mean-squared-error and optional clipping around target-network replay values; all statistics use dtype and the optimization device.
     fn optimize_critics(
         &mut self,
+        critics: &mut [OnlineTarget<N>],
+        critic_optimizers: &mut [ModuleOptimizer],
         batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
         targets: &Tensor<2>,
         progress: &ScheduleProgress,
     ) -> Result<Vec<Tensor<1>>, SACError<PE, GE, SE, CE>> {
-        let mut losses = Vec::with_capacity(self.critics.len());
+        let mut losses = Vec::with_capacity(critics.len());
 
-        for critic in &mut self.critics {
+        for ((critic, optimizer), schedule) in critics
+            .iter_mut()
+            .zip(critic_optimizers.iter_mut())
+            .zip(self.critic_learning_rates.iter())
+        {
+            critic.ensure_train();
             let predicted = critic
-                .online_replay_values::<OS::Batch, A, C>(&batch.observations, &batch.actions)
+                .online()
+                .replay_values(&batch.observations, &batch.actions)
                 .map_err(SACError::CriticError)?;
             validate_critic_dtype(&predicted, self.dtype)?;
 
             let loss = match self.q_value_clip {
                 Some(epsilon) => {
                     let anchor = critic
-                        .target_replay_values::<OS::Batch, A, C>(
-                            &batch.observations,
-                            &batch.actions,
-                        )
-                        .map_err(SACError::CriticError)?;
+                        .target()
+                        .replay_values(&batch.observations, &batch.actions)
+                        .map_err(SACError::CriticError)?
+                        .detach();
                     validate_critic_dtype(&anchor, self.dtype)?;
-                    clipped_value_loss(
-                        predicted,
-                        targets.clone().detach(),
-                        anchor.detach(),
-                        epsilon,
-                    ) * 0.5
+                    clipped_value_loss(predicted, targets.clone().detach(), anchor, epsilon) * 0.5
                 }
                 None => (predicted - targets.clone().detach()).square().mean() * 0.5,
             };
 
-            critic.backward_step(&loss, progress)?;
+            let learning_rate = checked_learning_rate(progress.parameter(schedule.as_ref()))
+                .ok_or(SACConfigurationError::InvalidLearningRate)?;
+            let gradients = GradientsParams::from_grads(loss.clone().backward(), critic.online());
+            critic.step_optimizer(optimizer, learning_rate, gradients);
             losses.push(loss.detach());
         }
 
@@ -1150,27 +1204,30 @@ where
     /// Reduces candidates `[batch_size, candidate_count, 1]` to loss `[1]`; preserves policy/action gradients and excludes critic-parameter gradients.
     fn optimize_actor(
         &mut self,
+        policy: &mut P,
+        policy_optimizer: &mut ModuleOptimizer,
+        critics: &[OnlineTarget<N>],
+        log_alpha: Option<&Param<Tensor<1>>>,
         batch: &SACOptimizationBatch<OS::Batch, A, AS::Kind>,
         progress: &ScheduleProgress,
     ) -> Result<SACActorUpdate, SACError<PE, GE, SE, CE>> {
         let learning_rate =
-            checked_learning_rate(progress.parameter(self.actor_learning_rate.as_ref()))
+            checked_learning_rate(progress.parameter(self.policy_learning_rate.as_ref()))
                 .ok_or(SACConfigurationError::InvalidLearningRate)?;
-        let terms = self
-            .policy
+        *policy = policy.clone().train();
+        let terms = policy
             .expectation(batch.observations.clone(), self.samples)
             .map_err(SACError::PolicyError)?;
 
-        let illegal = self
-            .policy
+        let illegal = policy
             .candidate_mask(&batch.observations)
             .map(Tensor::bool_not);
-        let values = self
-            .critics
+        let values = critics
             .iter()
             .map(|critic| {
                 critic
-                    .online_actor_values::<OS::Batch, A, C>(&batch.observations, terms.actions())
+                    .online()
+                    .actor_values(&batch.observations, terms.actions())
                     .map(|v| mask_illegal_candidates(v, illegal.as_ref()))
                     .map_err(SACError::CriticError)
             })
@@ -1184,7 +1241,8 @@ where
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&logs)
+            .alpha_tensor(log_alpha, &logs)
+            .ok_or(SACError::MissingAlphaModels)?
             .reshape([1, 1, 1]);
         let base_loss = ((logs.clone() * alpha - values.clone()) * weights.clone())
             .sum_dim(1)
@@ -1205,10 +1263,8 @@ where
             .as_ref()
             .map_or(base_loss.clone(), |penalty| base_loss + penalty.clone());
 
-        let gradients = GradientsParams::from_grads(loss.clone().backward(), &self.policy);
-        self.policy = self
-            .actor_optimizer
-            .step(learning_rate, self.policy.clone(), gradients);
+        let gradients = GradientsParams::from_grads(loss.clone().backward(), policy);
+        *policy = policy_optimizer.step(learning_rate, policy.clone(), gradients);
 
         Ok(SACActorUpdate {
             loss: loss.detach(),
@@ -1230,20 +1286,25 @@ where
     )]
     /// Optimizes log alpha `[1]` from detached candidate statistics `[batch_size, candidate_count, 1]` and native observations.
     /// Reduces candidates to the entropy constraint `[batch_size, 1]` and loss `[1]`; only log alpha receives gradients.
+    #[allow(clippy::too_many_arguments)]
     fn optimize_temperature(
         &mut self,
+        policy: &P,
+        log_alpha: Option<&mut Param<Tensor<1>>>,
+        alpha_optimizer: Option<&mut ModuleOptimizer>,
         observations: &OS::Batch,
         log_probabilities: &Tensor<3>,
         weights: &Tensor<3>,
         progress: &ScheduleProgress,
     ) -> Result<SACTemperatureUpdate, SACError<PE, GE, SE, CE>> {
-        match &mut self.entropy_configuration.kind {
+        match &self.entropy_configuration.kind {
             SACEntropyConfigurationKind::Automatic {
-                log_alpha,
-                optimizer,
                 learning_rate,
                 target_entropy_schedule,
             } => {
+                let (Some(log_alpha), Some(optimizer)) = (log_alpha, alpha_optimizer) else {
+                    return Err(SACError::MissingAlphaModels);
+                };
                 let learning_rate =
                     checked_learning_rate(progress.parameter(learning_rate.as_ref()))
                         .ok_or(SACConfigurationError::InvalidLearningRate)?;
@@ -1254,14 +1315,12 @@ where
 
                 let target = match target_entropy_schedule {
                     Some(schedule) => self.schedule_progress.parameter(schedule.as_ref()),
-                    None => match self
-                        .policy
+                    None => match policy
                         .sac_default_target_entropy(observations)
                         .map_err(SACError::SpaceError)?
                     {
                         Some(target) => target,
-                        None => self
-                            .policy
+                        None => policy
                             .default_target_entropy(observations.clone())
                             .map_err(SACError::PolicyError)?,
                     },
@@ -1295,7 +1354,12 @@ where
             fields(collection_timestep)
         )
     )]
-    fn optimize(&mut self, collection_timestep: usize) -> Result<(), SACError<PE, GE, SE, CE>> {
+    fn optimize(
+        &mut self,
+        models: &mut SACModels<'_, P, N>,
+        optimization_device: &Device,
+        collection_timestep: usize,
+    ) -> Result<(), SACError<PE, GE, SE, CE>> {
         let Some(replay) = self.replay.as_ref() else {
             return Ok(());
         };
@@ -1304,34 +1368,57 @@ where
         }
 
         let mut batch = replay.sample()?;
-        let device = self.replay_storage_config.optimization_device();
-        batch.observations = batch.observations.to_device(&device);
-        batch.next_observations = batch.next_observations.to_device(&device);
-        batch.actions = batch.actions.to_device(&device);
-        batch.terminated = transfer_bool_tensor(batch.terminated, &device);
-        batch.rewards = batch.rewards.to_device(&device);
-        batch.collection_policy_entropies = batch.collection_policy_entropies.to_device(&device);
-        batch.entropy_change_weights = batch.entropy_change_weights.to_device(&device);
+        batch.observations = batch.observations.to_device(optimization_device);
+        batch.next_observations = batch.next_observations.to_device(optimization_device);
+        batch.actions = batch.actions.to_device(optimization_device);
+        batch.terminated = transfer_bool_tensor(batch.terminated, optimization_device);
+        batch.rewards = batch.rewards.to_device(optimization_device);
+        batch.collection_policy_entropies = batch
+            .collection_policy_entropies
+            .to_device(optimization_device);
+        batch.entropy_change_weights = batch.entropy_change_weights.to_device(optimization_device);
 
-        let targets = self.compute_bellman_targets(&batch)?;
+        let targets = self.compute_bellman_targets(
+            models.policy,
+            models.critics,
+            models.log_alpha.as_deref(),
+            &batch,
+        )?;
         let mut progress = self.schedule_progress;
         progress.set_elapsed_steps(collection_timestep);
-        let critic_losses = self.optimize_critics(&batch, &targets, &progress)?;
-        let actor = self.optimize_actor(&batch, &progress)?;
+        let critic_losses = self.optimize_critics(
+            models.critics,
+            models.critic_optimizers,
+            &batch,
+            &targets,
+            &progress,
+        )?;
+        let actor = self.optimize_actor(
+            models.policy,
+            models.policy_optimizer,
+            models.critics,
+            models.log_alpha.as_deref(),
+            &batch,
+            &progress,
+        )?;
         let temperature = self.optimize_temperature(
+            models.policy,
+            models.log_alpha.as_deref_mut(),
+            models.alpha_optimizer.as_deref_mut(),
             &batch.observations,
             &actor.log_probabilities,
             &actor.weights,
             &progress,
         )?;
 
-        for critic in &mut self.critics {
+        for critic in models.critics.iter_mut() {
             critic.polyak_update(self.tau)?;
         }
 
         let alpha = self
             .entropy_configuration
-            .alpha_tensor(&actor.log_probabilities);
+            .alpha_tensor(models.log_alpha.as_deref(), &actor.log_probabilities)
+            .ok_or(SACError::MissingAlphaModels)?;
 
         self.logger.log_update(&SACLogEntry {
             critic_losses,
@@ -1357,33 +1444,27 @@ where
     /// Random warmup actions receive zero entropy and zero penalty weight. Statistics use compute dtype; observations retain native structure and dtypes.
     fn collection_entropy_metadata(
         &self,
+        policy: &P,
+        optimization_device: &Device,
+        storage_device: &Device,
         observations: &OS::Batch,
         environment_count: usize,
         random_actions: bool,
     ) -> Result<SACCollectionEntropy, SACError<PE, GE, SE, CE>> {
         if self.entropy_change_penalty.is_none() || random_actions {
             return Ok(SACCollectionEntropy {
-                values: Tensor::zeros(
-                    [environment_count, 1],
-                    (&self.replay_storage_config.storage_device(), self.dtype),
-                ),
+                values: Tensor::zeros([environment_count, 1], (storage_device, self.dtype)),
                 change_weight: 0.0,
             });
         }
 
-        let terms = self
-            .policy
+        let terms = policy
             .expectation(
-                observations
-                    .clone()
-                    .to_device(&self.replay_storage_config.optimization_device()),
+                observations.clone().to_device(optimization_device),
                 self.samples,
             )
             .map_err(SACError::PolicyError)?;
-        let illegal = self
-            .policy
-            .candidate_mask(observations)
-            .map(Tensor::bool_not);
+        let illegal = policy.candidate_mask(observations).map(Tensor::bool_not);
         let logs = mask_illegal_candidates(terms.log_probabilities().clone(), illegal.as_ref())
             .cast(self.dtype);
         let weights =
@@ -1442,15 +1523,26 @@ where
     /// Preserves native observations and terminal targets. Returns detached collection rewards `[num_envs, 1]` and episode statistics.
     fn collect_transitions(
         &mut self,
+        policy: &P,
+        optimization_device: &Device,
+        storage_device: &Device,
         env: &mut dyn MultiGym<I, A, Error = GE, ActionSpace = AS, ObservationSpace = OS>,
         observations: &mut OS::Batch,
         episodes: &mut SACEpisodeTracker,
     ) -> Result<SACCollectionLogEntry<I>, SACError<PE, GE, SE, CE>> {
-        let actions = self.training_actions(observations)?;
+        let actions = self.training_actions(policy, observations)?;
 
         let step = env.step(actions.clone()).map_err(SACError::GymError)?;
         self.validate_timestep(observations, &actions, &step)?;
-        let stored = self.store_timestep(observations, actions, step, episodes)?;
+        let stored = self.store_timestep(
+            policy,
+            optimization_device,
+            storage_device,
+            observations,
+            actions,
+            step,
+            episodes,
+        )?;
         *observations = stored.next_observations;
         Ok(stored.log_entry)
     }
@@ -1499,9 +1591,12 @@ where
     }
 
     /// Stores one already-validated transition with action shape `[num_envs, ...action_shape]`.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn store_timestep(
         &mut self,
+        policy: &P,
+        optimization_device: &Device,
+        storage_device: &Device,
         observations: &OS::Batch,
         actions: Tensor<A, AS::Kind>,
         step: MultiGymStepInfo<I, OS::Batch>,
@@ -1532,6 +1627,9 @@ where
                     other => SACError::ObservationBatchError(other),
                 })?;
         let entropy = self.collection_entropy_metadata(
+            policy,
+            optimization_device,
+            storage_device,
             observations,
             count,
             first_timestep < self.training_start,
@@ -1556,7 +1654,6 @@ where
         } else {
             None
         };
-        let storage_device = self.replay_storage_config.storage_device();
         let action_dtype = actions.dtype();
         let insert = SACReplayInsert {
             observations: observations.clone(),
@@ -1565,17 +1662,17 @@ where
             rewards: rewards.clone(),
             terminated: Tensor::<2, Bool>::from_data(
                 TensorData::new(terminated.clone(), [count, 1]),
-                &storage_device,
+                storage_device,
             ),
             collection_policy_entropies: entropy.values,
             entropy_change_weights: Tensor::full(
                 [count, 1],
                 entropy.change_weight,
-                (&storage_device, self.dtype),
+                (storage_device, self.dtype),
             ),
             truncated: Tensor::from_data(
                 TensorData::new(truncated.clone(), [count, 1]),
-                &storage_device,
+                storage_device,
             ),
         };
         if let Some(replay) = self.replay.as_mut() {
@@ -1592,7 +1689,7 @@ where
                 .action_dtype(action_dtype)
                 .environment_count(count)
                 .dtype(self.dtype)
-                .device(storage_device)
+                .device(storage_device.clone())
                 .build()?;
             let mut replay = SACReplay::new(storage, self.batch_size);
             replay.insert(insert)?;
@@ -1632,13 +1729,15 @@ where
     /// Uses cumulative collection timesteps and preserves critic, actor, temperature, and target update order.
     fn train_on_collected_transitions(
         &mut self,
+        models: &mut SACModels<'_, P, N>,
+        optimization_device: &Device,
         first_timestep: usize,
         collected_timesteps: usize,
     ) -> Result<(), SACError<PE, GE, SE, CE>> {
         for offset in 1..=collected_timesteps {
             let collection_timestep = first_timestep.saturating_add(offset);
             if collection_timestep >= self.training_start {
-                self.optimize(collection_timestep)?;
+                self.optimize(models, optimization_device, collection_timestep)?;
             }
         }
         Ok(())
@@ -1674,24 +1773,40 @@ where
     type ObservationSpace = OS;
     type ActContext<'c> = ();
     type TrainingActions = Tensor<A, AS::Kind>;
+    type ActModels<'m>
+        = &'m P
+    where
+        Self: 'm;
+    type TrainModels<'m>
+        = SACModels<'m, P, N>
+    where
+        Self: 'm;
 
     /// Selects detached rank-A collection actions `[batch_size, ...action_shape]` from native observations.
     /// Uses uniform random actions before `training_start`, then policy samples; preserves observation structure and dtypes.
-    fn act_for_training(
+    fn act_for_training<'m>(
         &mut self,
+        models: &'m P,
         observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
-        self.training_actions(observations)
+    ) -> Result<Tensor<A, AS::Kind>, Self::Error>
+    where
+        Self: 'm,
+    {
+        self.training_actions(models, observations)
     }
 
     /// Maps observations to stochastic policy actions `[batch_size, ...action_shape]`; never uses warmup random actions.
-    fn act(
+    fn act<'m>(
         &mut self,
+        models: &'m P,
         observations: &OS::Batch,
         _context: &mut Self::ActContext<'_>,
-    ) -> Result<Tensor<A, AS::Kind>, Self::Error> {
-        self.stochastic_action(observations)
+    ) -> Result<Tensor<A, AS::Kind>, Self::Error>
+    where
+        Self: 'm,
+    {
+        self.stochastic_action(models, observations)
     }
 
     #[cfg_attr(
@@ -1706,7 +1821,16 @@ where
     /// Trains with native observation batches, rank-A environment action batches, and rewards `[num_envs, 1]`.
     /// Preserves terminal targets and native observation structure and dtypes.
     /// Resets the environment for each call, retains replay, and attempts one update per eligible collected transition.
-    fn learn(&mut self, env: &mut Self::Env<'_>, num_timesteps: usize) -> Result<(), Self::Error> {
+    fn learn<'m>(
+        &mut self,
+        mut models: SACModels<'m, P, N>,
+        env: &mut Self::Env<'_>,
+        num_timesteps: usize,
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
+        let (optimization_device, storage_device) = self.validate_train_models(&mut models)?;
         self.timestep_episodes = None;
         let mut elapsed_timesteps = 0;
         let mut next_observations = self.prepare_replay_collection(env)?;
@@ -1715,11 +1839,22 @@ where
 
         while elapsed_timesteps < num_timesteps {
             let first_timestep = self.schedule_progress.elapsed_steps();
-            let collection =
-                self.collect_transitions(env, &mut next_observations, &mut episodes)?;
+            let collection = self.collect_transitions(
+                models.policy,
+                &optimization_device,
+                &storage_device,
+                env,
+                &mut next_observations,
+                &mut episodes,
+            )?;
             let collected_timesteps = collection.collection_rewards.dims()[0];
             elapsed_timesteps += collected_timesteps;
-            self.train_on_collected_transitions(first_timestep, collected_timesteps)?;
+            self.train_on_collected_transitions(
+                &mut models,
+                &optimization_device,
+                first_timestep,
+                collected_timesteps,
+            )?;
             self.logger.log_collection(&collection);
         }
         Ok(())
@@ -1727,12 +1862,17 @@ where
 
     /// Stores a caller-collected batch of transitions with action shape `[num_envs, ...action_shape]`.
     /// Schedules need `training_horizon`.
-    fn learn_from_timesteps(
+    fn learn_from_timesteps<'m>(
         &mut self,
+        mut models: SACModels<'m, P, N>,
         observations: &OS::Batch,
         actions: Tensor<A, AS::Kind>,
         step: MultiGymStepInfo<I, OS::Batch>,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), Self::Error>
+    where
+        Self: 'm,
+    {
+        let (optimization_device, storage_device) = self.validate_train_models(&mut models)?;
         self.validate_replay_environment_count(observations.batch_size())?;
         let count = self.validate_timestep(observations, &actions, &step)?;
         let mut episodes = match self.timestep_episodes.take() {
@@ -1741,9 +1881,22 @@ where
         };
         let result = (|| {
             let first_timestep = self.schedule_progress.elapsed_steps();
-            let collection = self.store_timestep(observations, actions, step, &mut episodes)?;
+            let collection = self.store_timestep(
+                models.policy,
+                &optimization_device,
+                &storage_device,
+                observations,
+                actions,
+                step,
+                &mut episodes,
+            )?;
             let collected_timesteps = collection.log_entry.collection_rewards.dims()[0];
-            self.train_on_collected_transitions(first_timestep, collected_timesteps)?;
+            self.train_on_collected_transitions(
+                &mut models,
+                &optimization_device,
+                first_timestep,
+                collected_timesteps,
+            )?;
             if let Some(logger) = &mut self.logger {
                 logger.log_collection(&collection.log_entry);
             }

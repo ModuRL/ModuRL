@@ -94,28 +94,24 @@ fn main() {
         .build()
         .unwrap();
 
+    let mut actor =
+        ProbabilisticPolicyModel::new(actor, GaussianDistribution::new([action_size]).unwrap());
+    let mut critic = critic;
     let optimizer_config = AdamWConfig::new().with_epsilon(1e-5).with_weight_decay(0.0);
-    let networks = A2CNetworkInfo::separate(
-        SeparateA2CNetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                actor,
-                GaussianDistribution::new([action_size]).unwrap(),
-            ))
-            .critic_network(critic)
-            .actor_optimizer(optimizer_config.init())
-            .critic_optimizer(optimizer_config.init())
-            .actor_learning_rate(LinearSchedule::new(7e-4, 0.0))
-            .critic_learning_rate(LinearSchedule::new(7e-4, 0.0))
-            .combined_loss(true)
-            .build()
-            .unwrap(),
-    );
+    let mut actor_optimizer = optimizer_config.init();
+    let mut critic_optimizer = optimizer_config.init();
+    let network_config = SeparatePPOConfig::builder()
+        .actor_learning_rate(LinearSchedule::new(7e-4, 0.0))
+        .critic_learning_rate(LinearSchedule::new(7e-4, 0.0))
+        .combined_loss(true)
+        .build()
+        .unwrap();
 
     let mut grapher = OnPolicyGrapher::a2c_mujoco(TOTAL_TIMESTEPS, ENVIRONMENT_NAME);
     let mut agent = A2CAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(networks)
+        .network_config(network_config)
         // SB3 A2C collects five steps from each environment per update.
         .batch_size(rollout_batch_size)
         .training_horizon(TOTAL_TIMESTEPS)
@@ -123,6 +119,12 @@ fn main() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, TOTAL_TIMESTEPS).unwrap();
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, TOTAL_TIMESTEPS).unwrap();
     grapher.display();
 }
