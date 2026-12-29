@@ -138,31 +138,6 @@ impl Forward for PackedMlp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn packed_mlp_preserves_dense_outputs() {
-        let device = Device::flex();
-        let model = MLP::builder()
-            .input_size(4)
-            .output_size(2)
-            .hidden_layer_sizes(vec![3; 2])
-            .activation(Tanh)
-            .options((&device, DType::F32))
-            .build()
-            .unwrap();
-        let inputs = Tensor::from_data([[1.0f32, 0.5, -0.5, 0.0], [0.0, 1.0, 2.0, -1.0]], &device);
-        let expected = model.forward(inputs.clone()).unwrap();
-        let packed = PackedMlp::from_mlp(model, 4, 3, 2);
-        let actual = packed.forward(inputs).unwrap();
-
-        let difference = (expected - actual).into_data().try_to_vec::<f32>().unwrap();
-        assert!(difference.iter().all(|&value| value.abs() < 1e-6));
-    }
-}
-
 fn ppo(
     config: &PpoConfig,
     run: &Workload,
@@ -501,4 +476,29 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     crate::optimization::add_settings(&mut output, target);
     println!("{RESULT_PREFIX}{output}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_mlp_preserves_dense_outputs() {
+        let device = Device::flex();
+        let model = MLP::builder()
+            .input_size(4)
+            .output_size(2)
+            .hidden_layer_sizes(vec![3; 2])
+            .activation(Tanh)
+            .options((&device, DType::F32))
+            .build()
+            .unwrap();
+        let inputs = Tensor::from_data([[1.0f32, 0.5, -0.5, 0.0], [0.0, 1.0, 2.0, -1.0]], &device);
+        let expected = model.forward(inputs.clone()).unwrap();
+        let packed = PackedMlp::from_mlp(model, 4, 3, 2);
+        let actual = packed.forward(inputs).unwrap();
+
+        let difference = (expected - actual).into_data().try_to_vec::<f32>().unwrap();
+        assert!(difference.iter().all(|&value| value.abs() < 1e-6));
+    }
 }
