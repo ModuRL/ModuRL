@@ -104,14 +104,20 @@ impl RunningMeanStd {
         variance: Tensor<1>,
         count: f64,
     ) -> Result<Self, RunningMeanStdError> {
+        let statistics = Self::from_raw_tensors(mean, variance, count);
+        statistics.validate()?;
+        Ok(statistics)
+    }
+
+    /// Builds statistics from `[size]` per-component means and variances without validating values,
+    /// for internal snapshots whose callers validate before saving.
+    pub(crate) fn from_raw_tensors(mean: Tensor<1>, variance: Tensor<1>, count: f64) -> Self {
         let count = Tensor::full([1], count, (&mean.device(), mean.dtype()));
-        let statistics = Self {
+        Self {
             mean: fixed(mean),
             variance: fixed(variance),
             count: fixed(count),
-        };
-        statistics.validate()?;
-        Ok(statistics)
+        }
     }
 
     /// Checks the invariants [`from_tensors`](Self::from_tensors) enforces, including that all

@@ -137,9 +137,25 @@ impl BatchedRunningStats {
         (values / std).cast(original_dtype)
     }
 
+    /// Moves running statistics onto `device` if needed, matching that device's accumulator dtype.
+    fn ensure_device(&mut self, device: &Device) {
+        if self.mean.device() != *device {
+            let dtype = accumulator_dtype(device);
+            let move_tensor = |tensor: Tensor<1>| {
+                if dtype == DType::F32 {
+                    tensor.cast(dtype).to_device(device).without_autodiff()
+                } else {
+                    tensor.to_device(device).cast(dtype).without_autodiff()
+                }
+            };
+            self.mean = move_tensor(self.mean.clone());
+            self.variance = move_tensor(self.variance.clone());
+            self.dtype = dtype;
+        }
+    }
+
     fn to_running_mean_std(&self) -> RunningMeanStd {
-        RunningMeanStd::from_tensors(self.mean.clone(), self.variance.clone(), self.count)
-            .expect("RND running return statistics should always remain valid")
+        RunningMeanStd::from_raw_tensors(self.mean.clone(), self.variance.clone(), self.count)
     }
 
     fn from_running_mean_std(stats: RunningMeanStd) -> Result<Self, RunningMeanStdError> {
@@ -391,7 +407,8 @@ impl<G, B> RndMultiGymWrapper<G, B> {
     }
 
     /// Returns a Burn-serializable snapshot of the running intrinsic-return statistics,
-    /// or `None` before the first normalized step.
+    /// or `None` before the first normalized step. Call [`RunningMeanStd::validate`] before
+    /// saving if non-finite observations or rewards may have been encountered.
     pub fn return_stats(&self) -> Option<RunningMeanStd> {
         self.return_stats
             .as_ref()
@@ -431,6 +448,7 @@ impl<G, B> RndMultiGymWrapper<G, B> {
         let return_stats = self
             .return_stats
             .get_or_insert_with(|| BatchedRunningStats::new(1, &device));
+        return_stats.ensure_device(&device);
         if self.training {
             return_stats.update(updated_returns.clone());
         }
@@ -1545,5 +1563,86 @@ mod tests {
             .try_to_vec::<f32>()
             .unwrap();
         assert_eq!(original_reward, restored_reward);
+    }
+
+    #[test]
+    fn set_return_stats_moves_cross_device_statistics_before_stepping() {
+        let stats_device = Device::cpu();
+        let run_device = Device::flex().autodiff();
+        let stats = RunningMeanStd::from_tensors(
+            Tensor::from_data([1.5f64], &stats_device),
+            Tensor::from_data([4.0f64], &stats_device),
+            10.0,
+        )
+        .unwrap();
+
+        let obs = vec![1.0, -0.5, 0.25, 0.75];
+        let target = make_mlp(4, 4, &run_device, 2.0);
+        let mut predictor = make_mlp(4, 4, &run_device, 0.5);
+        let mut opt = AdamConfig::new().init();
+        let actions = Tensor::zeros([1, 1], (&run_device, DType::I64));
+
+        for training in [false, true] {
+            let mut wrapper = RndMultiGymWrapper::builder()
+                .gym(ConstantObsMultiGym::new(
+                    obs.clone(),
+                    1,
+                    0.0,
+                    run_device.clone(),
+                ))
+                .learning_rate(1e-3)
+                .update_interval(10)
+                .normalize_intrinsic_rewards(true)
+                .training(training)
+                .build()
+                .unwrap();
+            wrapper.set_return_stats(stats.clone()).unwrap();
+
+            let rnd_models = RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut opt)
+                .build();
+            let step = wrapper.bind(rnd_models).step(actions.clone()).unwrap();
+            let rewards = step.rewards.into_data().try_to_vec::<f32>().unwrap();
+            assert!(
+                rewards[0].is_finite(),
+                "reward should be finite: {rewards:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn return_stats_does_not_panic_when_statistics_overflow() {
+        let device = Device::flex().autodiff();
+        let target = make_mlp(4, 4, &device, 2.0);
+        let mut predictor = make_mlp(4, 4, &device, 0.5);
+        let mut opt = AdamConfig::new().init();
+        let actions = Tensor::zeros([1, 1], (&device, DType::I64));
+
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(ConstantObsMultiGym::new(
+                vec![f32::INFINITY, 0.0, 0.0, 0.0],
+                1,
+                0.0,
+                device.clone(),
+            ))
+            .learning_rate(1e-3)
+            .update_interval(10)
+            .normalize_intrinsic_rewards(true)
+            .build()
+            .unwrap();
+
+        let rnd_models = RndModels::builder()
+            .target_network(&target)
+            .predictor_network(&mut predictor)
+            .optimizer(&mut opt)
+            .build();
+        wrapper.bind(rnd_models).step(actions).unwrap();
+
+        let exported = wrapper
+            .return_stats()
+            .expect("return stats should be initialized after stepping");
+        assert!(exported.validate().is_err());
     }
 }
