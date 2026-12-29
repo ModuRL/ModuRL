@@ -4,24 +4,52 @@ from functools import wraps
 
 
 class PhaseTimer:
-    def __init__(self, synchronize):
+    def __init__(self, synchronize, mode="synchronized"):
         self.synchronize = synchronize
+        self.cuda = None
+        if mode == "gpu-timeline":
+            from torch import cuda
+
+            self.cuda = cuda
         self.active = False
         self.seconds = defaultdict(float)
         self.children = []
+
+    def start_window(self):
+        if self.cuda is not None:
+            self.cuda.check_error(self.cuda.cudart().cudaProfilerStart())
+            self.cuda.nvtx.range_push("modurl.phase.measured")
+        self.active = True
+
+    def end_window(self):
+        self.active = False
+        if self.cuda is not None:
+            try:
+                self.synchronize()
+                return time.perf_counter()
+            finally:
+                self.cuda.nvtx.range_pop()
+                self.cuda.check_error(self.cuda.cudart().cudaProfilerStop())
+        return None
 
     def wrap(self, name, function):
         @wraps(function)
         def timed(*args, **kwargs):
             if not self.active:
                 return function(*args, **kwargs)
-            self.synchronize()
+            if self.cuda is None:
+                self.synchronize()
+            else:
+                self.cuda.nvtx.range_push(f"modurl.phase.{name}")
             start = time.perf_counter()
             self.children.append(0.0)
             try:
                 return function(*args, **kwargs)
             finally:
-                self.synchronize()
+                if self.cuda is None:
+                    self.synchronize()
+                else:
+                    self.cuda.nvtx.range_pop()
                 elapsed = time.perf_counter() - start
                 self.seconds[name] += max(0.0, elapsed - self.children.pop())
                 if self.children:

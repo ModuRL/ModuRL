@@ -6,6 +6,9 @@ mod atari_worker;
 mod cache;
 mod classic_worker;
 mod cli;
+mod gpu_timeline;
+#[cfg(feature = "tracing")]
+mod nvtx;
 mod optimization;
 mod phases;
 #[cfg(all(feature = "atari", feature = "tracing"))]

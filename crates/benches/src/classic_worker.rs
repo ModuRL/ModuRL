@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use crate::{
     RESULT_PREFIX, Result,
-    cli::{Target, positive},
+    cli::{PhaseMode, Target, positive},
     debug_error, phases,
     runner::{WORKLOADS, Workload},
     select_device,
@@ -431,6 +431,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     let mut steps = None;
     let mut threads = 1;
     let mut profile = false;
+    let mut phase_mode = PhaseMode::default();
     let mut arguments = arguments.into_iter();
     while let Some(flag) = arguments.next() {
         if flag == "--phases" {
@@ -442,6 +443,10 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
             .ok_or_else(|| format!("missing value after {flag}"))?;
         match flag.as_str() {
             "--run" => name = Some(value),
+            "--phase-mode" => {
+                phase_mode = PhaseMode::parse(&value)?;
+                profile = true;
+            }
             "--device" => target = Some(Target::parse(&value)?),
             "--steps" => steps = Some(positive(&flag, &value)?),
             "--threads" => threads = positive(&flag, &value)?,
@@ -454,6 +459,9 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
         .find(|run| !run.atari && run.name == name)
         .ok_or("unknown classic-control run")?;
     let target = target.ok_or("missing worker --device")?;
+    if phase_mode == PhaseMode::GpuTimeline && target != Target::Cuda {
+        return Err("gpu-timeline phase mode requires CUDA".into());
+    }
     let steps = run.measured_steps(steps)?;
     let config = run.config()?;
     let seed = config["seed"].as_u64().ok_or("missing workload seed")?;
@@ -463,7 +471,7 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<()> {
     let device = select_device(target.device(), "native")?.autodiff();
     Device::flex().seed(seed);
     device.seed(seed);
-    let (timing, phase_seconds) = phases::run(profile, &device, || match run.name {
+    let (timing, phase_seconds) = phases::run(profile, phase_mode, &device, || match run.name {
         "ppo-cartpole" => ppo(
             &serde_json::from_value(config.clone())?,
             run,

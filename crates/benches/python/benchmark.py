@@ -49,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cuda-matmul-tf32", choices=("on", "off"), default="on")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--phases", action="store_true")
+    parser.add_argument("--phase-mode", choices=("synchronized", "gpu-timeline"))
     args = parser.parse_args()
     args.algorithm = args.run.split("-", 1)[0] if args.run else args.algorithm or "ppo"
     args.config = WORKLOADS[args.run or (RND_RUN if args.algorithm == "rnd" else args.algorithm)].copy()
@@ -647,7 +648,10 @@ def run_benchmark(args, device, compiler):
     random.seed(SEED)
     np.random.seed(SEED)
     torch.manual_seed(SEED)
-    args.phase_timer = PhaseTimer(lambda: synchronize(device)) if args.phases else None
+    mode = args.phase_mode or "synchronized"
+    if mode == "gpu-timeline" and device.type != "cuda":
+        raise ValueError("gpu-timeline phase mode requires CUDA")
+    args.phase_timer = PhaseTimer(lambda: synchronize(device), mode) if args.phases or args.phase_mode else None
     if args.algorithm == "td3":
         run, close, version, model = make_td3_runner(args, device, compiler)
     elif args.framework == "sb3":
@@ -666,13 +670,20 @@ def run_benchmark(args, device, compiler):
         if compiler is not None:
             compiler.measuring = True
         if args.phase_timer is not None:
-            args.phase_timer.active = True
+            args.phase_timer.start_window()
         start = time.perf_counter()
-        run(args.steps)
-        synchronize(device)
-        elapsed = time.perf_counter() - start
-        if args.phase_timer is not None:
-            args.phase_timer.active = False
+        timer = args.phase_timer
+        try:
+            run(args.steps)
+            if mode != "gpu-timeline":
+                synchronize(device)
+                end = time.perf_counter()
+        finally:
+            if timer is not None:
+                finished = timer.end_window()
+                if finished is not None:
+                    end = finished
+        elapsed = end - start
         optimizer_steps = model.benchmark_updates - warmup_updates
         actor_updates = getattr(model, "benchmark_actor_updates", 0) - warmup_actor_updates
         if args.algorithm in ("ppo", "rnd"):

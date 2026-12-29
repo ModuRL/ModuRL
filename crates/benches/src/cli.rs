@@ -28,6 +28,8 @@ Usage: modurl-benches [OPTIONS]
   --trace-dir PATH             Capture a separate ModuRL PPO Atari trace per sample
   --trace-sync                 Synchronize traced spans (diagnostic, changes timing)
   --phases                     Run a separate synchronized phase profile per case
+  --phase-mode synchronized|gpu-timeline
+                               Run a separate phase profile (gpu-timeline requires CUDA and nsys)
   --output PATH                Write the JSON report here
   -h, --help                   Show this help
 ";
@@ -86,6 +88,31 @@ impl Framework {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PhaseMode {
+    #[default]
+    Synchronized,
+    GpuTimeline,
+}
+
+impl PhaseMode {
+    pub(crate) fn parse(value: &str) -> std::result::Result<Self, String> {
+        match value {
+            "synchronized" => Ok(Self::Synchronized),
+            "gpu-timeline" => Ok(Self::GpuTimeline),
+            _ => Err(format!("unknown phase mode: {value}")),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Synchronized => "synchronized",
+            Self::GpuTimeline => "gpu-timeline",
+        }
+    }
+}
+
 pub(crate) struct Options {
     pub(crate) workloads: Vec<&'static runner::Workload>,
     pub(crate) targets: Vec<Target>,
@@ -103,6 +130,7 @@ pub(crate) struct Options {
     pub(crate) trace_dir: Option<PathBuf>,
     pub(crate) trace_sync: bool,
     pub(crate) phases: bool,
+    pub(crate) phase_mode: PhaseMode,
     pub(crate) output: Option<PathBuf>,
 }
 
@@ -131,6 +159,7 @@ impl Options {
             trace_dir: None,
             trace_sync: false,
             phases: false,
+            phase_mode: PhaseMode::default(),
             output: None,
         };
         let mut arguments = arguments.into_iter();
@@ -157,6 +186,10 @@ impl Options {
             };
             match flag.as_str() {
                 "--algorithm" if algorithm.is_none() => algorithm = Some(value()?),
+                "--phase-mode" => {
+                    options.phase_mode = PhaseMode::parse(&value()?)?;
+                    options.phases = true;
+                }
                 "--algorithm" => return Err("--algorithm may only be specified once".into()),
                 "--run" => push_unique(&mut runs, value()?),
                 "--device" => push_unique(&mut options.targets, Target::parse(&value()?)?),
@@ -345,6 +378,23 @@ mod tests {
     }
 
     const ROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+
+    #[test]
+    fn phase_mode_enables_the_profile_and_defaults_to_synchronized() {
+        let default = parse(["--framework", "cleanrl"]).unwrap();
+        assert!(!default.phases);
+        assert_eq!(default.phase_mode, PhaseMode::Synchronized);
+        for mode in [PhaseMode::Synchronized, PhaseMode::GpuTimeline] {
+            let options = parse(["--framework", "cleanrl", "--phase-mode", mode.name()]).unwrap();
+            assert!(options.phases);
+            assert_eq!(options.phase_mode, mode);
+        }
+        let legacy = parse(["--framework", "cleanrl", "--phases"]).unwrap();
+        assert!(legacy.phases);
+        assert_eq!(legacy.phase_mode, PhaseMode::Synchronized);
+        assert!(parse(["--phase-mode"]).is_err());
+        assert!(parse(["--phase-mode", "unsupported"]).is_err());
+    }
 
     #[test]
     fn rejects_invalid_montezuma_rom_and_distinguishes_unknown_flags() {

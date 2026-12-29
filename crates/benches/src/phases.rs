@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, cli::PhaseMode};
 use burn::tensor::Device;
 use modurl::{
     gym::{MultiGym, MultiGymStepInfo},
@@ -57,6 +57,7 @@ pub(crate) type Times = BTreeMap<&'static str, f64>;
 
 pub(crate) fn run<T>(
     enabled: bool,
+    mode: PhaseMode,
     device: &Device,
     workload: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<Times>)> {
@@ -64,10 +65,10 @@ pub(crate) fn run<T>(
         return Ok((workload()?, None));
     }
     #[cfg(feature = "tracing")]
-    return capture::run(device, workload);
+    return capture::run(mode, device, workload);
     #[cfg(not(feature = "tracing"))]
     {
-        let _ = device;
+        let _ = (mode, device);
         Err("--phases requires a build with --features tracing".into())
     }
 }
@@ -89,10 +90,11 @@ mod capture {
 
     struct Collector {
         device: Device,
+        capture: Option<crate::nvtx::Capture>,
         active: bool,
         stack: Vec<(u64, &'static str, Instant, Duration)>,
         times: Times,
-        error: Option<burn::tensor::ExecutionError>,
+        error: Option<Box<dyn std::error::Error>>,
     }
 
     thread_local! {
@@ -102,7 +104,7 @@ mod capture {
     impl Collector {
         fn synchronize(&mut self) {
             if let Err(error) = self.device.sync() {
-                self.error.get_or_insert(error);
+                self.error.get_or_insert(error.into());
             }
         }
     }
@@ -130,7 +132,13 @@ mod capture {
             };
             COLLECTOR.with_borrow_mut(|slot| {
                 if let Some(collector) = slot.as_mut().filter(|collector| collector.active) {
-                    collector.synchronize();
+                    if let Some(capture) = &collector.capture {
+                        let label = std::ffi::CString::new(format!("modurl.phase.{name}"))
+                            .expect("static phase name");
+                        capture.push(&label);
+                    } else {
+                        collector.synchronize();
+                    }
                     collector
                         .stack
                         .push((id.into_u64(), name, Instant::now(), Duration::ZERO));
@@ -146,7 +154,11 @@ mod capture {
                 if collector.stack.last().map(|frame| frame.0) != Some(id.into_u64()) {
                     return;
                 }
-                collector.synchronize();
+                if let Some(capture) = &collector.capture {
+                    capture.pop();
+                } else {
+                    collector.synchronize();
+                }
                 let (_, name, start, children) = collector.stack.pop().unwrap();
                 let elapsed = start.elapsed();
                 if let Some(parent) = collector.stack.last_mut() {
@@ -161,18 +173,29 @@ mod capture {
     pub(super) fn start() {
         COLLECTOR.with_borrow_mut(|slot| {
             if let Some(collector) = slot {
+                if let Some(capture) = &collector.capture
+                    && let Err(error) = capture.start()
+                {
+                    collector.error.get_or_insert(error);
+                    return;
+                }
                 collector.active = true;
             }
         });
     }
 
     pub(super) fn run<T>(
+        mode: PhaseMode,
         device: &Device,
         workload: impl FnOnce() -> Result<T>,
     ) -> Result<(T, Option<Times>)> {
+        let capture = (mode == PhaseMode::GpuTimeline)
+            .then(crate::nvtx::Capture::load)
+            .transpose()?;
         COLLECTOR.with_borrow_mut(|slot| {
             *slot = Some(Collector {
                 device: device.clone(),
+                capture,
                 active: false,
                 stack: Vec::new(),
                 times: Times::new(),
@@ -181,12 +204,23 @@ mod capture {
         });
         let subscriber = tracing_subscriber::registry().with(PhasesLayer);
         let result = tracing::subscriber::with_default(subscriber, workload);
-        let collector = COLLECTOR
+        let mut collector = COLLECTOR
             .with_borrow_mut(Option::take)
             .expect("phase collector");
+        if collector.active
+            && let Some(capture) = collector.capture
+        {
+            // Workers finish successful windows with a device wait before reading elapsed time.
+            if result.is_err() {
+                collector.synchronize();
+            }
+            if let Err(error) = capture.stop() {
+                collector.error.get_or_insert(error);
+            }
+        }
         let result = result?;
         if let Some(error) = collector.error {
-            return Err(error.into());
+            return Err(error);
         }
         if !collector.active || !collector.stack.is_empty() || collector.times.is_empty() {
             return Err("phase capture did not complete the measured window".into());

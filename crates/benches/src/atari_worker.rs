@@ -14,10 +14,10 @@ use crate::support::{
     rnd,
 };
 
-use crate::phases;
 #[cfg(feature = "tracing")]
 use crate::profile;
 use crate::runner::{WORKLOADS, Workload};
+use crate::{cli::PhaseMode, phases};
 use crate::{debug_error, select_device, worker::PpoUpdates};
 
 const SEED: u64 = 42;
@@ -44,6 +44,7 @@ struct Args {
     workload: Workload,
     config: Value,
     phases: bool,
+    phase_mode: PhaseMode,
 }
 
 impl Args {
@@ -58,6 +59,7 @@ impl Args {
         let mut threads = 1;
         let mut num_envs = None;
         let mut phases = false;
+        let mut phase_mode = PhaseMode::default();
         let mut arguments = arguments.into_iter();
         while let Some(flag) = arguments.next() {
             if flag == "--phases" {
@@ -69,6 +71,10 @@ impl Args {
                 .ok_or_else(|| format!("missing value after {flag}"))?;
             match flag.as_str() {
                 "--algorithm" => algorithm = value,
+                "--phase-mode" => {
+                    phase_mode = PhaseMode::parse(&value)?;
+                    phases = true;
+                }
                 "--device" => device = value,
                 "--backend" => backend = value,
                 "--trace" => trace = Some(PathBuf::from(value)),
@@ -111,7 +117,11 @@ impl Args {
             workload,
             config,
             phases,
+            phase_mode,
         };
+        if parsed.phase_mode == PhaseMode::GpuTimeline && parsed.device != "cuda" {
+            return Err("gpu-timeline phase mode requires CUDA".to_owned());
+        }
         if parsed.threads == 0 || parsed.steps == 0 {
             return Err("--threads and --steps must be nonzero".to_owned());
         }
@@ -481,10 +491,12 @@ pub(crate) fn run(arguments: impl IntoIterator<Item = String>) -> Result<(), Box
     Device::flex().seed(SEED);
     device.seed(SEED);
     let ((elapsed, updates), phase_seconds) =
-        phases::run(args.phases, &device, || match args.algorithm.as_str() {
-            "ppo" | "rnd" => ppo(&args, &device),
-            "dqn" => dqn(&args, &device),
-            _ => unreachable!(),
+        phases::run(args.phases, args.phase_mode, &device, || {
+            match args.algorithm.as_str() {
+                "ppo" | "rnd" => ppo(&args, &device),
+                "dqn" => dqn(&args, &device),
+                _ => unreachable!(),
+            }
         })?;
     let mut output = json!({ "algorithm": args.algorithm, "framework": "modurl", "framework_version": "0.1.0 (workspace)",
         "backend": format!("burn 0.23.0-pre.4 ({})", args.backend), "device": args.device, "threads": args.threads,
@@ -642,7 +654,7 @@ mod tests {
                 .optimizer(&mut optimizer)
                 .build(),
         );
-        let (_, times) = phases::run(true, &device, || {
+        let (_, times) = phases::run(true, PhaseMode::Synchronized, &device, || {
             env.reset().map_err(debug_error)?;
             phases::start();
             for _ in 0..2 {

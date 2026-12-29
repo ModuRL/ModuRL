@@ -13,7 +13,8 @@ use std::{
 use crate::{
     RESULT_PREFIX, Result,
     cache::{Cache, Status},
-    cli::{Framework, Options, Target},
+    cli::{Framework, Options, PhaseMode, Target},
+    gpu_timeline::Nsys,
 };
 
 const BENCH_DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -482,6 +483,15 @@ impl Case<'_> {
         if let Some(cache) = &self.cache {
             cache.configure(&mut command);
         }
+        let timeline = if profile && options.phase_mode == PhaseMode::GpuTimeline {
+            command.args(["--phase-mode", options.phase_mode.name()]);
+            let nsys = Nsys::find()?;
+            let prefix = directory.canonicalize()?.join(format!("{id}-{label}"));
+            command = nsys.profile(&command, &prefix)?;
+            Some((nsys, prefix))
+        } else {
+            None
+        };
         let worker_start = Instant::now();
         let status = command
             .stdout(file.try_clone()?)
@@ -504,7 +514,22 @@ impl Case<'_> {
             );
         }
         if profile {
-            self.profile = Some(phase_report(&result)?);
+            let mut report = phase_report(&result)?;
+            report["phase_mode"] = json!(options.phase_mode);
+            if let Some((nsys, prefix)) = timeline {
+                let wall_seconds = report["elapsed_seconds"].as_f64().unwrap();
+                let timeline = nsys
+                    .report(&prefix, wall_seconds)
+                    .map_err(|error| format!("{id}: {error}; see {}", log.display()))?;
+                if timeline.dropped_cupti_events > 0 {
+                    eprintln!(
+                        "warning: {id}: nsys dropped {} CUPTI events; GPU times are incomplete",
+                        timeline.dropped_cupti_events
+                    );
+                }
+                report["gpu_timeline"] = serde_json::to_value(timeline)?;
+            }
+            self.profile = Some(report);
         } else {
             result["repeat"] = json!(repeat);
             self.samples.push(result);
@@ -735,12 +760,68 @@ fn write_report(
         }
         if options.phases {
             result["profile"] = case.profile.clone().unwrap_or_else(|| json!({
-                "skip_reason": case.skip_reason.as_deref().unwrap_or("build does not support phase profiling")
+                "skip_reason": if options.phase_mode == PhaseMode::GpuTimeline && case.target != Target::Cuda {
+                    "gpu-timeline phase mode requires CUDA"
+                } else {
+                    case.skip_reason.as_deref().unwrap_or("build does not support phase profiling")
+                }
             }));
         }
         results.push(result);
     }
-    if options.phases {
+    if options.phases && options.phase_mode == PhaseMode::GpuTimeline {
+        println!("\nGPU timeline diagnostic pass (not included in headline timings)");
+        println!(
+            "| Run | Envs | Backend / device | Runner | Wall (s) | GPU busy (s) | GPU/wall | GPU overlap (s) | CPU/GPU overlap (s) | Dropped CUPTI events |"
+        );
+        println!("| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for result in &results {
+            let profile = &result["profile"];
+            let timeline = &profile["gpu_timeline"];
+            let pct = timeline["gpu_busy_share"].as_f64().unwrap_or_default() * 100.0;
+            let run = result["run"].as_str().unwrap();
+            let envs = &result["environments"];
+            let backend = result["backend"].as_str().unwrap();
+            let device = result["device"].as_str().unwrap();
+            let runner = result["runner"].as_str().unwrap();
+            if let Some(reason) = profile["skip_reason"].as_str() {
+                println!(
+                    "| {run} | {envs} | {backend} / {device} | {runner} | skipped: {reason} | — | — | — | — | — |"
+                );
+            } else {
+                let number = |key: &str| timeline[key].as_f64().unwrap();
+                println!(
+                    "| {run} | {envs} | {backend} / {device} | {runner} | {:.6} | {:.6} | {pct:.1}% | {:.6} | {:.6} | {} |",
+                    number("wall_seconds"),
+                    number("gpu_busy_seconds"),
+                    number("gpu_overlap_seconds"),
+                    number("cpu_gpu_overlap_seconds"),
+                    timeline["dropped_cupti_events"],
+                );
+            }
+        }
+        println!(
+            "\n| Run | Envs | Runner | Phase | GPU busy (s) | CPU span (s) | CPU/GPU overlap (s) |"
+        );
+        println!("| --- | ---: | --- | --- | ---: | ---: | ---: |");
+        for (case, result) in cases.iter().zip(&results) {
+            let Some(phases) = result["profile"]["gpu_timeline"]["phases"].as_object() else {
+                continue;
+            };
+            let run = case.workload.name;
+            let envs = &result["environments"];
+            let runner = case.worker.name();
+            for (phase, stats) in phases {
+                let number = |key: &str| stats[key].as_f64().unwrap();
+                println!(
+                    "| {run} | {envs} | {runner} | {phase} | {:.6} | {:.6} | {:.6} |",
+                    number("gpu_busy_seconds"),
+                    number("cpu_span_seconds"),
+                    number("overlap_seconds")
+                );
+            }
+        }
+    } else if options.phases {
         println!("\nSynchronized diagnostic pass (not included in headline timings)");
         println!("| Run | Envs | Backend / device | Runner | Phase | Seconds | Share |");
         println!("| --- | ---: | --- | --- | --- | ---: | ---: |");
@@ -956,6 +1037,7 @@ pub(crate) fn run(options: Options) -> Result<()> {
     if options.phases {
         for case in &mut cases {
             if case.skip_reason.is_none()
+                && (options.phase_mode != PhaseMode::GpuTimeline || case.target == Target::Cuda)
                 && !matches!(case.worker, Worker::Rust(build) if !build.capabilities.phases)
             {
                 case.sample(&options, 0, 0, true, &directory, &batch)?;
@@ -992,6 +1074,7 @@ mod tests {
             trace_dir: None,
             trace_sync: false,
             phases: false,
+            phase_mode: PhaseMode::default(),
             output: None,
         };
         let builds = [
