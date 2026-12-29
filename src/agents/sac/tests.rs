@@ -2231,3 +2231,21 @@ fn sac_rejects_mismatched_online_target_before_mutating_models() {
         "log_alpha was mutated before rejection"
     );
 }
+
+#[test]
+fn sac_log_alpha_param_saves_and_loads_as_burn_module() {
+    let device = Device::flex().autodiff();
+    let log_alpha = Param::from_tensor(Tensor::<1>::from_data([-1.25f32], (&device, DType::F32)));
+    let path =
+        std::env::temp_dir().join(format!("modurl_sac_log_alpha_{}.bpk", std::process::id()));
+    log_alpha.save_file(&path).unwrap();
+
+    let restored = Param::from_tensor(Tensor::<1>::zeros([1], (&device, DType::F32)))
+        .try_load_file(&path)
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        restored.val().into_data().try_to_vec::<f32>().unwrap(),
+        vec![-1.25]
+    );
+}

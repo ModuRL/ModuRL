@@ -191,7 +191,7 @@ impl RunningMeanStd {
 
     /// Casts half-precision `[size]` statistics to F32, where the stabilizing epsilon and
     /// squared deviations stay representable; wider dtypes are unchanged.
-    fn promoted(self) -> Self {
+    pub(crate) fn promoted(self) -> Self {
         if !matches!(self.mean.val().dtype(), DType::F16 | DType::BF16) {
             return self;
         }
@@ -201,6 +201,10 @@ impl RunningMeanStd {
             variance: cast(self.variance),
             count: cast(self.count),
         }
+    }
+
+    pub(crate) fn into_parts(self) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+        (self.mean.val(), self.variance.val(), self.count.val())
     }
 
     /// Single-component statistics holding `moments` on `device`, in `f64` where supported.

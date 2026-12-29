@@ -20,6 +20,7 @@ use crate::{
     observation_batch::{ObservationBatch, ObservationBatchError},
     spaces::{ActionSpace, ObservationSpace},
     tensor_operations::clip_gradients,
+    wrappers::normalize::{RunningMeanStd, RunningMeanStdError},
 };
 
 const RUNNING_STATS_EPSILON: f64 = 1e-4;
@@ -134,6 +135,32 @@ impl BatchedRunningStats {
             .sqrt()
             .unsqueeze_dim::<2>(0);
         (values / std).cast(original_dtype)
+    }
+
+    fn to_running_mean_std(&self) -> RunningMeanStd {
+        RunningMeanStd::from_tensors(self.mean.clone(), self.variance.clone(), self.count)
+            .expect("RND running return statistics should always remain valid")
+    }
+
+    fn from_running_mean_std(stats: RunningMeanStd) -> Result<Self, RunningMeanStdError> {
+        stats.validate()?;
+        let (mean, variance, count_tensor) = stats.promoted().into_parts();
+        if mean.dims() != [1] {
+            return Err(RunningMeanStdError::LengthMismatch {
+                mean: mean.dims()[0],
+                variance: 1,
+            });
+        }
+        let count = count_tensor
+            .try_to_vec_as::<f64>()
+            .map_err(RunningMeanStdError::TensorRead)?[0];
+        let dtype = mean.dtype();
+        Ok(Self {
+            mean: mean.without_autodiff(),
+            variance: variance.without_autodiff(),
+            count,
+            dtype,
+        })
     }
 }
 
@@ -361,6 +388,21 @@ impl<G, B> RndMultiGymWrapper<G, B> {
     /// Most recent scalar predictor MSE loss `[1]` from a predictor optimizer step.
     pub fn last_predictor_loss(&self) -> Option<&Tensor<1>> {
         self.last_predictor_loss.as_ref()
+    }
+
+    /// Returns a Burn-serializable snapshot of the running intrinsic-return statistics,
+    /// or `None` before the first normalized step.
+    pub fn return_stats(&self) -> Option<RunningMeanStd> {
+        self.return_stats
+            .as_ref()
+            .map(BatchedRunningStats::to_running_mean_std)
+    }
+
+    /// Restores single-component running intrinsic-return statistics (for example loaded with
+    /// [`RunningMeanStd::try_load_file`]).
+    pub fn set_return_stats(&mut self, stats: RunningMeanStd) -> Result<(), RunningMeanStdError> {
+        self.return_stats = Some(BatchedRunningStats::from_running_mean_std(stats)?);
+        Ok(())
     }
 
     /// Normalizes raw intrinsic rewards `[num_envs, 1]` using the running standard deviation of
@@ -1416,5 +1458,92 @@ mod tests {
             width_8_loss < 1e-4,
             "expected predictor identical to rebound width-8 target_c to have ~0 loss, got {width_8_loss}"
         );
+    }
+
+    #[test]
+    fn return_stats_round_trip_through_burn_checkpoint_and_restore_scaling() {
+        let device = Device::flex().autodiff();
+        let obs = vec![1.0, -0.5, 0.25, 0.75];
+        let target = make_mlp(4, 4, &device, 2.0);
+        let mut predictor = make_mlp(4, 4, &device, 0.5);
+        let mut opt = AdamConfig::new().init();
+
+        let gym = ConstantObsMultiGym::new(obs.clone(), 1, 0.0, device.clone());
+        let mut wrapper = RndMultiGymWrapper::builder()
+            .gym(gym)
+            .learning_rate(1e-3)
+            .update_interval(10)
+            .normalize_intrinsic_rewards(true)
+            .build()
+            .unwrap();
+        assert!(wrapper.return_stats().is_none());
+
+        let actions = Tensor::zeros([1, 1], (&device, DType::I64));
+        for _ in 0..3 {
+            let rnd_models = RndModels::builder()
+                .target_network(&target)
+                .predictor_network(&mut predictor)
+                .optimizer(&mut opt)
+                .build();
+            wrapper.bind(rnd_models).step(actions.clone()).unwrap();
+        }
+        let saved_stats = wrapper.return_stats().expect("stats initialized");
+        let path = std::env::temp_dir().join(format!(
+            "modurl_rnd_return_stats_{}.bpk",
+            std::process::id()
+        ));
+        saved_stats.save_file(&path).unwrap();
+
+        let loaded_stats = RunningMeanStd::new(1, &device)
+            .try_load_file(&path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // Fresh wrapper in eval mode with restored stats should match the trained wrapper's scaling.
+        let mut restored = RndMultiGymWrapper::builder()
+            .gym(ConstantObsMultiGym::new(obs, 1, 0.0, device.clone()))
+            .normalize_intrinsic_rewards(true)
+            .training(false)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            restored.set_return_stats(RunningMeanStd::new(2, &device)),
+            Err(RunningMeanStdError::LengthMismatch {
+                mean: 2,
+                variance: 1
+            })
+        ));
+        restored.set_return_stats(loaded_stats).unwrap();
+
+        wrapper.set_training(false);
+        let original_reward = wrapper
+            .bind(
+                RndModels::builder()
+                    .target_network(&target)
+                    .predictor_network(&mut predictor)
+                    .optimizer(&mut opt)
+                    .build(),
+            )
+            .step(actions.clone())
+            .unwrap()
+            .rewards
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let restored_reward = restored
+            .bind(
+                RndModels::builder()
+                    .target_network(&target)
+                    .predictor_network(&mut predictor)
+                    .optimizer(&mut opt)
+                    .build(),
+            )
+            .step(actions)
+            .unwrap()
+            .rewards
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(original_reward, restored_reward);
     }
 }

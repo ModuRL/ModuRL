@@ -39,6 +39,14 @@ pub struct SharedPPOActModels<'m, T, A> {
     pub(crate) actor: &'m A,
 }
 
+impl<T, A> Clone for SharedPPOActModels<'_, T, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, A> Copy for SharedPPOActModels<'_, T, A> {}
+
 /// Borrowed shared backbone, actor head, critic head, and optimizer passed into PPO/A2C `learn` / `learn_from_timesteps`.
 #[derive(bon::Builder)]
 pub struct SharedPPOModels<'m, T, A, C> {
@@ -1317,5 +1325,20 @@ mod tests {
             )
             .unwrap();
         assert_close(agent.schedule_progress.parameter(&*agent.clip_range), 0.1);
+    }
+
+    #[test]
+    fn shared_ppo_act_models_is_copy_without_copy_model_bounds() {
+        struct NonCopy;
+        let shared = NonCopy;
+        let actor = NonCopy;
+        let act_models = SharedPPOActModels::builder()
+            .shared(&shared)
+            .actor(&actor)
+            .build();
+        let first = act_models;
+        let second = act_models;
+        assert!(std::ptr::eq(first.shared, second.shared));
+        assert!(std::ptr::eq(first.actor, second.actor));
     }
 }

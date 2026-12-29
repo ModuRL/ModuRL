@@ -119,8 +119,18 @@ impl<M: Module> OnlineTarget<M> {
     }
 
     /// Returns a mutable reference to the online model.
+    ///
+    /// Mutating parameters in place keeps online and target parameter IDs aligned.
+    /// To swap in a newly constructed model with fresh parameter IDs, use [`Self::replace_online`]
+    /// or call [`Self::hard_update`] afterward.
     pub fn online_mut(&mut self) -> &mut M {
         &mut self.online
+    }
+
+    /// Replaces the online model with `online` in training mode and re-syncs the target snapshot.
+    pub fn replace_online(&mut self, online: M) {
+        self.online = online.train();
+        self.target = self.online.clone().valid();
     }
 
     /// Returns a reference to the detached target model.
@@ -421,5 +431,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(actual_online, expected_online);
         assert_eq!(actual_target, expected_target);
+    }
+
+    #[test]
+    fn replace_online_resyncs_target_and_keeps_pair_valid() {
+        let device = Device::flex().autodiff();
+        let mut pair = OnlineTarget::new(make_mlp(&device));
+        pair.replace_online(make_mlp(&device));
+        assert!(pair.validate().is_ok());
+        assert!(pair.polyak_update(0.5).is_ok());
     }
 }
