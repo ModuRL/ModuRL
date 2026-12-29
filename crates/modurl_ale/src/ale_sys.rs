@@ -12,5 +12,5 @@ unsafe extern "C" {
     pub(crate) fn modurl_ale_get_rgb_palette(ale: *mut AleInterface, colors: *mut u32);
 }
 
-#[cfg(any(feature = "rendering", test))]
+#[cfg(test)]
 pub(crate) use crate::bindings::root::getScreenRGB;

@@ -17,13 +17,15 @@ use burn::{
     tensor::{DType, Device},
 };
 use modurl::prelude::*;
+#[cfg(feature = "rendering")]
+use modurl_ale::{EpisodeRenderer, EpisodeViewerMultiGym};
 
 mod support;
-use support::{
-    atari::{self, make_atari_env},
-    graphers::OnPolicyGrapher,
-    nature_cnn::NatureCnn,
-};
+#[cfg(not(feature = "rendering"))]
+use support::atari::make_atari_env;
+#[cfg(feature = "rendering")]
+use support::atari::make_captured_atari_env;
+use support::{graphers::OnPolicyGrapher, nature_cnn::NatureCnn};
 
 const NUM_ENVS: usize = 8;
 const NUM_STEPS: usize = 128;
@@ -72,46 +74,39 @@ fn main() {
     // boundary instead of synchronizing each frame and action separately.
     let environment_device = Device::flex();
 
-    // Load one environment on the main thread to discover the ROM's minimal
-    // action set. Worker environments are constructed inside their own threads
-    // because ALE instances are intentionally not Send.
-    let action_space = {
-        let probe_env = make_atari_env(rom_path.clone(), SEED, MAX_EPISODE_FRAMES, false);
-        probe_env.action_space()
-    };
+    #[cfg(feature = "rendering")]
+    let (viewer, capture_handle) =
+        EpisodeRenderer::new("Atari PPO", 160, 210, 15.0).expect("failed to open Atari viewer");
 
-    #[cfg(feature = "multithreading")]
-    let envs = {
-        let constructors: Vec<_> = (0..NUM_ENVS)
-            .map(|seed| {
-                let rom_path = rom_path.clone();
-                move || make_atari_env(rom_path, seed as i32 + SEED, MAX_EPISODE_FRAMES, false)
-            })
-            .collect();
-        let observation_space = atari::FrameObservationSpace;
-        MultithreadedVectorizedGymWrapper::new(
-            constructors,
-            observation_space,
-            action_space.clone(),
-        )
-        .unwrap()
-    };
-
-    #[cfg(not(feature = "multithreading"))]
-    let envs = VectorizedGymWrapper::new(
-        (0..NUM_ENVS)
-            .map(|seed| {
-                make_atari_env(
+    let env_list: Vec<_> = (0..NUM_ENVS)
+        .map(|seed| {
+            #[cfg(feature = "rendering")]
+            {
+                make_captured_atari_env(
                     rom_path.clone(),
                     seed as i32 + SEED,
                     MAX_EPISODE_FRAMES,
-                    false,
+                    capture_handle.clone(),
                 )
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+            }
+            #[cfg(not(feature = "rendering"))]
+            {
+                make_atari_env(rom_path.clone(), seed as i32 + SEED, MAX_EPISODE_FRAMES)
+            }
+        })
+        .collect();
+
+    #[cfg(feature = "multithreading")]
+    let envs = WorkStealingVectorizedGymWrapper::new(env_list).unwrap();
+
+    #[cfg(not(feature = "multithreading"))]
+    let envs = VectorizedGymWrapper::new(env_list).unwrap();
+
+    #[cfg(feature = "rendering")]
+    let envs = EpisodeViewerMultiGym::new(envs, viewer);
+
     let mut envs = DeviceMultiGymWrapper::new(envs, environment_device, device.clone());
+    let action_space = envs.action_space();
     let observation_space = envs.observation_space();
     let cnn = NatureCnn::new(&device, true).expect("failed to build Nature CNN");
     let actor = MLP::builder()
