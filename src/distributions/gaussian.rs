@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn scalar_expectation_infers_native_candidate_rank() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let distribution = GaussianDistribution::<2>::new([1]).unwrap();
         let terms: ExpectationTerms<3> = distribution
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn reparameterization_retains_mean_and_log_std_gradients() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mean = Tensor::<2>::from_floats([[0.0, 0.0]], &device).require_grad();
         let log_std = Tensor::<2>::zeros([1, 2], &device).require_grad();
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn high_rank_events_and_uniform_candidate_weights_are_preserved() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let distribution = GaussianDistribution::<6>::new([2, 1, 2, 1, 2]).unwrap();
         assert_eq!(
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn native_sampling_preserves_dtype_and_seeded_randomness() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let distribution = GaussianDistribution::default();
         for dtype in [DType::F32, DType::F64] {

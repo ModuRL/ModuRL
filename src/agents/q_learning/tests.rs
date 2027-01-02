@@ -1,6 +1,6 @@
 use super::*;
 use super::{ddqn::DDQNAgent, dqn::DQNAgent};
-use crate::sampling::tests::RNG_LOCK;
+use crate::sampling::tests::lock_rng;
 use crate::{
     gym::{Gym, ResetInfo, StepInfo, VectorizedGymError, VectorizedGymWrapper},
     objectives::bellman_targets,
@@ -270,7 +270,7 @@ fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
 
     impl QNetwork<Tensor<3, Bool>> for PanicForwardQNetwork {}
 
-    let _guard = RNG_LOCK.lock().unwrap();
+    let _guard = lock_rng();
     let device = Device::flex();
     let observations = Tensor::<2>::from_data(
         [[0.0f32, 2.0, 1.0], [3.0, 1.0, 2.0], [0.0, 1.0, 4.0]],
@@ -308,6 +308,7 @@ fn epsilon_greedy_preserves_layout_kind_and_seeded_randomness() {
 
 #[test]
 fn mixed_exploration_forwards_only_greedy_native_observations() {
+    let _guard = lock_rng();
     #[derive(Module, Debug)]
     struct CountingIntQNetwork {
         #[module(skip)]
@@ -535,7 +536,7 @@ where
 
 #[test]
 fn native_high_rank_boolean_model_trains_with_matching_replay() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut q_net = crate::agents::online_target::OnlineTarget::new(network(&device, DType::F64));
     let mut optimizer = SgdConfig::new().init();
@@ -665,7 +666,7 @@ fn replay_preserves_reward_precision_and_rejects_reward_dtype_changes() {
 
 #[test]
 fn optimize_rejects_q_reward_dtype_mismatch() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex();
     let autodiff_device = device.clone().autodiff();
     let mut q_net =
@@ -692,7 +693,7 @@ fn optimize_rejects_q_reward_dtype_mismatch() {
 
 #[test]
 fn caller_collected_steps_reject_length_mismatches_and_advance_epsilon() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex();
     let autodiff_device = device.clone().autodiff();
     let mut q_net =
@@ -741,7 +742,7 @@ fn caller_collected_steps_reject_length_mismatches_and_advance_epsilon() {
 
 #[test]
 fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metrics() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex();
     let autodiff_device = device.clone().autodiff();
     let mut q_net =
@@ -881,7 +882,7 @@ fn learn_preserves_schedule_replay_alignment_target_snapshots_and_episode_metric
 
 #[test]
 fn learn_rejects_invalid_replay_alignment_before_reset_or_step() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex();
     let autodiff_device = device.clone().autodiff();
     let mut q_net =
@@ -914,7 +915,7 @@ fn learn_rejects_invalid_replay_alignment_before_reset_or_step() {
 
 #[test]
 fn learn_reuses_matching_count_and_rejects_a_new_count_before_reset() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex();
     let autodiff_device = device.clone().autodiff();
     let mut q_net =
@@ -975,7 +976,7 @@ fn learn_reuses_matching_count_and_rejects_a_new_count_before_reset() {
 
 #[test]
 fn builder_rejects_invalid_learning_rates() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let build = |rate| {
         QLearningAgent::<TestNetwork, _, Infallible, TestTarget>::builder()
@@ -993,7 +994,7 @@ fn builder_rejects_invalid_learning_rates() {
 
 #[test]
 fn public_builders_return_configuration_errors() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     macro_rules! check_builder {
         ($agent:ident) => {
@@ -1024,7 +1025,7 @@ fn public_builders_return_configuration_errors() {
 fn checkpoint_round_trip_preserves_trained_q_predictions() {
     use crate::agents::Agent;
 
-    let _guard = RNG_LOCK.lock().unwrap();
+    let _guard = lock_rng();
     let device = Device::flex().autodiff();
     macro_rules! check_checkpoint {
         ($agent:ident) => {{
@@ -1340,7 +1341,7 @@ fn dqn_and_ddqn_train_on_mixed_dtype_tuple_observations() {
 
     impl QNetwork<TupleObsBatch> for TupleQNetwork {}
 
-    let _guard = RNG_LOCK.lock().unwrap();
+    let _guard = lock_rng();
     let device = Device::flex().autodiff();
     let env_device = device.clone().without_autodiff();
     let make_env = || {
@@ -1582,7 +1583,7 @@ fn dqn_and_ddqn_enforce_legal_action_mask_on_tuple_observations_without_flags() 
         }
     }
 
-    let _guard = RNG_LOCK.lock().unwrap();
+    let _guard = lock_rng();
     let device = Device::flex().autodiff();
     let env_device = device.clone().without_autodiff();
     let make_env = || {

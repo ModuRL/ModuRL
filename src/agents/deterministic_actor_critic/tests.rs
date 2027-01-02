@@ -102,7 +102,7 @@ fn validates_shared_and_strategy_configuration() {
 
 #[test]
 fn zero_noise_preserves_values() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let values = Tensor::<2>::from_data([[1.0f32, 2.0]], &Device::flex());
     assert_eq!(
         add_gaussian_noise(&values, 0.0, Some(0.0))
@@ -365,7 +365,7 @@ impl Gym for EpisodeEnv {
 
 #[test]
 fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     for dtype in [DType::F32, DType::F64] {
         let device = Device::flex().autodiff();
         let mut agent = agent(&device, dtype, 1);
@@ -440,7 +440,7 @@ fn full_mse_targets_and_actor_gradient_boundaries_are_preserved() {
 
 #[test]
 fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut agent = agent(&device, DType::F64, 2);
     let mut test_models = TestModels::new(&device, DType::F64);
@@ -526,7 +526,7 @@ fn collection_keeps_delay_cadence_terminal_targets_and_episode_metrics() {
 
 #[test]
 fn caller_collected_steps_reject_length_mismatches_and_recover() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let env_device = device.clone().without_autodiff();
     let mut env = VectorizedGymWrapper::new(vec![
@@ -607,7 +607,7 @@ fn f64_rewards(mut step: MultiGymStepInfo) -> Result<MultiGymStepInfo, Infallibl
 
 #[test]
 fn noise_is_seeded_clipped_and_keeps_float_dtypes() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     for dtype in [DType::F32, DType::F64] {
         let values = Tensor::<2>::zeros([8, 2], (&device, dtype)).require_grad();
@@ -784,7 +784,7 @@ impl MultiGym<(), 2> for BooleanEnv {
 
 #[test]
 fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut env = BooleanEnv {
         device: device.clone().without_autodiff(),
@@ -913,7 +913,7 @@ fn native_high_rank_boolean_collection_trains_and_rejects_invalid_terminals() {
 
 #[test]
 fn builder_and_actions_reject_invalid_contracts() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let build = |rate, dtype| {
         DeterministicActorCriticAgent::<
@@ -1001,7 +1001,7 @@ fn ddpg_and_td3_train_on_mixed_dtype_tuple_observations() {
     use crate::gym::{Gym, ResetInfo, StepInfo, VectorizedGymWrapper};
     use burn::tensor::Int;
 
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     type MixedObs = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
     type MixedItem = (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>);
@@ -1290,7 +1290,7 @@ fn rejected_first_transition_does_not_lock_replay_observation_dtype() {
     use crate::agents::Agent;
     use crate::gym::MultiGymStepInfo;
 
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut actor = OnlineTarget::new(linear_model(&[0.25], &device, DType::F32));
     let mut actor_opt = SgdConfig::new().init();
@@ -1544,7 +1544,7 @@ fn act_checks_custom_observation_dtype_without_single_row_write_check() {
         }
     }
 
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut actor = OnlineTarget::new(EvenActor {
         inner: linear_model(&[0.25], &device, DType::F32),
@@ -1696,7 +1696,7 @@ fn act_accepts_bool_observations_across_different_bool_storage_layouts() {
         }
     }
 
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let opt_device = Device::flex().autodiff();
     let env_device = Device::flex();
     let replay_device = Device::cpu();

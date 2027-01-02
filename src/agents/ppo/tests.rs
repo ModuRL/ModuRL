@@ -319,7 +319,7 @@ mod schedule_tests {
 
     #[test]
     fn act_for_training_samples_in_validation_mode() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut shared = DropoutTrunk {
             dropout: DropoutConfig::new(0.5).init(),
@@ -391,7 +391,7 @@ mod schedule_tests {
 
     #[test]
     fn act_deterministic_ignores_dropout() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let shared = DropoutTrunk {
             dropout: DropoutConfig::new(0.5).init(),
@@ -480,7 +480,7 @@ mod schedule_tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         #[derive(Module, Debug)]
         struct CountingTrunk {
             #[module(skip)]
@@ -601,7 +601,7 @@ mod schedule_tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = (0..3)
             .map(|_| TwoStepTestGym::new(device.clone(), false))
@@ -645,7 +645,7 @@ mod schedule_tests {
 
     #[test]
     fn explicit_rollout_device_supports_agent_and_caller_collection() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let learner = Device::flex().autodiff();
         let rollout = Device::cpu();
         let mut env = VectorizedGymWrapper::from(TwoStepTestGym::new(rollout.clone(), true));
@@ -726,7 +726,7 @@ mod schedule_tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = (0..3)
             .map(|_| TwoStepTestGym::new(device.clone(), false))
@@ -771,7 +771,7 @@ mod schedule_tests {
 
     #[test]
     fn shared_model_can_change_observation_rank() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         #[derive(Module, Debug)]
         struct FlattenModel;
 
@@ -976,7 +976,7 @@ mod schedule_tests {
 
     #[test]
     fn shared_models_preserve_boolean_observations_and_use_float_features() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         #[derive(Module, Debug)]
         struct BooleanTrunk;
 
@@ -1172,7 +1172,7 @@ mod schedule_tests {
 
     #[test]
     fn critic_requires_reward_dtype_and_preserves_observation_dtype() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let env: VectorizedGymWrapper<TwoStepTestGym, usize> =
             TwoStepTestGym::new(device.clone(), false).into();
@@ -1287,7 +1287,7 @@ mod schedule_tests {
 
     #[test]
     fn policy_surrogates_use_actor_dtype_with_mixed_reward_dtypes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
 
         for (actor_dtype, reward_dtype) in [(DType::F64, DType::F32), (DType::F32, DType::F64)] {
             for clipped in [true, false] {
@@ -1387,7 +1387,7 @@ mod schedule_tests {
 
     #[test]
     fn seeded_collection_and_training_are_repeatable() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut runs = Vec::new();
         for _ in 0..2 {
@@ -1451,7 +1451,7 @@ mod schedule_tests {
 
     #[test]
     fn truncation_uses_terminal_observations_and_preserves_reset_observations() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         #[derive(Module, Debug)]
         struct ObservationCritic {
             weight: Param<Tensor<1>>,
@@ -1761,7 +1761,7 @@ mod schedule_tests {
 
     #[test]
     fn collection_logs_report_fresh_rewards_and_completed_episodes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = vec![
             TwoStepTestGym::new(device.clone(), false),
@@ -1889,7 +1889,7 @@ mod schedule_tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::from(TwoStepTestGym::new(device.clone(), false));
         let mut logger = EpisodeLogger(Vec::new());
@@ -2028,7 +2028,7 @@ mod schedule_tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::from(ScriptedGym {
             device: device.clone(),
@@ -2099,7 +2099,7 @@ mod schedule_tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let build_env = || {
             VectorizedGymWrapper::new(vec![
@@ -2224,7 +2224,7 @@ mod schedule_tests {
 
     #[test]
     fn caller_rollout_discards_steps_after_failed_update() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let fail_next = Arc::new(AtomicBool::new(true));
         let time_steps = Arc::new(Mutex::new(Vec::new()));
@@ -2290,7 +2290,7 @@ mod schedule_tests {
 
     #[test]
     fn caller_rollout_discards_rollout_after_failed_learn() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let fail_next = Arc::new(AtomicBool::new(true));
         let time_steps = Arc::new(Mutex::new(Vec::new()));
@@ -2367,7 +2367,7 @@ mod schedule_tests {
 
     #[test]
     fn caller_collected_rollout_rejects_environment_count_changes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = vec![
             TwoStepTestGym::new(device.clone(), false),
@@ -2747,7 +2747,7 @@ mod schedule_tests {
 
     #[test]
     fn ppo_shared_network_trains_on_mixed_dtype_tuple_observations() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         device.seed(41);
 
@@ -2809,7 +2809,7 @@ mod schedule_tests {
 
     #[test]
     fn ppo_separate_network_trains_on_mixed_dtype_tuple_observations() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         device.seed(42);
 
@@ -2865,7 +2865,7 @@ mod schedule_tests {
     fn a2c_trains_on_mixed_dtype_tuple_observations() {
         use crate::agents::a2c::A2CAgent;
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         device.seed(43);
 

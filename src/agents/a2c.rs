@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn configuration_errors_are_a2c_specific() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::new(vec![
             FixedEnv::new(device.clone()),
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn public_agent_runs_one_full_rollout_update_and_forwards_actions() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::new(vec![
             FixedEnv::new(device.clone()),
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn invalid_gradient_clip_fails_when_training() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::from(FixedEnv::new(device.clone()));
         let mut models = SeparateModels::new(&device);
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn shared_configuration_runs_one_full_rollout_update() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::new(vec![
             FixedEnv::new(device.clone()),
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn caller_collected_rollout_rejects_environment_count_changes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::new(vec![
             FixedEnv::new(device.clone()),
@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn caller_collected_rollout_matches_learn() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let build_env = || {
             VectorizedGymWrapper::new(vec![

@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn transformed_expectation_preserves_weights_bounds_and_reparameterization() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let outputs = Tensor::<2>::zeros([4, 6], &device).require_grad();
         let distribution =
@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn corrected_log_density_keeps_the_reparameterized_mean_gradient() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let outputs = Tensor::<2>::zeros([1, 4], &device).require_grad();
         let distribution =
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn transforms_preserve_high_rank_and_scalar_events() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let distribution = TransformedDistribution::new(
             GaussianDistribution::<6>::new([2, 1, 2, 1, 2]).unwrap(),

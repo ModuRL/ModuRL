@@ -65,15 +65,21 @@ pub fn shuffle_with_device_rng<T>(values: &mut [T], device: &Device) -> Result<(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    // Flex shares its RNG across devices, so seeded checks must not interleave
-    // with random draws from the other tests in this module.
-    pub(crate) static RNG_LOCK: Mutex<()> = Mutex::new(());
+    static RNG_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Locks the random number generator that Flex shares across devices and test threads.
+    /// Every test in this crate that draws random values must hold the guard, including tests that only initialize model weights.
+    /// Otherwise, its draws can change the values that a seeded test expects.
+    /// A failed test does not prevent later tests from taking the lock.
+    pub(crate) fn lock_rng() -> MutexGuard<'static, ()> {
+        RNG_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn sample_is_inclusive() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         device.seed(42);
         let samples: Vec<_> = (0..256)
@@ -109,7 +115,7 @@ pub(crate) mod tests {
 
     #[test]
     fn shuffle_preserves_a_permutation() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let expected: Vec<u32> = (0..100).collect();
         let mut shuffled = expected.clone();
@@ -120,7 +126,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reseeding_reproduces_samples_and_shuffle() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let draw = || {
             device.seed(123);

@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn automatic_constructors_preserve_shapes_dtypes_and_gaussian_statistics() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         for dtype in [DType::F32, DType::F64] {
             for action_count in [1, 2, 4] {
@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn configured_distribution_preserves_multidimensional_actions_and_candidates() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let policy = ProbabilisticPolicyModel::new(
             zero_model(4, 12, &device, DType::F64),
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn categorical_candidates_have_integer_kind_and_independent_rank() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let policy = ProbabilisticPolicyModel::new(
             zero_model(2, 4, &device, DType::F64),
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn transformed_policy_preserves_bounds_and_parameter_gradients() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let policy = ProbabilisticPolicyModel::new(
             zero_model(2, 4, &device, DType::F64),
@@ -963,6 +963,7 @@ mod tests {
 
     #[test]
     fn probabilistic_policy_accepts_tuple_observations_directly() {
+        let _guard = crate::sampling::tests::lock_rng();
         #[derive(Module, Debug)]
         struct TuplePolicyModel {
             layer: Linear,

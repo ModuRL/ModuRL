@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn public_builder_and_agent_train_one_critic_every_update() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         for dtype in [DType::F32, DType::F64] {
             let device = Device::flex().autodiff();
             let mut actor = OnlineTarget::new(
@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn ddpg_act_for_training_uses_random_warmup_actions() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let actor = MLP::builder()
             .input_size(4)
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn ddpg_act_for_training_rejects_invalid_warmup_observations() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let actor = MLP::builder()
             .input_size(4)
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn ddpg_act_uses_policy_during_warmup() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let actor = MLP::builder()
             .input_size(4)
@@ -713,7 +713,7 @@ mod tests {
             }
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let env_device = device.clone().without_autodiff();
         let build_env = || {
