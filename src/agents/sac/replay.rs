@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn environment_count_is_enforced_before_and_after_first_insertion() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let sample = Tensor::<2, Int>::zeros([2, 1], (&device, DType::I64));
         let mut storage = SACReplayStorage::<Tensor<2, Int>, 2, Int>::builder()
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn native_observation_dtype_is_preserved_and_changes_do_not_overwrite_replay() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let sample = Tensor::<2, Int>::zeros([2, 1], (&device, DType::I64));
         let mut storage = SACReplayStorage::<Tensor<2, Int>, 2, Int>::builder()
@@ -452,7 +452,7 @@ mod tests {
 
     #[test]
     fn boolean_observations_and_terminal_overrides_keep_native_kind() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let sample = Tensor::<2, Bool>::zeros([2, 1], &device);
         let mut storage = SACReplayStorage::<Tensor<2, Bool>, 2, Int>::builder()
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn shape_validation_precedes_writes_and_float_experience_is_detached() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let sample = Tensor::<2>::zeros([2, 1], (&device, DType::F64));
         let mut storage = SACReplayStorage::<Tensor<2>, 2, Int>::builder()

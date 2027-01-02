@@ -868,7 +868,7 @@ mod tests {
             },
             Initializer::XavierUniform { gain: 1.0 },
         ] {
-            let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+            let _guard = crate::sampling::tests::lock_rng();
             let network = MLP::builder()
                 .input_size(4)
                 .output_size(2)
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn default_biases_are_uniform_and_orthogonal_biases_are_zero() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let network = MLP::builder()
             .input_size(4)

@@ -201,7 +201,7 @@ impl SACLogger for RecordingLogger {
 
 #[test]
 fn alpha_and_entropy_drift_losses_preserve_reference_gradients() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let log_alpha = Tensor::from_data([0.0f64], (&device, DType::F64)).require_grad();
     let random = Tensor::from_data([[-2.0f64]], (&device, DType::F64)).require_grad();
@@ -239,7 +239,7 @@ fn alpha_and_entropy_drift_losses_preserve_reference_gradients() {
 
 #[test]
 fn entropy_configuration_rejects_invalid_parameters() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     for alpha in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(
             SACEntropyConfiguration::fixed(alpha),
@@ -260,7 +260,7 @@ fn entropy_configuration_rejects_invalid_parameters() {
 
 #[test]
 fn categorical_bellman_targets_and_half_mse_preserve_f64() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let actor = LinearModel {
         weight: Param::from_tensor(Tensor::zeros([1, 2], (&device, DType::F64))),
@@ -350,7 +350,7 @@ fn categorical_bellman_targets_and_half_mse_preserve_f64() {
 
 #[test]
 fn agent_builder_rejects_invalid_sizes_ranges_and_dtype() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     for case in 0..13 {
         let critic_lrs = if case == 10 { vec![] } else { vec![0.1] };
@@ -417,7 +417,7 @@ fn agent_builder_rejects_invalid_sizes_ranges_and_dtype() {
 
 #[test]
 fn mismatched_critic_dtype_is_rejected_before_training_arithmetic() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut critics = vec![discrete_critic(&device, DType::F64)];
     let mut critic_opts = vec![sgd()];
@@ -471,7 +471,7 @@ fn mismatched_critic_dtype_is_rejected_before_training_arithmetic() {
 
 #[test]
 fn actor_update_changes_policy_without_updating_critics_or_targets() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let actor = linear_model(1, 2, 0.0, &device);
     let mut policy = ProbabilisticPolicyModel::new(actor, CategoricalDistribution);
@@ -547,7 +547,7 @@ fn actor_update_changes_policy_without_updating_critics_or_targets() {
 
 #[test]
 fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let environment_device = Device::flex();
     let device = environment_device.clone().autodiff();
     let mut environment = VectorizedGymWrapper::new(vec![
@@ -706,7 +706,7 @@ fn vector_collection_preserves_terminal_targets_warmup_schedules_and_logging() {
 
 #[test]
 fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut policy = ProbabilisticPolicyModel::new(
         linear_model(1, 2, 0.0, &device),
@@ -803,7 +803,7 @@ fn continuous_policy_uses_reparameterized_actions_and_detached_targets() {
 
 #[test]
 fn malformed_terminal_observations_return_errors_before_replay_insertion() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     for terminal_width in [0, 2] {
         let mut environment = VectorizedGymWrapper::from(EndingEnv {
@@ -852,7 +852,7 @@ fn malformed_terminal_observations_return_errors_before_replay_insertion() {
 
 #[test]
 fn caller_collected_steps_reject_length_mismatches_and_recover() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let env_device = Device::flex();
     let device = env_device.clone().autodiff();
     let mut env = VectorizedGymWrapper::new(vec![
@@ -931,7 +931,7 @@ fn caller_collected_steps_reject_length_mismatches_and_recover() {
 
 #[test]
 fn act_for_training_uses_random_warmup_actions() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let policy = ProbabilisticPolicyModel::new(
         linear_model(1, 2, 0.0, &device),
@@ -994,7 +994,7 @@ fn act_for_training_uses_random_warmup_actions() {
 
 #[test]
 fn act_uses_policy_during_warmup() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let policy = ProbabilisticPolicyModel::new(
         linear_model(1, 2, 0.0, &device),
@@ -1044,7 +1044,7 @@ fn act_uses_policy_during_warmup() {
 
 #[test]
 fn caller_collection_entropy_weight_is_one_after_warmup() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let environment_device = Device::flex();
     let device = environment_device.clone().autodiff();
     let mut environment = VectorizedGymWrapper::new(vec![
@@ -1114,7 +1114,7 @@ fn caller_collected_training_matches_learn() {
         }
     }
 
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let env_device = Device::flex();
     let device = env_device.clone().autodiff();
     let build_env = || {
@@ -1213,7 +1213,7 @@ fn caller_collected_training_matches_learn() {
 
 #[test]
 fn integer_and_boolean_observations_reach_user_models_without_casting() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut policy = ProbabilisticPolicyModel::new(
         IntegerModel {
@@ -1331,7 +1331,7 @@ fn integer_and_boolean_observations_reach_user_models_without_casting() {
 
 #[test]
 fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     type MixedObs = (Tensor<4, Int>, Tensor<2, Int>, Tensor<2>);
     type MixedItem = (Tensor<3, Int>, Tensor<1, Int>, Tensor<1>);
@@ -1515,7 +1515,7 @@ fn sac_trains_on_mixed_dtype_tuple_and_masked_observations() {
 
 #[test]
 fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     device.seed(42);
 
@@ -1610,7 +1610,7 @@ fn masked_sac_samples_legal_warmup_uniformly_and_rejects_all_masked_rows() {
 
 #[test]
 fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     device.seed(11);
 
@@ -1816,7 +1816,7 @@ fn masked_sac_updates_stay_finite_with_entropy_coefficient_above_one() {
 
 #[test]
 fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     device.seed(23);
 
@@ -1959,7 +1959,7 @@ fn masked_sac_default_target_entropy_uses_per_row_legal_action_counts() {
 
 #[test]
 fn sac_validates_borrowed_log_alpha_and_alpha_optimizer() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut env = VectorizedGymWrapper::from(EndingEnv {
         device: Device::flex(),
@@ -2095,7 +2095,7 @@ fn sac_validates_borrowed_log_alpha_and_alpha_optimizer() {
 
 #[test]
 fn sac_rejects_mismatched_online_target_before_mutating_models() {
-    let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+    let _guard = crate::sampling::tests::lock_rng();
     let device = Device::flex().autodiff();
     let mut env = VectorizedGymWrapper::from(EndingEnv {
         device: Device::flex(),

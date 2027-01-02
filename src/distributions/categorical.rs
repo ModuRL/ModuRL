@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn samples_preserve_dtype_shape_and_seeded_randomness() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         for dtype in [DType::F32, DType::F64] {
             let logits = Tensor::<2>::zeros([8, 3], (&device, dtype));

@@ -500,7 +500,7 @@ fn finite_limit(dtype: DType) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sampling::tests::RNG_LOCK;
+    use crate::sampling::tests::lock_rng;
     use burn::tensor::TensorData;
 
     #[test]
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn discrete_samples_indices_and_decodes_logits() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let space = Discrete::new(3).unwrap();
         let actions = space.sample_batch(128, &device).unwrap();
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn discrete_masked_batch_sampling_respects_legal_actions_and_falls_back() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         device.seed(7);
         let space = Discrete::new(4).unwrap();
@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn box_sampling_preserves_bounds_ranks_and_dtypes() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         for dtype in [DType::F32, DType::F64] {
             let low = Tensor::<3>::from_data([[[-2.0f64, 3.0], [7.0, -1.0]]], &device).cast(dtype);
@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn box_sampling_and_clipping_work_through_a_trait_object() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let space: Box<
             dyn ActionMap<
@@ -746,7 +746,7 @@ mod tests {
 
     #[test]
     fn reseeding_reproduces_space_samples() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let space = BoxSpace::<2>::new_unbounded([1, 3], &device);
         let discrete = Discrete::new(5).unwrap();
@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn empty_batches_preserve_rank() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         assert_eq!(
             Discrete::new(3)
@@ -777,7 +777,7 @@ mod tests {
 
     #[test]
     fn observation_and_action_roles_use_independent_ranks() {
-        let _guard = RNG_LOCK.lock().unwrap();
+        let _guard = lock_rng();
         let device = Device::flex();
         let observations: Box<dyn ObservationSpace<Batch = Tensor<4>>> = Box::new(
             BoxSpace::<4>::new_with_universal_bounds([1, 2, 3, 4], 0.0, 255.0, &device),

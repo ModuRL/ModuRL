@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn backpropagate_loss_rejects_invalid_gradient_clipping() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         for combined_loss in [false, true] {
             let mut actor =
@@ -932,7 +932,7 @@ mod tests {
 
     #[test]
     fn separate_validation_views_preserve_training_models_and_gradient_flow() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut actor =
             ProbabilisticPolicyModel::new(layer(&device), CategoricalDistribution).train();
@@ -1172,7 +1172,7 @@ mod tests {
 
     #[test]
     fn shared_agent_runs_collection_training_actions_and_observation_reset() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = vec![
             TwoStepTestGym::new(device.clone(), false),
@@ -1259,7 +1259,7 @@ mod tests {
 
     #[test]
     fn schedules_continue_across_learn_calls() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env: VectorizedGymWrapper<TwoStepTestGym, usize> = vec![
             TwoStepTestGym::new(device.clone(), false),
@@ -1351,7 +1351,7 @@ mod tests {
 
     #[test]
     fn failed_first_learn_does_not_fix_default_horizon() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let env = |count| -> VectorizedGymWrapper<TwoStepTestGym, usize> {
             (0..count)

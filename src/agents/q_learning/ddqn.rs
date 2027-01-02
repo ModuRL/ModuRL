@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn public_agent_runs_actions_collection_training_and_logging() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         for dtype in [DType::F32, DType::F64] {
             let device = Device::flex().autodiff();
             let env = VectorizedGymWrapper::new(vec![
@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn masked_logits_can_back_a_ddqn_q_network() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let model = MaskedLogits::new(network(&device, DType::F32));
         let mut agent = DDQNAgent::<_, _, std::convert::Infallible, ()>::builder()
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn public_agent_accepts_native_boolean_observations_with_extra_item_axes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let model = network(&device, DType::F64);
         let mut agent = DDQNAgent::<_, _, VectorizedGymError<Infallible>, ()>::builder()

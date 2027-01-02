@@ -317,6 +317,7 @@ mod tests {
 
     #[test]
     fn new_clones_target_and_polyak_interpolates() {
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut pair = OnlineTarget::new(make_mlp(&device));
         pair.polyak_update(0.5).unwrap();
@@ -338,6 +339,7 @@ mod tests {
 
     #[test]
     fn from_parts_rejects_mismatched_param_ids_and_devices() {
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let online = make_mlp(&device);
         let different = make_mlp(&device);
@@ -360,6 +362,7 @@ mod tests {
 
     #[test]
     fn polyak_update_returns_error_if_online_mut_replaced_with_different_model() {
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut pair = OnlineTarget::new(make_mlp(&device));
         *pair.online_mut() = make_mlp(&device);
@@ -374,6 +377,7 @@ mod tests {
         use crate::models::Forward;
         use burn::optim::SgdConfig;
 
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut pair = OnlineTarget::new(make_mlp(&device));
         let mut optimizer = SgdConfig::new().init();
@@ -435,6 +439,7 @@ mod tests {
 
     #[test]
     fn replace_online_resyncs_target_and_keeps_pair_valid() {
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut pair = OnlineTarget::new(make_mlp(&device));
         pair.replace_online(make_mlp(&device));

@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn native_integer_precision_truncation_and_ring_alignment_are_preserved() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let mut storage = integer_storage(&device);
         assert_eq!(storage.capacity(), 4);
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn boolean_observations_keep_high_rank_item_axes_and_terminal_overrides() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let sample = Tensor::<3, Bool>::zeros([1, 1, 2], &device);
         let mut storage = DeterministicReplayStorage::<Tensor<3, Bool>, 3>::new(
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn float_experience_is_detached_and_compute_dtype_is_preserved() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let storage_device = device.clone().without_autodiff();
         let sample = Tensor::<2>::zeros([1, 1], (&storage_device, DType::F64));
@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn invalid_transitions_do_not_overwrite_existing_rows() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let mut storage = integer_storage(&device);
         storage.insert(0, integer_transitions(&device)).unwrap();
@@ -633,7 +633,7 @@ mod tests {
 
     #[test]
     fn builder_rejects_invalid_shapes_dtypes_and_environment_alignment() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let sample = Tensor::<2, Int>::zeros([1, 1], (&device, DType::U64));
         let build = |expected_obs_shape, action_shape, dtype, environment_count| {

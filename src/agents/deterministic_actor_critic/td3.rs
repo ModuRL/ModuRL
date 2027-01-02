@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn builder_rejects_empty_ensembles_and_invalid_target_settings() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         type Critic = ScalarStateActionCritic<MLP>;
         let build = |critic_lrs: Vec<f64>, interval, noise, clip| {
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn td3_act_for_training_uses_random_warmup_actions() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let actor = MLP::builder()
             .input_size(4)
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn public_builder_trains_ensembles_and_delays_actor_and_targets() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         for dtype in [DType::F32, DType::F64] {
             let device = Device::flex().autodiff();
             let mut actor = OnlineTarget::new(

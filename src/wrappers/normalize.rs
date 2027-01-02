@@ -1243,6 +1243,7 @@ mod tests {
     fn statistics_and_model_files_are_not_interchangeable() {
         use burn::nn::LinearConfig;
 
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex();
         let model_path = temp_path("model");
         let statistics_path = temp_path("statistics");

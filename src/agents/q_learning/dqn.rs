@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn public_agent_runs_actions_collection_training_and_logging() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         for dtype in [DType::F32, DType::F64] {
             let device = Device::flex().autodiff();
             let env = VectorizedGymWrapper::new(vec![
@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn legal_action_mask_restricts_random_actions() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let model = MaskedLogits::new(network(&device, DType::F32));
         let mut agent = DQNAgent::<_, _, std::convert::Infallible, ()>::builder()
@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn caller_collected_training_matches_learn() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let build_env = || {
             VectorizedGymWrapper::new(vec![
@@ -483,7 +483,7 @@ mod tests {
 
         impl<const R: usize> QNetwork<Tensor<R>> for FailingQNetwork where Tensor<R>: ObservationBatch {}
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut env = VectorizedGymWrapper::new(vec![
@@ -558,7 +558,7 @@ mod tests {
         {
         }
 
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut env = VectorizedGymWrapper::new(vec![
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn caller_collected_steps_advance_the_epsilon_schedule() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let mut env = VectorizedGymWrapper::new(vec![
             FixedEnv::new(device.clone().without_autodiff()),
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn public_agent_accepts_native_boolean_observations_with_extra_item_axes() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
+        let _guard = crate::sampling::tests::lock_rng();
         let device = Device::flex().autodiff();
         let model = network(&device, DType::F64);
         let mut agent = DQNAgent::<_, _, VectorizedGymError<Infallible>, ()>::builder()
