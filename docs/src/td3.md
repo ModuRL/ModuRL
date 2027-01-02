@@ -38,9 +38,11 @@ Canonical TD3 uses two critics. Each critic owns its network and optimizer.
 Target networks are created automatically:
 
 ```rust,ignore
+use burn::optim::ModuleOptimizer;
 use modurl::agents::action_value_critic::ScalarStateActionCritic;
 
 let mut critics = Vec::new();
+let mut critic_optimizers = Vec::new();
 for _ in 0..2 {
     let online_critic = MLP::builder()
         .input_size(observation_size + action_size)
@@ -49,11 +51,8 @@ for _ in 0..2 {
         .activation(Relu)
         .options((&device, DTYPE))
         .build()?;
-    critics.push(ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(online_critic))
-        .optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-        .learning_rate(1e-3)
-        .build()?);
+    critics.push(OnlineTarget::new(ScalarStateActionCritic::new(online_critic)));
+    critic_optimizers.push(AdamWConfig::new().with_weight_decay(0.0).init());
 }
 ```
 
@@ -62,14 +61,12 @@ Their independent errors make the smaller target estimate useful.
 
 ## Configure the Three TD3 Safeguards
 
-Pass both critics and the TD3-specific update settings:
+Configure the agent and borrow the models and optimizers via `TD3Models`:
 
 ```rust,ignore
 let mut agent = TD3Agent::builder()
-    .online_actor(online_actor)
-    .actor_optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
     .actor_learning_rate(1e-3)
-    .critics(critics)
+    .critic_learning_rates(vec![1e-3, 1e-3])
     .action_space(action_space)
     .observation_space(observation_space)
     .gamma(0.99)
@@ -85,7 +82,13 @@ let mut agent = TD3Agent::builder()
     .logger(&mut grapher)
     .build()?;
 
-agent.learn(&mut env, TOTAL_TIMESTEPS)?;
+let models = TD3Models::builder()
+    .actor(&mut actor)
+    .actor_optimizer(&mut actor_optimizer)
+    .critics(&mut critics)
+    .critic_optimizers(&mut critic_optimizers)
+    .build();
+agent.learn(models, &mut env, TOTAL_TIMESTEPS)?;
 ```
 
 `target_policy_noise` is the standard deviation of Gaussian noise added to the
@@ -157,7 +160,7 @@ As with DDPG, `Agent::act` adds collection exploration noise. Evaluate the
 online actor with:
 
 ```rust,ignore
-let actions = agent.act_deterministic(&observations)?;
+let actions = agent.act_deterministic(actor.online(), &observations)?;
 ```
 
 Read [Understand a Deterministic Actor-Critic Training

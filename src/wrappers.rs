@@ -392,7 +392,10 @@ pub use observation::{
     MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
 };
 pub use reward::{ClipRewardGym, ClipRewardGymError};
-pub use rnd::{RndMultiGymConfigurationError, RndMultiGymError, RndMultiGymWrapper};
+pub use rnd::{
+    BoundRndMultiGym, RndModels, RndMultiGymConfigurationError, RndMultiGymError,
+    RndMultiGymWrapper,
+};
 pub use time_limit::{TimeLimitGym, TimeLimitGymConfigurationError};
 
 #[cfg(test)]

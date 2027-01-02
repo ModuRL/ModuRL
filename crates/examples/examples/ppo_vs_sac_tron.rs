@@ -221,21 +221,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     device.seed(42);
     let mut env = Tron::new(8, 42, device.clone());
     let optimizer = AdamWConfig::new().with_weight_decay(0.0);
-    let networks = SeparatePPONetwork::builder()
-        .actor_network(ProbabilisticPolicyModel::new(
-            mlp(4, 0.01, &device)?,
-            CategoricalDistribution,
-        ))
-        .critic_network(mlp(1, 1.0, &device)?)
-        .actor_optimizer(optimizer.init())
-        .critic_optimizer(optimizer.init())
+    let mut ppo_actor =
+        ProbabilisticPolicyModel::new(mlp(4, 0.01, &device)?, CategoricalDistribution);
+    let mut ppo_critic = mlp(1, 1.0, &device)?;
+    let mut ppo_actor_opt = optimizer.init();
+    let mut ppo_critic_opt = optimizer.init();
+    let ppo_config = SeparatePPOConfig::builder()
         .actor_learning_rate(3e-4)
         .critic_learning_rate(3e-4)
         .build()?;
     let mut ppo = PPOAgent::<_, _, _, TronError>::builder()
         .action_space(env.action_space(0))
         .observation_space(env.observation_space(0))
-        .network_info(networks)
+        .network_config(ppo_config)
         .batch_size(1024)
         .mini_batch_size(64)
         .num_epochs(4)
@@ -247,30 +245,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .vf_coef(0.5)
         .training_horizon(total_timesteps)
         .build()?;
-    let mut critics = Vec::new();
+    let mut sac_policy =
+        ProbabilisticPolicyModel::new(mlp(4, 0.01, &device)?, CategoricalDistribution);
+    let mut sac_policy_opt = optimizer.init();
+    let mut sac_critics = Vec::new();
+    let mut sac_critic_opts = Vec::new();
     for _ in 0..2 {
-        critics.push(
-            ActionValueCritic::builder()
-                .online_network(DiscreteVectorHeadCritic::new(mlp(4, 1.0, &device)?))
-                .optimizer(optimizer.init())
-                .learning_rate(3e-4)
-                .build()?,
-        );
+        sac_critics.push(OnlineTarget::new(DiscreteVectorHeadCritic::new(mlp(
+            4, 1.0, &device,
+        )?)));
+        sac_critic_opts.push(optimizer.init());
     }
-    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(
-        Param::from_tensor(Tensor::zeros([1], (&device, DType::F32))),
-        optimizer.init(),
-        3e-4,
-        |progress| (1.0 - progress) * 4.0_f64.ln(),
-    )?;
+    let mut sac_log_alpha = Param::from_tensor(Tensor::zeros([1], (&device, DType::F32)));
+    let mut sac_alpha_opt = optimizer.init();
+    let entropy = SACEntropyConfiguration::automatic_with_target_schedule(3e-4, |progress| {
+        (1.0 - progress) * 4.0_f64.ln()
+    })?;
     let mut sac = SACAgent::<_, _, _, TronError>::builder()
-        .policy(ProbabilisticPolicyModel::new(
-            mlp(4, 0.01, &device)?,
-            CategoricalDistribution,
-        ))
-        .actor_optimizer(optimizer.init())
-        .actor_learning_rate(3e-4)
-        .critics(critics)
+        .policy_learning_rate(3e-4)
+        .critic_learning_rates(vec![3e-4, 3e-4])
         .entropy_configuration(entropy)
         .action_space(env.action_space(1))
         .observation_space(env.observation_space(1))
@@ -285,8 +278,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut episodes, mut ppo_wins, mut sac_wins, mut draws, mut total_length) = (0, 0, 0, 0, 0);
     let started = std::time::Instant::now();
     for timestep in (0..total_timesteps).step_by(env.num_envs()) {
-        let ppo_t = ppo.act_for_training(&obs[0], &mut ())?;
-        let sac_t = sac.act_for_training(&obs[1], &mut ())?;
+        let ppo_t = ppo.act_for_training(&ppo_actor, &obs[0], &mut ())?;
+        let sac_t = sac.act_for_training(&sac_policy, &obs[1], &mut ())?;
         let mut steps = env
             .step(vec![
                 ppo_t.to_environment_actions()?,
@@ -319,8 +312,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let next = vec![ppo_step.observations.clone(), sac_step.observations.clone()];
-        ppo.learn_from_timesteps(&obs[0], ppo_t, ppo_step)?;
-        sac.learn_from_timesteps(&obs[1], sac_t, sac_step)?;
+        let ppo_models = SeparatePPOModels::builder()
+            .actor(&mut ppo_actor)
+            .actor_optimizer(&mut ppo_actor_opt)
+            .critic(&mut ppo_critic)
+            .critic_optimizer(&mut ppo_critic_opt)
+            .build();
+        ppo.learn_from_timesteps(ppo_models, &obs[0], ppo_t, ppo_step)?;
+        let sac_models = SACModels::builder()
+            .policy(&mut sac_policy)
+            .policy_optimizer(&mut sac_policy_opt)
+            .critics(&mut sac_critics)
+            .critic_optimizers(&mut sac_critic_opts)
+            .log_alpha(&mut sac_log_alpha)
+            .alpha_optimizer(&mut sac_alpha_opt)
+            .build();
+        sac.learn_from_timesteps(sac_models, &obs[1], sac_t, sac_step)?;
         obs = next;
     }
     println!("Training elapsed: {:.2?}", started.elapsed());

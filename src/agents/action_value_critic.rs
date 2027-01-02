@@ -1,19 +1,14 @@
 //! Action-value networks, optimization, target snapshots, and ensemble aggregation.
 
-use super::checked_learning_rate;
 use crate::{
     models::Forward,
     observation_batch::{ObservationBatch, ObservationBatchError},
-    parameter_schedule::{ParameterSchedule, ScheduleProgress},
     spaces::Shape,
 };
-use bon::bon;
 use burn::{
-    module::{Module, ModuleMapper, ModuleVisitor, Param},
-    optim::{GradientsParams, ModuleOptimizer},
+    module::{Module, ModuleMapper, ModuleVisitor},
     tensor::{DType, Device, Float, Int, Tensor, TensorReadError, kind::Basic},
 };
-use std::sync::Arc;
 
 /// Estimates action values (Q values) for replay actions and policy candidates.
 /// `O` is any [`ObservationBatch`] (tensors, tuples, or custom batches).
@@ -431,225 +426,6 @@ where
     }
 }
 
-/// Owns one independently optimized online critic and a detached target initialized by cloning.
-/// Online and target models share parameter IDs and initial values; optimizer updates leave the target snapshot unchanged.
-///
-/// ```
-/// use burn::{optim::AdamWConfig, tensor::Device};
-/// use modurl::{agents::action_value_critic::{ActionValueCritic, ScalarStateActionCritic}, models::MLP};
-/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// let device = Device::flex().autodiff();
-/// let model = MLP::builder()
-///     .input_size(5)
-///     .output_size(1)
-///     .hidden_layer_sizes(vec![16])
-///     .options(&device)
-///     .build()?;
-/// let mut critic = ActionValueCritic::builder()
-///     .online_network(ScalarStateActionCritic::new(model))
-///     .optimizer(AdamWConfig::new().init())
-///     .learning_rate(3e-4)
-///     .build()?;
-/// critic.polyak_update(0.005)?;
-/// critic.hard_update()?;
-/// # Ok(())
-/// # }
-/// ```
-pub struct ActionValueCritic<N: Module> {
-    online_network: N,
-    target_network: N,
-    optimizer: ModuleOptimizer,
-    learning_rate: f64,
-    learning_rate_schedule: Arc<dyn ParameterSchedule + Send + Sync>,
-}
-
-#[bon]
-impl<N: Module> ActionValueCritic<N> {
-    /// Returns the owned online model for parameter inspection and checkpoint snapshots.
-    pub fn online_network(&self) -> &N {
-        &self.online_network
-    }
-
-    /// Returns the last learning rate used for an online update, or the initial rate before any updates.
-    pub fn learning_rate(&self) -> f64 {
-        self.learning_rate
-    }
-
-    /// Owns the model and optimizer, enables online training, and clones the target snapshot.
-    /// Accepts a fixed rate or a schedule and rejects a nonpositive or non-finite initial rate.
-    #[builder]
-    pub fn new(
-        online_network: N,
-        #[builder(into)] optimizer: ModuleOptimizer,
-        #[builder(with = |schedule: impl ParameterSchedule + Send + Sync + 'static| Arc::new(schedule))]
-        learning_rate: Arc<dyn ParameterSchedule + Send + Sync>,
-    ) -> Result<Self, ActionValueCriticError> {
-        let initial_rate = checked_learning_rate(learning_rate.value(0.0))
-            .ok_or(ActionValueCriticError::InvalidLearningRate)?;
-
-        let online_network = online_network.train();
-        let target_network = online_network.clone().valid();
-
-        Ok(Self {
-            online_network,
-            target_network,
-            optimizer,
-            learning_rate: initial_rate,
-            learning_rate_schedule: learning_rate,
-        })
-    }
-
-    /// Backpropagates Float loss `[1]` from the online model and updates it at the scheduled rate.
-    /// Preserves parameter shapes, dtypes, devices, and IDs. The target snapshot is unchanged.
-    pub fn backward_step(
-        &mut self,
-        loss: &Tensor<1>,
-        progress: &ScheduleProgress,
-    ) -> Result<(), ActionValueCriticError> {
-        if loss.dims() != [1] {
-            return Err(ActionValueCriticError::ShapeMismatch {
-                expected: vec![1],
-                actual: loss.dims().to_vec(),
-            });
-        }
-
-        let learning_rate =
-            checked_learning_rate(progress.parameter(self.learning_rate_schedule.as_ref()))
-                .ok_or(ActionValueCriticError::InvalidLearningRate)?;
-        let gradients = GradientsParams::from_grads(loss.clone().backward(), &self.online_network);
-        self.online_network =
-            self.optimizer
-                .step(learning_rate, self.online_network.clone(), gradients);
-        self.learning_rate = learning_rate;
-        Ok(())
-    }
-
-    /// Copies online parameters into a detached target snapshot, preserving parameter IDs and layouts.
-    pub fn hard_update(&mut self) -> Result<(), ActionValueCriticError> {
-        self.target_network = self.online_network.clone().valid();
-        Ok(())
-    }
-
-    /// Updates rank-D target parameters to `tau * online + (1 - tau) * target`.
-    /// Preserves parameter IDs, shapes, dtypes, and devices. Rejects a non-finite tau or a value outside 0..=1.
-    pub fn polyak_update(&mut self, tau: f64) -> Result<(), ActionValueCriticError> {
-        if !tau.is_finite() || !(0.0..=1.0).contains(&tau) {
-            return Err(ActionValueCriticError::InvalidPolyakCoefficient { tau });
-        }
-        if tau == 0.0 {
-            return Ok(());
-        }
-        if tau == 1.0 {
-            return self.hard_update();
-        }
-        self.target_network =
-            interpolate_target_model(&self.online_network, self.target_network.clone(), tau);
-        Ok(())
-    }
-
-    /// Evaluates online observations `[batch_size, ...observation_shape]` and replay actions `[batch_size, ...action_shape]`.
-    /// Returns Float `[batch_size, 1]`, retaining critic gradients and the network's input dtype and device requirements.
-    pub fn online_replay_values<O: ObservationBatch, const A: usize, const C: usize>(
-        &self,
-        observations: &O,
-        actions: &Tensor<A, N::ActionKind>,
-    ) -> Result<Tensor<2>, N::Error>
-    where
-        N: ActionValueCriticNetwork<O, A, C>,
-    {
-        self.online_network.replay_values(observations, actions)
-    }
-
-    /// Evaluates observations and candidates `[batch_size, candidate_count, ...action_shape]` with the network's native input requirements.
-    /// Returns Float `[batch_size, candidate_count, 1]`, preserving action gradients and excluding critic-parameter gradients.
-    pub fn online_actor_values<O: ObservationBatch, const A: usize, const C: usize>(
-        &self,
-        observations: &O,
-        actions: &Tensor<C, N::ActionKind>,
-    ) -> Result<Tensor<3>, N::Error>
-    where
-        N: ActionValueCriticNetwork<O, A, C>,
-    {
-        self.online_network.actor_values(observations, actions)
-    }
-
-    /// Evaluates target observations and candidates `[batch_size, candidate_count, ...action_shape]` with the network's native input requirements.
-    /// Returns detached Float `[batch_size, candidate_count, 1]`; observations retain their documented batch and event axes.
-    pub fn target_policy_values<O: ObservationBatch, const A: usize, const C: usize>(
-        &self,
-        observations: &O,
-        actions: &Tensor<C, N::ActionKind>,
-    ) -> Result<Tensor<3>, N::Error>
-    where
-        N: ActionValueCriticNetwork<O, A, C>,
-    {
-        self.target_network
-            .policy_values(observations, actions)
-            .map(Tensor::detach)
-    }
-
-    /// Evaluates target observations and replay actions `[batch_size, ...action_shape]` with the network's native input requirements.
-    /// Returns detached Float `[batch_size, 1]`; observations retain their documented batch and event axes.
-    pub fn target_replay_values<O: ObservationBatch, const A: usize, const C: usize>(
-        &self,
-        observations: &O,
-        actions: &Tensor<A, N::ActionKind>,
-    ) -> Result<Tensor<2>, N::Error>
-    where
-        N: ActionValueCriticNetwork<O, A, C>,
-    {
-        self.target_network
-            .replay_values(observations, actions)
-            .map(Tensor::detach)
-    }
-}
-
-/// Updates a cloned target model with tau * online + (1 - tau) * target and disables target gradients.
-/// Parameter IDs, shapes, dtypes, and devices must match. Tau must be finite and in 0..=1.
-pub(crate) fn interpolate_target_model<N: Module>(online: &N, target: N, tau: f64) -> N {
-    if tau == 0.0 {
-        return target;
-    }
-    if tau == 1.0 {
-        return online.clone().valid();
-    }
-    let mut values = ActionValueParameterValues {
-        values: GradientsParams::new(),
-    };
-    online.visit(&mut values);
-    let mut mapper = ActionValueTargetUpdate {
-        values: values.values,
-        tau,
-    };
-    target.map(&mut mapper).valid()
-}
-
-struct ActionValueParameterValues {
-    values: GradientsParams,
-}
-
-impl ModuleVisitor for ActionValueParameterValues {
-    /// Stores detached rank-D online parameter values by ID, preserving shape, dtype, and device.
-    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
-        self.values.register(param.id, param.val().detach());
-    }
-}
-
-struct ActionValueTargetUpdate {
-    values: GradientsParams,
-    tau: f64,
-}
-
-impl ModuleMapper for ActionValueTargetUpdate {
-    /// Interpolates one rank-D target parameter, preserving ID, shape, dtype, and device.
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        let Some(online) = self.values.get::<D>(param.id) else {
-            unreachable!("cloned critic parameter IDs must match");
-        };
-        param.map(|target| online * self.tau + target.detach() * (1.0 - self.tau))
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionValueCriticAggregationMode {
     /// Uses the arithmetic mean of all critic values.
@@ -734,7 +510,11 @@ pub fn aggregate_critic_values<const D: usize, const S: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::optim::SgdConfig;
+    use crate::agents::online_target::OnlineTarget;
+    use burn::{
+        module::Param,
+        optim::{GradientsParams, SgdConfig},
+    };
     use std::convert::Infallible;
 
     #[derive(Module, Debug)]
@@ -843,15 +623,11 @@ mod tests {
     #[test]
     fn custom_action_value_critic_network_contract_is_supported() {
         let device = Device::flex().autodiff();
-        let mut critic = ActionValueCritic::builder()
-            .online_network(CustomNetwork {
-                weight: Param::from_tensor(Tensor::ones([2, 1], (&device, DType::F64))),
-                fail: false,
-            })
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.1)
-            .build()
-            .unwrap();
+        let mut critic = OnlineTarget::new(CustomNetwork {
+            weight: Param::from_tensor(Tensor::ones([2, 1], (&device, DType::F64))),
+            fail: false,
+        });
+        let mut optimizer = SgdConfig::new().init();
         let observations = Tensor::from_data([[2i64]], (&device, DType::I64));
         let actions = Tensor::from_data([[3.0f64]], (&device, DType::F64));
         let candidates =
@@ -859,7 +635,8 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .online_replay_values::<_, 2, 3>(&observations, &actions)
+                    .online()
+                    .replay_values(&observations, &actions)
                     .unwrap()
             ),
             [5.0]
@@ -867,45 +644,35 @@ mod tests {
         assert_eq!(
             numbers(
                 critic
-                    .target_policy_values::<_, 2, 3>(&observations, &candidates)
+                    .target()
+                    .policy_values(&observations, &candidates)
                     .unwrap()
             ),
             [5.0, 6.0]
         );
         let gradients = critic
-            .online_actor_values::<_, 2, 3>(&observations, &candidates)
+            .online()
+            .actor_values(&observations, &candidates)
             .unwrap()
             .sum()
             .backward();
         assert_eq!(numbers(candidates.grad(&gradients).unwrap()), [1.0, 1.0]);
-        assert!(
-            critic
-                .online_network()
-                .weight
-                .val()
-                .grad(&gradients)
-                .is_none()
-        );
+        assert!(critic.online().weight.val().grad(&gradients).is_none());
         let loss = critic
-            .online_replay_values::<_, 2, 3>(&observations, &actions)
+            .online()
+            .replay_values(&observations, &actions)
             .unwrap()
             .sum();
-        critic
-            .backward_step(&loss, &ScheduleProgress::new(None).unwrap())
-            .unwrap();
+        let gradients = GradientsParams::from_grads(loss.backward(), critic.online());
+        critic.step_optimizer(&mut optimizer, 0.1, gradients);
         assert_eq!(observations.dtype(), DType::I64);
 
-        let failing = ActionValueCritic::builder()
-            .online_network(CustomNetwork {
-                weight: Param::from_tensor(Tensor::ones([2, 1], &device)),
-                fail: true,
-            })
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.1)
-            .build()
-            .unwrap();
+        let failing = OnlineTarget::new(CustomNetwork {
+            weight: Param::from_tensor(Tensor::ones([2, 1], &device)),
+            fail: true,
+        });
         assert!(matches!(
-            failing.online_replay_values::<_, 2, 3>(&observations, &actions),
+            failing.online().replay_values(&observations, &actions),
             Err(CustomError)
         ));
     }
@@ -1074,125 +841,8 @@ mod tests {
     }
 
     #[test]
-    fn cloned_targets_are_independent_and_polyak_preserves_ids_and_dtypes() {
+    fn invalid_scalar_inputs_return_typed_errors() {
         let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
-        for dtype in [DType::F32, DType::F64] {
-            let model = sum_model(3, dtype);
-            let id = model.weight.id;
-            let device = model.weight.val().device();
-            let mut critic = ActionValueCritic::builder()
-                .online_network(ScalarStateActionCritic::new(model))
-                .optimizer(SgdConfig::new().init())
-                .learning_rate(0.5)
-                .build()
-                .unwrap();
-            assert_eq!(critic.target_network.module.weight.id, id);
-            assert!(!critic.target_network.module.weight.val().is_require_grad());
-            let observations = Tensor::<2>::ones([1, 2], (&device, dtype));
-            let actions = Tensor::ones([1, 1], (&device, dtype));
-            let loss = critic
-                .online_replay_values::<_, 2, 3>(&observations, &actions)
-                .unwrap()
-                .sum();
-            critic
-                .backward_step(&loss, &ScheduleProgress::new(None).unwrap())
-                .unwrap();
-            assert_eq!(critic.online_network.module.weight.id, id);
-            assert_eq!(numbers(critic.online_network.module.weight.val()), [0.5; 3]);
-            assert_eq!(numbers(critic.target_network.module.weight.val()), [1.0; 3]);
-            critic.polyak_update(0.25).unwrap();
-            let target = &critic.target_network.module.weight;
-            assert_eq!(target.id, id);
-            assert_eq!(target.val().dims(), [3, 1]);
-            assert_eq!(target.val().dtype(), dtype);
-            assert_eq!(target.val().device(), device);
-            assert_eq!(numbers(target.val()), [0.875; 3]);
-            assert!(!target.val().is_require_grad());
-            critic.polyak_update(0.0).unwrap();
-            assert_eq!(
-                numbers(critic.target_network.module.weight.val()),
-                [0.875; 3]
-            );
-            critic.polyak_update(1.0).unwrap();
-            assert_eq!(numbers(critic.target_network.module.weight.val()), [0.5; 3]);
-            let candidates = Tensor::ones([1, 2, 1], (&device, dtype)).require_grad();
-            let values = critic
-                .target_policy_values::<_, 2, 3>(&observations, &candidates)
-                .unwrap();
-            assert!(!values.is_require_grad());
-            assert_eq!(numbers(values), [1.5; 2]);
-            let values = critic
-                .target_replay_values::<_, 2, 3>(&observations, &actions)
-                .unwrap();
-            assert!(!values.is_require_grad());
-            assert_eq!(numbers(values), [1.5]);
-            let values = critic
-                .online_actor_values::<_, 2, 3>(&observations, &candidates)
-                .unwrap();
-            assert_eq!(
-                numbers(candidates.grad(&values.sum().backward()).unwrap()),
-                [0.5; 2]
-            );
-            assert!(matches!(
-                critic.backward_step(
-                    &Tensor::ones([2], &device),
-                    &ScheduleProgress::new(None).unwrap()
-                ),
-                Err(ActionValueCriticError::ShapeMismatch { .. })
-            ));
-            for tau in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
-                assert!(matches!(
-                    critic.polyak_update(tau),
-                    Err(ActionValueCriticError::InvalidPolyakCoefficient { .. })
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn scheduled_critic_rate_changes_the_update_and_rejects_invalid_values() {
-        let mut critic = ActionValueCritic::builder()
-            .online_network(sum_model(3, DType::F64))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(|progress: f64| {
-                if progress < 1.0 {
-                    2.5 * (1.0 - progress)
-                } else {
-                    f64::NAN
-                }
-            })
-            .build()
-            .unwrap();
-        assert_eq!(critic.learning_rate(), 2.5);
-        let mut progress = ScheduleProgress::new(Some(10)).unwrap();
-        progress.set_elapsed_steps(5);
-        let loss = critic.online_network().weight.val().sum();
-        critic.backward_step(&loss, &progress).unwrap();
-        assert_eq!(critic.learning_rate(), 1.25);
-        assert_eq!(numbers(critic.online_network().weight.val()), [-0.25; 3]);
-        progress.set_elapsed_steps(10);
-        let loss = critic.online_network().weight.val().sum();
-        assert!(matches!(
-            critic.backward_step(&loss, &progress),
-            Err(ActionValueCriticError::InvalidLearningRate)
-        ));
-        assert_eq!(critic.learning_rate(), 1.25);
-        assert_eq!(numbers(critic.online_network().weight.val()), [-0.25; 3]);
-    }
-
-    #[test]
-    fn invalid_configuration_and_scalar_inputs_return_typed_errors() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
-        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(matches!(
-                ActionValueCritic::builder()
-                    .online_network(sum_model(3, DType::F32))
-                    .optimizer(SgdConfig::new().init())
-                    .learning_rate(rate)
-                    .build(),
-                Err(ActionValueCriticError::InvalidLearningRate)
-            ));
-        }
         let model = sum_model(3, DType::F32);
         let device = model.weight.val().device();
         let critic = ScalarStateActionCritic::new(model);
@@ -1230,62 +880,6 @@ mod tests {
             ),
             Err(ActionValueCriticError::ShapeMismatch { .. })
         ));
-    }
-
-    #[test]
-    fn native_model_target_matches_before_and_after_online_initialization() {
-        let _guard = crate::sampling::tests::RNG_LOCK.lock().unwrap();
-        use crate::models::MLP;
-
-        let device = Device::flex().autodiff();
-        let model = MLP::builder()
-            .input_size(3)
-            .output_size(1)
-            .hidden_layer_sizes(vec![4])
-            .options(&device)
-            .build()
-            .unwrap();
-        let mut critic = ActionValueCritic::builder()
-            .online_network(ScalarStateActionCritic::new(model))
-            .optimizer(SgdConfig::new().init())
-            .learning_rate(0.01)
-            .build()
-            .unwrap();
-        let observations = Tensor::<2>::from_data([[1.0f32, 2.0]], &device);
-        let actions = Tensor::from_data([[3.0f32]], &device);
-        let initial_target = numbers(
-            critic
-                .target_replay_values::<_, 2, 3>(&observations, &actions)
-                .unwrap(),
-        );
-        let online = critic
-            .online_replay_values::<_, 2, 3>(&observations, &actions)
-            .unwrap();
-        assert_eq!(numbers(online.clone()), initial_target);
-        critic
-            .backward_step(&online.sum(), &ScheduleProgress::new(None).unwrap())
-            .unwrap();
-        assert_eq!(
-            numbers(
-                critic
-                    .target_replay_values::<_, 2, 3>(&observations, &actions)
-                    .unwrap()
-            ),
-            initial_target
-        );
-        critic.hard_update().unwrap();
-        assert_eq!(
-            numbers(
-                critic
-                    .target_replay_values::<_, 2, 3>(&observations, &actions)
-                    .unwrap()
-            ),
-            numbers(
-                critic
-                    .online_replay_values::<_, 2, 3>(&observations, &actions)
-                    .unwrap()
-            )
-        );
     }
 
     #[test]

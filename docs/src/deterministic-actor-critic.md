@@ -73,9 +73,9 @@ Use `act_deterministic` for evaluation without exploration noise.
 
 ## Match the Critic Contract
 
-DDPG requires one `ActionValueCritic` with an owned online network and optimizer.
-TD3 accepts a nonempty ensemble of these critics.
-The critic creates a detached target network automatically.
+DDPG borrows one `OnlineTarget` critic and its `ModuleOptimizer` via `DDPGModels`.
+TD3 borrows a nonempty slice of `OnlineTarget` critics and matching optimizers via `TD3Models`.
+`OnlineTarget::new(...)` creates a detached target network automatically.
 A scalar critic maps observations and actions to Q values `[batch_size, 1]`.
 Wrap an MLP with input width `observation_size + action_size` in `ScalarStateActionCritic`.
 The [DDPG chapter](./ddpg.md) shows this construction.

@@ -11,6 +11,12 @@ pub(crate) struct Ale {
     rgb_palette: Arc<[u32; 256]>,
 }
 
+// SAFETY: `Ale` uniquely owns its `AleInterface` allocation (`ale_new` / `ale_del`),
+// process-wide construction is serialized by `ALE_CONSTRUCTION`, and this headless
+// build has no SDL window/audio thread-local state. `Ale` is intentionally `!Sync`
+// so only one thread accesses an instance at a time.
+unsafe impl Send for Ale {}
+
 impl Ale {
     pub(crate) fn new() -> Self {
         // SAFETY: ALE_new takes no borrowed pointers and returns an owned interface, checked below.
@@ -126,7 +132,7 @@ impl Ale {
         crate::rgb_frame::snapshot(pixels, self.rgb_palette.clone())
     }
 
-    #[cfg(any(feature = "rendering", test))]
+    #[cfg(test)]
     pub(crate) fn get_screen_rgb(&self, screen_data: &mut [u8]) {
         assert!(screen_data.len() >= self.screen_width() * self.screen_height() * 3);
         // SAFETY: `self.ptr` remains valid for `self`'s lifetime. In the pinned ALE revision, this

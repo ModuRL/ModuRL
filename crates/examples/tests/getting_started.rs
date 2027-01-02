@@ -41,16 +41,13 @@ fn getting_started_program_trains_one_rollout() {
         .expect("failed to build critic network");
 
     let optimizer_config = AdamWConfig::new();
-    let actor_optimizer = optimizer_config.init();
-    let critic_optimizer = optimizer_config.init();
+    let mut actor_optimizer = optimizer_config.init();
+    let mut critic_optimizer = optimizer_config.init();
 
-    let policy = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut actor = ProbabilisticPolicyModel::new(actor_network, CategoricalDistribution);
+    let mut critic = critic_network;
 
-    let network_info = SeparatePPONetwork::builder()
-        .actor_network(policy)
-        .critic_network(critic_network)
-        .actor_optimizer(actor_optimizer)
-        .critic_optimizer(critic_optimizer)
+    let network_config = SeparatePPOConfig::builder()
         .actor_learning_rate(3e-4)
         .critic_learning_rate(3e-4)
         .build()
@@ -59,7 +56,7 @@ fn getting_started_program_trains_one_rollout() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(network_info)
+        .network_config(network_config)
         .batch_size(1024)
         .mini_batch_size(64)
         .clip_range(ConstantSchedule::new(0.2))
@@ -67,6 +64,14 @@ fn getting_started_program_trains_one_rollout() {
         .build()
         .unwrap();
 
-    agent.learn(&mut env, 1024).expect("PPO learning failed");
+    let models = SeparatePPOModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent
+        .learn(models, &mut env, 1024)
+        .expect("PPO learning failed");
     println!("Training complete.");
 }

@@ -14,8 +14,6 @@ version:
 let mut agent = DDQNAgent::builder()
     .action_space(Discrete::new(2).unwrap())
     .observation_space(observation_space)
-    .online_q_network(online_q_network)
-    .optimizer(optimizer)
     .learning_rate(2.5e-4)
     .replay_capacity(10_000)
     .batch_size(128)
@@ -30,7 +28,13 @@ let mut agent = DDQNAgent::builder()
     .build()
     .expect("DDQN configuration should be valid");
 
-agent.learn(&mut env, 500_000).expect("DDQN learning failed");
+let models = QModels::builder()
+    .network(&mut q_network)
+    .optimizer(&mut optimizer)
+    .build();
+agent
+    .learn(models, &mut env, 500_000)
+    .expect("DDQN learning failed");
 ```
 
 `DDQNAgent` has the same configuration validation as `DQNAgent`: the replay

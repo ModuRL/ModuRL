@@ -17,13 +17,15 @@ use burn::{
     tensor::{DType, Device},
 };
 use modurl::prelude::*;
+#[cfg(feature = "rendering")]
+use modurl_ale::{EpisodeRenderer, EpisodeViewerMultiGym};
 
 mod support;
-use support::{
-    atari::{self, make_atari_env},
-    graphers::OnPolicyGrapher,
-    nature_cnn::NatureCnn,
-};
+#[cfg(not(feature = "rendering"))]
+use support::atari::make_atari_env;
+#[cfg(feature = "rendering")]
+use support::atari::make_captured_atari_env;
+use support::{graphers::OnPolicyGrapher, nature_cnn::NatureCnn};
 
 const NUM_ENVS: usize = 8;
 const NUM_STEPS: usize = 128;
@@ -72,57 +74,53 @@ fn main() {
     // boundary instead of synchronizing each frame and action separately.
     let environment_device = Device::flex();
 
-    // Load one environment on the main thread to discover the ROM's minimal
-    // action set. Worker environments are constructed inside their own threads
-    // because ALE instances are intentionally not Send.
-    let action_space = {
-        let probe_env = make_atari_env(rom_path.clone(), SEED, MAX_EPISODE_FRAMES, false);
-        probe_env.action_space()
-    };
+    #[cfg(feature = "rendering")]
+    let (viewer, capture_handle) =
+        EpisodeRenderer::new("Atari PPO", 160, 210, 15.0).expect("failed to open Atari viewer");
 
-    #[cfg(feature = "multithreading")]
-    let envs = {
-        let constructors: Vec<_> = (0..NUM_ENVS)
-            .map(|seed| {
-                let rom_path = rom_path.clone();
-                move || make_atari_env(rom_path, seed as i32 + SEED, MAX_EPISODE_FRAMES, false)
-            })
-            .collect();
-        let observation_space = atari::FrameObservationSpace;
-        MultithreadedVectorizedGymWrapper::new(
-            constructors,
-            observation_space,
-            action_space.clone(),
-        )
-        .unwrap()
-    };
-
-    #[cfg(not(feature = "multithreading"))]
-    let envs = VectorizedGymWrapper::new(
-        (0..NUM_ENVS)
-            .map(|seed| {
-                make_atari_env(
+    let env_list: Vec<_> = (0..NUM_ENVS)
+        .map(|seed| {
+            #[cfg(feature = "rendering")]
+            {
+                make_captured_atari_env(
                     rom_path.clone(),
                     seed as i32 + SEED,
                     MAX_EPISODE_FRAMES,
-                    false,
+                    capture_handle.clone(),
                 )
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
+            }
+            #[cfg(not(feature = "rendering"))]
+            {
+                make_atari_env(rom_path.clone(), seed as i32 + SEED, MAX_EPISODE_FRAMES)
+            }
+        })
+        .collect();
+
+    #[cfg(feature = "multithreading")]
+    let envs = WorkStealingVectorizedGymWrapper::new(env_list).unwrap();
+
+    #[cfg(not(feature = "multithreading"))]
+    let envs = VectorizedGymWrapper::new(env_list).unwrap();
+
+    #[cfg(feature = "rendering")]
+    let envs = EpisodeViewerMultiGym::new(envs, viewer);
+
     let mut envs = DeviceMultiGymWrapper::new(envs, environment_device, device.clone());
+    let action_space = envs.action_space();
     let observation_space = envs.observation_space();
-    let cnn = NatureCnn::new(&device, true).expect("failed to build Nature CNN");
-    let actor = MLP::builder()
-        .input_size(512)
-        .output_size(action_space.get_possible_values())
-        .hidden_layer_sizes(vec![])
-        .output_initializer(Initializer::Orthogonal { gain: 0.01 })
-        .options((&device, DType::F32))
-        .build()
-        .unwrap();
-    let critic = MLP::builder()
+    let mut cnn = NatureCnn::new(&device, true).expect("failed to build Nature CNN");
+    let mut actor = ProbabilisticPolicyModel::new(
+        MLP::builder()
+            .input_size(512)
+            .output_size(action_space.get_possible_values())
+            .hidden_layer_sizes(vec![])
+            .output_initializer(Initializer::Orthogonal { gain: 0.01 })
+            .options((&device, DType::F32))
+            .build()
+            .unwrap(),
+        CategoricalDistribution,
+    );
+    let mut critic = MLP::builder()
         .input_size(512)
         .output_size(1)
         .hidden_layer_sizes(vec![])
@@ -130,7 +128,7 @@ fn main() {
         .options((&device, DType::F32))
         .build()
         .unwrap();
-    let optimizer = AdamWConfig::new()
+    let mut optimizer = AdamWConfig::new()
         .with_beta_1(ADAM_BETA1 as f32)
         .with_beta_2(ADAM_BETA2 as f32)
         .with_epsilon(ADAM_EPSILON as f32)
@@ -146,14 +144,7 @@ fn main() {
         LEARNING_RATE * fraction
     };
 
-    let networks = SharedPPONetwork::builder()
-        .shared_network(cnn)
-        .actor_head(ProbabilisticPolicyModel::new(
-            actor,
-            CategoricalDistribution,
-        ))
-        .critic_head(critic)
-        .optimizer(optimizer)
+    let network_config = SharedPPOConfig::builder()
         .learning_rate(learning_rate)
         .build()
         .unwrap();
@@ -171,7 +162,7 @@ fn main() {
     let mut agent = PPOAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .network_info(networks)
+        .network_config(network_config)
         .clipped(true)
         .batch_size(BATCH_SIZE)
         .mini_batch_size(BATCH_SIZE / NUM_MINIBATCHES)
@@ -200,15 +191,19 @@ fn main() {
         // PPO can only stop after a complete rollout. Save the first fully
         // trained model at or beyond each nominal checkpoint boundary.
         let trained_checkpoint = checkpoint_timestep.div_ceil(BATCH_SIZE) * BATCH_SIZE;
+        let models = SharedPPOModels::builder()
+            .shared(&mut cnn)
+            .actor(&mut actor)
+            .critic(&mut critic)
+            .optimizer(&mut optimizer)
+            .build();
         agent
-            .learn(&mut envs, trained_checkpoint - trained_timesteps)
+            .learn(models, &mut envs, trained_checkpoint - trained_timesteps)
             .expect("PPO training failed");
         trained_timesteps = trained_checkpoint;
 
         let checkpoint_path = checkpoint_dir.join(format!("{game_name}-{checkpoint_timestep}.bpk"));
-        agent
-            .network()
-            .models()
+        (cnn.clone(), actor.clone(), critic.clone())
             .save_file(&checkpoint_path)
             .expect("failed to save Atari checkpoint");
         println!(
@@ -218,15 +213,19 @@ fn main() {
         );
     }
 
+    let models = SharedPPOModels::builder()
+        .shared(&mut cnn)
+        .actor(&mut actor)
+        .critic(&mut critic)
+        .optimizer(&mut optimizer)
+        .build();
     agent
-        .learn(&mut envs, TRAINING_TIMESTEPS - trained_timesteps)
+        .learn(models, &mut envs, TRAINING_TIMESTEPS - trained_timesteps)
         .expect("PPO training failed");
 
     let final_checkpoint_path =
         checkpoint_dir.join(format!("{game_name}-{REQUESTED_TIMESTEPS}.bpk"));
-    agent
-        .network()
-        .models()
+    (cnn, actor, critic)
         .save_file(&final_checkpoint_path)
         .expect("failed to save final Atari checkpoint");
     println!(

@@ -37,33 +37,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .product();
     let action_size = action_space.shape().as_leaf().unwrap().iter().product();
-    let online_actor = MLP::builder()
-        .input_size(observation_size)
-        .output_size(action_size)
-        .hidden_layer_sizes(vec![64, 64])
-        .activation(Relu)
-        .output_activation(Tanh)
-        .options((&device, DTYPE))
-        .build()?;
-    let online_critic = MLP::builder()
-        .input_size(observation_size + action_size)
-        .output_size(1)
-        .hidden_layer_sizes(vec![64, 64])
-        .activation(Relu)
-        .options((&device, DTYPE))
-        .build()?;
-    let critic = ActionValueCritic::builder()
-        .online_network(ScalarStateActionCritic::new(online_critic))
-        .optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
-        .learning_rate(1e-3)
-        .build()?;
+    let mut actor = OnlineTarget::new(
+        MLP::builder()
+            .input_size(observation_size)
+            .output_size(action_size)
+            .hidden_layer_sizes(vec![64, 64])
+            .activation(Relu)
+            .output_activation(Tanh)
+            .options((&device, DTYPE))
+            .build()?,
+    );
+    let mut actor_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
+    let mut critic = OnlineTarget::new(ScalarStateActionCritic::new(
+        MLP::builder()
+            .input_size(observation_size + action_size)
+            .output_size(1)
+            .hidden_layer_sizes(vec![64, 64])
+            .activation(Relu)
+            .options((&device, DTYPE))
+            .build()?,
+    ));
+    let mut critic_optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
     let mut grapher = DeterministicActorCriticGrapher::new();
     let mut agent = DDPGAgent::builder()
         .dtype(DTYPE)
-        .online_actor(online_actor)
-        .actor_optimizer(AdamWConfig::new().with_weight_decay(0.0).init())
         .actor_learning_rate(1e-4)
-        .critic(critic)
+        .critic_learning_rate(1e-3)
         .action_space(action_space)
         .observation_space(observation_space)
         .gamma(0.99)
@@ -75,7 +74,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .training_horizon(TOTAL_TIMESTEPS)
         .logger(&mut grapher)
         .build()?;
-    agent.learn(&mut env, TOTAL_TIMESTEPS)?;
+    let models = DDPGModels::builder()
+        .actor(&mut actor)
+        .actor_optimizer(&mut actor_optimizer)
+        .critic(&mut critic)
+        .critic_optimizer(&mut critic_optimizer)
+        .build();
+    agent.learn(models, &mut env, TOTAL_TIMESTEPS)?;
     grapher.display();
     Ok(())
 }

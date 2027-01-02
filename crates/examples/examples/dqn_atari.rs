@@ -95,28 +95,20 @@ fn main() {
     device.seed(SEED as u64);
     let envs = VectorizedGymWrapper::new(
         (0..NUM_ENVS)
-            .map(|index| {
-                make_atari_env(
-                    rom_path.clone(),
-                    SEED + index as i32,
-                    MAX_EPISODE_FRAMES,
-                    false,
-                )
-            })
+            .map(|index| make_atari_env(rom_path.clone(), SEED + index as i32, MAX_EPISODE_FRAMES))
             .collect(),
     )
     .unwrap();
     let mut envs = DeviceMultiGymWrapper::new(envs, Device::flex(), device.clone());
     let action_space = envs.action_space();
     let observation_space = envs.observation_space();
-    let online_q_network = AtariQNetwork::new(action_space.get_possible_values(), &device).unwrap();
-    let optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
+    let mut q_network =
+        OnlineTarget::new(AtariQNetwork::new(action_space.get_possible_values(), &device).unwrap());
+    let mut optimizer = AdamWConfig::new().with_weight_decay(0.0).init();
     let mut grapher = DQNGrapher::atari();
     let mut agent = DQNAgent::builder()
         .action_space(action_space)
         .observation_space(observation_space)
-        .online_q_network(online_q_network)
-        .optimizer(optimizer)
         .learning_rate(LEARNING_RATE)
         .replay_capacity(REPLAY_CAPACITY)
         .batch_size(BATCH_SIZE)
@@ -137,6 +129,10 @@ fn main() {
     println!(
         "training CleanRL-style DQN for {TRAINING_TIMESTEPS} transitions across {NUM_ENVS} environments"
     );
-    agent.learn(&mut envs, TRAINING_TIMESTEPS).unwrap();
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent.learn(models, &mut envs, TRAINING_TIMESTEPS).unwrap();
     grapher.display();
 }

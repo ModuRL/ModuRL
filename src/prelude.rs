@@ -11,35 +11,37 @@ pub use crate::agents::{
     Agent, ToEnvironmentActions,
     a2c::{
         A2CAgent, A2CCollectionLogEntry, A2CConfigurationError, A2CEpisodeLogEntry, A2CError,
-        A2CLogEntry, A2CLogger, A2CNetworkInfo, SeparateA2CNetwork, SharedA2CNetwork,
+        A2CLogEntry, A2CLogger,
     },
     action_value_critic::{
-        ActionValueCritic, ActionValueCriticAggregationMode, ActionValueCriticError,
-        ActionValueCriticNetwork, DiscreteVectorHeadCritic, ScalarStateActionCritic,
+        ActionValueCriticAggregationMode, ActionValueCriticError, ActionValueCriticNetwork,
+        DiscreteVectorHeadCritic, ScalarStateActionCritic,
     },
     deterministic_actor_critic::{
         DeterministicActorCriticCollectionLogEntry, DeterministicActorCriticConfigurationError,
         DeterministicActorCriticEpisodeLogEntry, DeterministicActorCriticError,
         DeterministicActorCriticLogEntry, DeterministicActorCriticModelGroup,
         DeterministicActorCriticModelTypes,
-        ddpg::{DDPGAgent, DDPGLogger},
-        td3::{TD3Agent, TD3Logger},
+        ddpg::{DDPGAgent, DDPGLogger, DDPGModels},
+        td3::{TD3Agent, TD3Logger, TD3Models},
     },
+    online_target::{OnlineTarget, OnlineTargetError},
     ppo::{
         PPOAgent, PPOCollectionLogEntry, PPOConfigurationError, PPOEpisodeLogEntry, PPOError,
         PPOLogEntry, PPOLogger, PPOModelGroup, PPOModelTypes, PPONetwork, PPONetworkError,
-        PolicySamples, SeparatePPONetwork, SharedPPONetwork,
+        PolicySamples, SeparatePPOConfig, SeparatePPOModels, SharedPPOActModels, SharedPPOConfig,
+        SharedPPOModels,
     },
     q_learning::{
         QAgentError, QCollectionLogEntry, QEpisodeLogEntry, QLearningConfigurationError,
-        QLearningReplayError, QLogEntry, QNetwork,
+        QLearningReplayError, QLogEntry, QModels, QNetwork,
         ddqn::{DDQNAgent, DDQNLogger},
         dqn::{DQNAgent, DQNLogger},
     },
     sac::{
         SACAgent, SACCollectionLogEntry, SACConfigurationError, SACEntropyConfiguration,
         SACEpisodeLogEntry, SACError, SACLogEntry, SACLogger, SACModelGroup, SACModelTypes,
-        SACPolicy, SACPolicyModel, SACReplayError,
+        SACModels, SACPolicy, SACPolicyModel, SACReplayError,
     },
 };
 pub use crate::distributions::{
@@ -79,14 +81,14 @@ pub use crate::spaces::{
 };
 pub use crate::tensor_rank::{NextRank, PrevRank, TensorBatchTypes};
 pub use crate::wrappers::{
-    ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
+    BoundRndMultiGym, ClipRewardGym, ClipRewardGymError, DeviceMultiGymWrapper, EpisodeStatistics,
     EpisodeStatisticsInfo, FrameStackGym, FrameStackGymConfigurationError, FrameStackGymError,
     InputMapMultiGymWrapper, MaxAndSkipGym, MaxAndSkipGymConfigurationError, MaxAndSkipGymError,
     NormalizeObservationGym, NormalizeObservationGymConfigurationError,
     NormalizeObservationGymError, NormalizeObservationGymState, NormalizeRewardGym,
     NormalizeRewardGymConfigurationError, NormalizeRewardGymState, OutputMapMultiGymWrapper,
-    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RndMultiGymConfigurationError,
-    RndMultiGymError, RndMultiGymWrapper, RunningMeanStd, RunningMeanStdError,
-    TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
+    RawRewardInfo, RecordEpisodeStatisticsGym, RecordRawRewardGym, RndModels,
+    RndMultiGymConfigurationError, RndMultiGymError, RndMultiGymWrapper, RunningMeanStd,
+    RunningMeanStdError, TensorMapMultiGymError, TimeLimitGym, TimeLimitGymConfigurationError,
 };
 pub use crate::{ClipGradientsError, clip_gradients};

@@ -106,20 +106,17 @@ fn ppo_training_is_device_deterministic() {
                 .build()
                 .unwrap()
         };
-        let networks = SeparatePPONetwork::builder()
-            .actor_network(ProbabilisticPolicyModel::new(
-                model(2),
-                CategoricalDistribution,
-            ))
-            .critic_network(model(1))
-            .actor_optimizer(AdamWConfig::new().init())
-            .critic_optimizer(AdamWConfig::new().init())
+        let mut actor = ProbabilisticPolicyModel::new(model(2), CategoricalDistribution);
+        let mut critic = model(1);
+        let mut actor_optimizer = AdamWConfig::new().init();
+        let mut critic_optimizer = AdamWConfig::new().init();
+        let network_config = SeparatePPOConfig::builder()
             .actor_learning_rate(3e-4)
             .critic_learning_rate(3e-4)
             .build()
             .unwrap();
         let mut agent = PPOAgent::builder()
-            .network_info(networks)
+            .network_config(network_config)
             .action_space(env.action_space())
             .observation_space(env.observation_space())
             .batch_size(16)
@@ -128,11 +125,17 @@ fn ppo_training_is_device_deterministic() {
             .training_horizon(32)
             .build()
             .unwrap();
-        agent.learn(&mut env, 32).unwrap();
+        let models = SeparatePPOModels::builder()
+            .actor(&mut actor)
+            .actor_optimizer(&mut actor_optimizer)
+            .critic(&mut critic)
+            .critic_optimizer(&mut critic_optimizer)
+            .build();
+        agent.learn(models, &mut env, 32).unwrap();
         let mut observations = env.reset().unwrap();
         let mut actions = Vec::new();
         for _ in 0..25 {
-            let action = agent.act(&observations, &mut ()).unwrap();
+            let action = agent.act(&actor, &observations, &mut ()).unwrap();
             actions.push(action.clone().into_data());
             observations = env.step(action).unwrap().observations;
         }

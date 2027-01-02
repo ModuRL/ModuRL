@@ -19,7 +19,7 @@ use burn::{
 use modurl::prelude::*;
 
 mod support;
-use support::{atari::make_atari_env, nature_cnn::NatureCnn};
+use support::{atari::make_live_rendered_atari_env, nature_cnn::NatureCnn};
 
 const SEED: i32 = 1;
 const FRAME_SKIP: usize = 4;
@@ -47,7 +47,7 @@ fn main() {
     let device = device.autodiff();
     device.seed(SEED as u64);
 
-    let mut gym = make_atari_env(rom_path, SEED, MAX_EPISODE_FRAMES, true);
+    let mut gym = make_live_rendered_atari_env(rom_path, SEED, MAX_EPISODE_FRAMES);
     let action_space = gym.action_space();
     let action_count = action_space.get_possible_values();
 

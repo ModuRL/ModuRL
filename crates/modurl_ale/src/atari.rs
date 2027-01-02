@@ -116,9 +116,9 @@ pub struct AtariInfo {
 /// {}
 /// requires_rgb_rank::<AtariGym<Ram>>();
 /// ```
-/// Actions are Int [1] indices into the ROM's minimal action set. The environment remains thread-affine.
+/// Actions are Int [1] indices into the ROM's minimal action set. The environment is `Send` (and
+/// not `Sync`), so uniquely owned instances can move between worker threads.
 pub struct AtariGym<M: AtariObservationMode = RgbScreen> {
-    _not_send_sync: PhantomData<*const ()>,
     mode: PhantomData<M>,
     ale: Ale,
     action_space: Discrete,
@@ -126,12 +126,6 @@ pub struct AtariGym<M: AtariObservationMode = RgbScreen> {
     frame_skip: usize,
     lives: u32,
     buffer_bytes: Vec<u8>,
-    #[cfg(feature = "rendering")]
-    renderer: Option<crate::renderer::Renderer>,
-    #[cfg(feature = "rendering")]
-    render_every: usize,
-    #[cfg(feature = "rendering")]
-    timesteps: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,11 +138,6 @@ pub enum AtariGymError {
     Tensor(#[from] TensorReadError),
     #[error("repeat_action_probability must be finite and in 0..=1")]
     InvalidRepeatActionProbability,
-    #[error("render_every must be nonzero")]
-    ZeroRenderInterval,
-    #[cfg(feature = "rendering")]
-    #[error("Atari rendering failed: {0}")]
-    Rendering(#[from] minifb::Error),
     #[error("Atari action must have shape [1], got {0:?}")]
     ActionShape(Vec<usize>),
     #[error("Atari actions must use CPU Flex")]
@@ -163,18 +152,12 @@ pub enum AtariGymError {
 impl<M: AtariObservationMode> AtariGym<M> {
     /// Loads a supplied ROM and fixes the observation layout from mode M.
     /// Creates CPU U8 observations and a discrete minimal-action space. No ROMs are downloaded.
-    /// Rejects unreadable or undersized ROMs and invalid sticky-action or rendering settings before loading the ROM.
+    /// Rejects unreadable or undersized ROMs and invalid sticky-action settings before loading the ROM.
     #[builder]
     pub fn new<const D: usize, const B: usize>(
         rom_path: PathBuf,
         random_seed: Option<i32>,
         #[builder(default = 0.25)] repeat_action_probability: f32,
-        #[cfg(feature = "rendering")]
-        #[builder(default = false)]
-        render: bool,
-        #[cfg(feature = "rendering")]
-        #[builder(default = 4)]
-        render_every: usize,
     ) -> Result<Self, AtariGymError>
     where
         M: AtariObservationMode<
@@ -192,10 +175,6 @@ impl<M: AtariObservationMode> AtariGym<M> {
             || !(0.0..=1.0).contains(&repeat_action_probability)
         {
             return Err(AtariGymError::InvalidRepeatActionProbability);
-        }
-        #[cfg(feature = "rendering")]
-        if render_every == 0 {
-            return Err(AtariGymError::ZeroRenderInterval);
         }
         validate_rom(&rom_path)?;
         let c_path = path_to_cstring(&rom_path)?;
@@ -224,29 +203,13 @@ impl<M: AtariObservationMode> AtariGym<M> {
         };
         let observation_len = shape.iter().product();
         Ok(Self {
-            _not_send_sync: PhantomData,
             mode: PhantomData,
             lives,
-            #[cfg(feature = "rendering")]
-            renderer: if render {
-                Some(crate::renderer::Renderer::new(
-                    ale.screen_width(),
-                    ale.screen_height(),
-                    "Atari Gym Renderer",
-                    true,
-                )?)
-            } else {
-                None
-            },
             ale,
             action_space,
             observation_space: AtariObservationSpace::new(shape),
             frame_skip: 1,
             buffer_bytes: vec![0; observation_len],
-            #[cfg(feature = "rendering")]
-            render_every,
-            #[cfg(feature = "rendering")]
-            timesteps: 0,
         })
     }
 }
@@ -271,24 +234,6 @@ impl<M: AtariObservationMode> AtariGym<M> {
 
     pub fn minimal_action_set(&mut self) -> Vec<i32> {
         self.ale.minimal_action_set().to_vec()
-    }
-
-    #[cfg(feature = "rendering")]
-    fn render(&mut self) -> Result<(), AtariGymError> {
-        if let Some(renderer) = &mut self.renderer {
-            let mut screen_vec = vec![0u8; self.ale.screen_width() * self.ale.screen_height() * 3];
-            self.ale.get_screen_rgb(&mut screen_vec);
-            renderer.set_buffer(
-                &screen_vec
-                    .chunks(3)
-                    .map(|chunk| {
-                        ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | chunk[2] as u32
-                    })
-                    .collect::<Vec<u32>>(),
-            );
-            renderer.present()?;
-        }
-        Ok(())
     }
 }
 
@@ -353,13 +298,6 @@ where
         let terminated = self.ale.is_game_over();
         self.lives = self.ale.lives() as u32;
         let observation = observation.unwrap_or_else(|| self.observation());
-        #[cfg(feature = "rendering")]
-        {
-            self.timesteps += 1;
-            if self.timesteps.is_multiple_of(self.render_every) {
-                self.render()?;
-            }
-        }
         Ok(StepInfo {
             observation,
             reward,
@@ -531,13 +469,13 @@ mod tests {
                 .build(),
             Err(AtariGymError::IoError(_))
         ));
-        #[cfg(feature = "rendering")]
-        assert!(matches!(
-            AtariGym::<Ram>::builder()
-                .rom_path(PathBuf::from("missing-rom.bin"))
-                .render_every(0)
-                .build(),
-            Err(AtariGymError::ZeroRenderInterval)
-        ));
+    }
+
+    #[test]
+    fn atari_gym_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<AtariGym<Ram>>();
+        assert_send::<AtariGym<RgbScreen>>();
+        assert_send::<AtariGym<GrayscaleScreen>>();
     }
 }

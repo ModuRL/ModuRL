@@ -36,20 +36,20 @@ fn main() {
     let env = VectorizedGymWrapper::new(envs).unwrap();
     let mut env = DeviceMultiGymWrapper::new(env, environment_device, device.clone());
     let observation_space = env.observation_space();
-    let online_q_network = MLP::builder()
-        .input_size(observation_space.shape().as_leaf().unwrap()[0])
-        .output_size(env.action_space().get_possible_values())
-        .options((&device, DType::F32))
-        .hidden_layer_sizes(vec![64, 64])
-        .build()
-        .expect("failed to build the online Q-network");
-    let optimizer = AdamWConfig::new().init();
+    let mut q_network = OnlineTarget::new(
+        MLP::builder()
+            .input_size(observation_space.shape().as_leaf().unwrap()[0])
+            .output_size(env.action_space().get_possible_values())
+            .options((&device, DType::F32))
+            .hidden_layer_sizes(vec![64, 64])
+            .build()
+            .expect("failed to build the online Q-network"),
+    );
+    let mut optimizer = AdamWConfig::new().init();
 
     let mut agent = DQNAgent::builder()
         .action_space(env.action_space())
         .observation_space(observation_space)
-        .online_q_network(online_q_network)
-        .optimizer(optimizer)
         .learning_rate(2.5e-4)
         .replay_capacity(10_000)
         .batch_size(128)
@@ -64,7 +64,13 @@ fn main() {
         .build()
         .expect("DQN configuration should be valid");
 
-    agent.learn(&mut env, 500_000).expect("DQN learning failed");
+    let models = QModels::builder()
+        .network(&mut q_network)
+        .optimizer(&mut optimizer)
+        .build();
+    agent
+        .learn(models, &mut env, 500_000)
+        .expect("DQN learning failed");
     println!("Training complete.");
 }
 ```
@@ -96,30 +102,29 @@ Run](./understand-q-learning-training.md).
 
 ## Save and Load Weights
 
-DQN exposes its trained model through `network()`. Use Burn's
-`Module` persistence methods to save the online Q-network:
+Because your program owns `q_network: OnlineTarget<M>` directly, you can save
+both the online and target Q-networks together (or just `q_network.online()`)
+between `learn` calls using Burn's `Module` persistence methods:
 
 ```rust,ignore
 use burn::module::Module;
 
-agent.network().clone().save_file("dqn-cartpole.bpk").unwrap();
+q_network.save_file("dqn-cartpole.bpk").unwrap();
 ```
 
-To reload, construct a network with the same architecture and load the file
-before passing it to the existing builder:
+To reload, construct an `OnlineTarget` with the same architecture and load the
+file before passing it to `QModels`:
 
 ```rust,ignore
-let online_q_network = online_q_network
+let mut q_network = q_network
     .try_load_file("dqn-cartpole.bpk")
     .unwrap();
-// Pass this model to DQNAgent::builder().online_q_network(online_q_network).
+// Pass &mut q_network to QModels::builder().network(&mut q_network).
 ```
 
-`DDQNAgent::network()` follows the same pattern. These are model-weight
-snapshots, not full training checkpoints: replay, optimizer state, schedules,
-and the lagging target network are not saved. A new agent initializes its
-target from the loaded online network as usual. For greedy evaluation, set
-`.epsilon_schedule(0.0)` on the new agent.
+`DDQNAgent` follows the same pattern. Saving `OnlineTarget<M>` preserves both
+online and target weights; for greedy evaluation, pass `q_network.online()` to
+`agent.act(...)` with `.epsilon_schedule(0.0)`.
 
 ## Graph a Training Run
 

@@ -189,3 +189,66 @@ fn construction_does_not_disturb_stepping_on_a_live_environment() {
     assert_eq!(panicked_workers, 0, "constructor workers panicked");
     assert!(!stepping_panicked, "stepping worker panicked");
 }
+
+#[test]
+fn atari_gym_moves_across_threads_for_reset_step_and_drop() {
+    let rom = synthetic_rom();
+    let expected = reference_trajectory(&rom.path, 7);
+    let env = build(&rom.path, 7);
+    let (mut env, first_half) = thread::spawn(move || {
+        let mut env = env;
+        env.reset().expect("reset AtariGym");
+        let action_count = env.minimal_action_set().len();
+        let half: Vec<_> = (0..STEPS / 2)
+            .map(|index| {
+                let step = env
+                    .step(Tensor::from_data(
+                        [(index % action_count) as i32],
+                        &Device::flex(),
+                    ))
+                    .expect("step AtariGym");
+                StepSample {
+                    ram: step.observation.into_data().try_to_vec::<u8>().unwrap(),
+                    reward: step.reward,
+                    terminated: step.terminated,
+                    frame_number: step.info.frame_number,
+                }
+            })
+            .collect();
+        (env, half)
+    })
+    .join()
+    .expect("first worker panicked");
+
+    let (env, second_half) = thread::spawn(move || {
+        let action_count = env.minimal_action_set().len();
+        let half: Vec<_> = (STEPS / 2..STEPS)
+            .map(|index| {
+                let step = env
+                    .step(Tensor::from_data(
+                        [(index % action_count) as i32],
+                        &Device::flex(),
+                    ))
+                    .expect("step AtariGym");
+                StepSample {
+                    ram: step.observation.into_data().try_to_vec::<u8>().unwrap(),
+                    reward: step.reward,
+                    terminated: step.terminated,
+                    frame_number: step.info.frame_number,
+                }
+            })
+            .collect();
+        (env, half)
+    })
+    .join()
+    .expect("second worker panicked");
+
+    thread::spawn(move || {
+        let _moved = env;
+    })
+    .join()
+    .expect("drop worker panicked");
+
+    let actual: Vec<_> = first_half.into_iter().chain(second_half).collect();
+    assert_trajectory_matches(&actual, &expected, 7);
+}
